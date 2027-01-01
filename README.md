@@ -1,85 +1,118 @@
-# bvoxel
+<h1 align="center"><img src="site/mark.svg" width="32" alt=""> bvoxel</h1>
 
-A planet of rock that you can dig anywhere, for [bphysics](https://github.com/esshka/bphysics) and [bcompute](https://github.com/esshka/bcompute). Blood 0.0.30.
+<p align="center">
+  <strong>An Earth-sized planet that you can dig anywhere, in <a href="https://github.com/anomalyco/blood">Blood</a></strong>
+</p>
 
-The state of the rock is a fixed generator plus confirmed edits. Three things are made from that one state: the meshes you see, the colliders of rigid bodies, and the contact field of the MPM water.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30"><img alt="Blood 0.0.30" src="https://img.shields.io/badge/Blood-0.0.30-b51d39?style=flat-square"></a>
+  <a href="https://github.com/esshka/bphysics"><img alt="bphysics water and bodies" src="https://img.shields.io/badge/bphysics-water_%2B_bodies-146882?style=flat-square"></a>
+  <a href="docs/design.md#detail"><img alt="Meshes Transvoxel" src="https://img.shields.io/badge/Meshes-Transvoxel-37465d?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <a href="https://esshka.github.io/bvoxel/"><strong>Live page</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/integration.md">Engine API</a> ·
+  <a href="docs/design.md">Design</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a>
+</p>
+
+![The planet from space, a basin with water and a crate, and the flooded gallery below it](site/sequence.jpg)
+
+<p align="center"><strong>Orbit &nbsp; · &nbsp; Basin &nbsp; · &nbsp; Flooded gallery</strong><br>One rock from space down to cells of 25 cm.</p>
+
+bvoxel is the ground for [bphysics](https://github.com/esshka/bphysics) and [bcompute](https://github.com/esshka/bcompute). The state of the rock is a fixed generator plus confirmed digs. Three things are made from that one state: the meshes you see, the colliders of rigid bodies, and the contact field of the MPM water.
+
+Each dig is on disk before it is visible. You can open a shaft under running water, and the water falls into it.
+
+## Quick start
+
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. Dependencies are [vendored](vendor/README.md). Run from the repository root.
 
 ```sh
-make test    # all tests. The GPU ones need an adapter
-make check   # types and lint
-make explore # a window: fly from orbit to the ground and dig. Saved in saves/earth
-make flight  # times the view along four camera paths, without a GPU
-make demo    # digs a mine, floods it, saves, opens it again. Pictures in out/pictures
+make explore
 ```
 
-## The window
+A window opens 12 m over the ground. Fly up to space and back, and dig. Press **F** to pour water with a wooden crate where you look, then dig under it. The holes are kept in `saves/earth`, the water is not. `make demo` checks a whole mine without a window and writes eight pictures to `out/pictures`.
 
-| Key | Action |
+| Control | Action |
 |---|---|
-| W A S D or arrows | Fly. Space and C go up and down, Shift is four times faster |
+| **W A S D** or arrows · **Space** · **C** | Fly, go up, go down |
+| **Shift** · wheel | Four times faster, change the speed. It also grows with the height |
 | Mouse | Look |
 | Left button | Dig where the ring is, up to 60 m away. Hold it for a tunnel |
-| 1 to 5 | Radius of the hole: 0.5, 1, 1.5, 3, 6 m |
-| Wheel | Speed. It also grows with the height |
-| Escape | Free the mouse. Again: quit |
+| **F** | Pour about 104,000 drops of water and a crate, up to 60 m away. Again: move them |
+| **1** to **5** | Radius of the hole: 0.5, 1, 1.5, 3, 6 m |
+| **Esc** | Free the mouse. Again: quit |
 
-`./out/explore --tour DIR SAVE_DIR` flies without hands for 15 s and writes six pictures and its timing.
+On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Library/Application Support/bvoxel`. The app is signed ad hoc for local use and has no Apple notarization. `make bundle` creates a ZIP in `out/`. We ran bvoxel on an Apple M1 Max with Metal only.
 
-## Packages
+## Performance
 
-| Package | Owns | Main calls |
-|---|---|---|
-| `bvoxel` | Addresses, bricks, digs, Transvoxel meshes, balanced detail. No capabilities | `Dig.carve`, `mesh`, `Tree.follow` |
-| `bplanet` | The generator, its proven limits, rock with edits | `Planet.sample`, `Planet.survey`, `Terrain.dig` |
-| `bvoxel_store` | Journal, checkpoints, recovery after a crash | `open`, `Store.append`, `Store.checkpoint` |
-| `bvoxel_physics` | A local frame with +Y up, colliders, the MPM field | `Site`, `Colliders` |
-| `bvoxel_world` | The order of it all, one revision for every view | `World.dig`, `Ground.publish`, `View.update` |
-| `bvoxel_gpu` | Classification of surface cells on the GPU | `prepare` |
-| `bvoxel_render` | Cubes on the GPU, pictures for a window or a file | `Renderer.put`, `Renderer.show`, `Renderer.draw` |
+**Apple M1 Max · Earth at 1080p · at most 96 meshes per frame · 240 frames**
 
-`vendor` is the vendor directory of bphysics plus its two packages. Three files have local additions, see [vendor/README.md](vendor/README.md). Move them to bcompute and bphysics when they are stable.
+| Camera path | p50 | p99 | Worst of 3 runs |
+|---|---:|---:|---:|
+| Stand on the ground | 0.0 ms | 0.0 ms | 0.0 ms |
+| Walk, 5 m/s | 1.1 ms | 2.7 ms | 7.2 ms |
+| Fly, 300 m/s at 250 m | 3.3 ms | 5.1 ms | 12.3 ms |
+| Fall from 4,000 km in 4 s | 3.9 ms | 5.8 ms | 15.1 ms |
+
+This is the CPU time of `View.update` only, without drawing and physics. After a fast move, far detail comes some frames late.
+
+A dig that changes the rock under 107,229 water particles took 6 ms to save and cut and 14 ms for colliders and water field together with the upload, in a single run on a busy computer. See [all measurements and their limits](docs/benchmarks.md).
+
+## Run experiments
+
+| Goal | Command |
+|---|---|
+| Fly and dig | `make explore` |
+| Use another save directory | `make explore ARGS=saves/second` |
+| Dig a mine, flood it, save, open it again | `make demo` |
+| Time the view without a GPU | `make flight` |
+| Time one path, here the fall | `make flight ARGS=3` |
+| Fly the window without hands for 20 s | `./build/explore --tour out/tour out/tour-save` |
 
 ## One dig in a running game
 
 ```blood
-let change = world.dig(dig)?                            // on disk before it is visible
-let bricks = ground.publish(world, mut bodies, change)? // colliders and contact field
-system.patch_terrain(ground.field(), bricks)?           // before the next System.advance
-view.invalidate(world.terrain(), change)                // the next View.update builds the new surface
-// After View.update, give View.take_changes to Renderer.put and Renderer.drop.
+let change = world.dig(dig)?              // on disk before it is visible
+pool.publish(world, change)?              // colliders, then the contact field of the water
+view_.invalidate(world.terrain(), change) // the next View.update builds the new surface
 ```
 
-Call these between two ticks. [apps/mine](apps/mine) is the complete example.
+Call these between two ticks. See [Adding a diggable planet to a game](docs/integration.md) for the setup, the coordinates and the [rules that are easy to break](docs/integration.md#rules-that-are-easy-to-break).
 
-## Rules that are easy to break
+## Workspace
 
-- Positions on the GPU are relative to a lattice point near the eye. There they are exact in f32, and neighbours cannot part.
-- Lattice points are `i64`. Only `Frame` makes `f32` metres, relative to a place on the ground.
-- A missing brick means the generator. Air is stored.
-- All levels of detail read the same L0 points. That is why seams close exactly. Do not add a smoothed coarse field.
-- `GENERATOR_VERSION` and `EDIT_VERSION` are in the save header. Change the arithmetic and you must change them. Old saves then refuse to open.
-- bbox3d takes the rim of a mesh for a cliff. Each collider learns its edges from one more ring of cells, or bodies trip at the border.
-- One process may open a save directory at a time. There is no lock.
+| Package | Responsibility |
+|---|---|
+| [bvoxel](pkg/bvoxel) | Addresses, bricks, digs, Transvoxel meshes, balanced detail. No capabilities |
+| [bplanet](pkg/bplanet) | The generator, its proven limits, rock with edits |
+| [bvoxel-store](pkg/bvoxel-store) | Journal, checkpoints, recovery after a crash |
+| [bvoxel-physics](pkg/bvoxel-physics) | A local frame with +Y up, colliders, the MPM field |
+| [bvoxel-world](pkg/bvoxel-world) | The order of it all, one revision for every view |
+| [bvoxel-pool](pkg/bvoxel-pool) | Water and a crate on 19 m of ground, both react to digs |
+| [bvoxel-gpu](pkg/bvoxel-gpu) | Classification of surface cells on the GPU |
+| [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
+| [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) | Window, checked demo with water, timing of the view |
+| [vendor](vendor/README.md) | The vendor directory of bphysics plus its two packages, with local additions |
+| [site](site) | Static GitHub Pages landing |
 
-## Limits
+## Verification and limits
 
-- After a fast move far detail comes late. `View.update` builds only `budget` meshes in a call, the most visible first. The surface is closed all the time.
-- The sun has no shadows, so a deep shaft is lit from one side.
-- Meshes are built on the CPU. The GPU only classifies cells so far.
-- `World.dig` waits for the disk, about 5 ms.
-- Rock that is cut free stays in the air. Water is not saved. The physics site does not move.
+- `make check` checks the workspace and lints the first-party code.
+- `make test` runs all tests. The GPU ones need an adapter. They cover closed surfaces in every frame of a flight with digs, a power cut at every step of a save, and water and bodies on changed rock.
+- `make demo` checks that no water is in the rock and that every sample of the mine comes back after a reload.
+- The sun has no shadows, so a deep shaft is lit from one side. Meshes are built on the CPU.
+- Rock that is cut free stays in the air. Water is not saved.
+- There is one pool at a time, 19.2 m wide. Water that reaches a side or the bottom leaves for good. The camera does not feel water.
 
-Measured on an M1 Max with `make demo`, single runs: a dig that changes the rock under 107,229 water particles takes 5 ms to save and cut and 11 ms for colliders and water field together with the upload.
+All packages have one version, see the [changelog](CHANGELOG.md). The mesh tables are data of the [Transvoxel algorithm](https://transvoxel.org/) by Eric Lengyel under the [MIT License](pkg/bvoxel/TRANSVOXEL-LICENSE). `make icon` regenerates the application icon from the SVG with `rsvg-convert` and `iconutil`.
 
-`make flight` on the same machine: Earth, 1080p, 96 meshes per frame at most, 240 frames, CPU time of `View.update` only.
+## GitHub Pages
 
-| Path | p50 | p99 | Worst of 3 runs | Meshes still late at the end |
-|---|---:|---:|---:|---:|
-| Stand on the ground | 0.0 ms | 0.0 ms | 0.0 ms | 0 |
-| Walk, 5 m/s | 1.1 ms | 2.7 ms | 7.2 ms | 0 |
-| Fly, 300 m/s at 250 m | 3.3 ms | 5.1 ms | 12.3 ms | 3,646 |
-| Fall from 4,000 km in 4 s | 3.9 ms | 5.8 ms | 15.1 ms | 42,598 |
+Open the [live page](https://esshka.github.io/bvoxel/) or [site/index.html](site/index.html) locally. The page uses checked-in pictures from `make demo` and runs without a build step.
 
-The first load on the ground builds 67,687 meshes in 2.5 s.
-
-The window tour at 1600 x 900 takes 4.2 to 4.6 ms of CPU for the middle frame and 17 to 25 ms at p99, with 16 to 20 of 901 frames late. Two runs, on a computer with a load of 36 from other programs.
+Select **Settings → Pages → GitHub Actions** and run [Deploy GitHub Pages](.github/workflows/pages.yml) on `main`. Further changes to `site/` or the workflow on `main` trigger deployment. The workflow publishes only `site/` and resolves the source and guide links against the current repository.

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bvoxel — A diggable planet in Blood</title>
+  <meta name="description" content="An Earth-sized planet of rock that you can dig anywhere. Meshes, rigid body colliders and GPU water follow every dig.">
+  <meta name="theme-color" content="#080d15">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="./index.html"><img src="mark.svg" alt="" width="26" height="26">bvoxel</a>
+  <nav aria-label="Main"><a href="#results">Benchmarks</a><a href="../docs/integration.md">Docs</a><a href="../README.md">Source ↗</a></nav>
+</header>
+<main>
+  <section class="intro">
+    <p class="tag">VOXEL TERRAIN &nbsp; / &nbsp; LIVE PHYSICS</p>
+    <h1>A diggable planet in <a href="https://github.com/anomalyco/blood">Blood.</a></h1>
+    <p>Fly from orbit to the ground of an Earth-sized planet and dig anywhere. Pour water where you look, then open the rock under it.</p>
+    <a class="button" href="#start">Run locally ↓</a>
+    <a class="more" href="../docs/design.md">How it works ↗</a>
+  </section>
+  <figure aria-label="Four steps of the mine demo">
+    <div class="screen">
+      <img class="orbit" src="orbit.jpg" width="1280" height="800" alt="The whole planet from space, green with white highlands and a blue rim of air">
+      <img class="basin" src="basin.jpg" width="1280" height="800" alt="A round basin dug into green ground, filled with water, with an orange crate that floats in it">
+      <img class="shaft" src="shaft.jpg" width="1280" height="800" alt="A cut through the rock. Water falls from the basin through a new shaft into the gallery below">
+      <img class="flood" src="flood.jpg" width="1280" height="800" alt="The same cut later. The basin is empty and the water and the crate are in the gallery">
+    </div>
+    <figcaption>
+      <fieldset>
+        <legend class="tag">One mine, four steps</legend>
+        <div class="modes">
+          <label><input type="radio" name="step" id="orbit" checked><span>Orbit</span></label>
+          <label><input type="radio" name="step" id="basin"><span>Basin</span></label>
+          <label><input type="radio" name="step" id="shaft"><span>Shaft</span></label>
+          <label><input type="radio" name="step" id="flood"><span>Flood</span></label>
+        </div>
+      </fieldset>
+      <div class="orbit">
+        <p>The planet has the radius of the Earth and cells of 25 cm. From space it takes a few hundred cubes, and the same rock splits into finer ones on the way down.</p>
+        <div class="metrics">
+          <div>Cubes in the view<strong><span>406</span></strong></div>
+          <div>Built in<strong><span>32</span> ms</strong></div>
+        </div>
+      </div>
+      <div class="basin">
+        <p>Two digs make a basin and a closed gallery below it. The gallery crosses a point where eight regions of the save file meet.</p>
+        <div class="metrics">
+          <div>Water particles<strong><span>107,229</span></strong></div>
+          <div>In the rock<strong><span>0</span></strong></div>
+        </div>
+      </div>
+      <div class="shaft">
+        <p>A shaft opens the basin while the water runs. The dig is on disk before the rock changes. Then the water and the crate get the new rock between two ticks.</p>
+        <div class="metrics">
+          <div>Save and cut<strong><span>6</span> ms</strong></div>
+          <div>Bodies and water<strong><span>14</span> ms</strong></div>
+        </div>
+      </div>
+      <div class="flood">
+        <p>All the water ends up in the gallery. Close the world and open it again, and every sample of the mine is the same.</p>
+        <div class="metrics">
+          <div>In the gallery<strong><span>107,229</span></strong></div>
+          <div>Opened again in<strong><span>10</span> ms</strong></div>
+        </div>
+      </div>
+      <a class="data" href="../docs/benchmarks.md#the-mine">One run of make demo ↗</a>
+    </figcaption>
+  </figure>
+  <section id="rock">
+    <div>
+      <p class="tag">ONE STATE</p>
+      <h2>One rock for everything</h2>
+      <p>The rock is a fixed generator plus the digs that are on disk. The picture, the colliders of <a href="https://github.com/Joseluk/bbox3d">bbox3d</a> and the contact field of the <a href="https://github.com/esshka/bcompute">bcompute</a> water all read the same samples.</p>
+      <p>Coarse and fine cubes read them too, so seams between levels close exactly.</p>
+      <a href="../docs/integration.md">Engine API ↗</a>
+    </div>
+    <pre><code><em>// On disk before it is visible</em>
+let change = world.dig(dig)?
+
+<em>// Colliders, then the water</em>
+pool.publish(world, change)?
+
+<em>// The next update builds the new surface</em>
+view_.invalidate(world.terrain(), change)</code></pre>
+  </section>
+  <section id="results">
+    <div>
+      <p class="tag">LEVEL OF DETAIL</p>
+      <h2>From orbit in four seconds</h2>
+      <p>The view keeps its cubes from frame to frame and looks only at the ones that a camera move can change. Each frame builds at most 96 meshes, the most visible first.</p>
+      <p>After a fast move, far detail comes some frames late. The surface stays closed in every frame.</p>
+      <a href="../docs/benchmarks.md">Benchmark details ↗</a>
+    </div>
+    <div>
+      <table>
+        <caption>View update, Apple M1 Max</caption>
+        <thead><tr><th scope="col">CPU ms / frame</th><th scope="col">p50</th><th scope="col">p99</th><th scope="col">Worst</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Stand</th><td>0.0</td><td>0.0</td><td>0.0</td></tr>
+          <tr><th scope="row">Walk, 5 m/s</th><td>1.1</td><td>2.7</td><td>7.2</td></tr>
+          <tr><th scope="row">Fly, 300 m/s</th><td>3.3</td><td>5.1</td><td>12.3</td></tr>
+          <tr><th scope="row">Fall, 4,000 km</th><td>3.9</td><td>5.8</td><td>15.1</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Earth at 1080p, 240 frames per path. Worst frame of three runs. Drawing and physics are not included.</p>
+    </div>
+  </section>
+  <section id="start">
+    <div>
+      <p class="tag">QUICK START</p>
+      <h2>Dig your own hole</h2>
+      <p>Get the <a href="../README.md">source</a> and install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30">Blood 0.0.30</a>, Clang and Make. Dependencies ship with the workspace. Run from the repository root.</p>
+      <p>Fly with <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, <kbd>Space</kbd> and <kbd>C</kbd>. Hold the left button to dig and press <kbd>F</kbd> to pour water.</p>
+      <a href="../README.md#quick-start">All controls ↗</a>
+    </div>
+    <pre><code><em># Fly, dig and pour water in a window</em>
+make explore
+
+<em># Dig a mine, flood it, save, open it again</em>
+make demo
+
+<em># Time the view without a GPU</em>
+make flight</code></pre>
+  </section>
+</main>
+<footer>
+  <a class="brand" href="./index.html"><img src="mark.svg" width="22" height="22" alt="">bvoxel</a>
+  <nav aria-label="Ecosystem"><a href="https://github.com/esshka/bcompute">bcompute ↗</a><a href="https://github.com/esshka/bphysics">bphysics ↗</a></nav>
+</footer>
+</body>
+</html>
