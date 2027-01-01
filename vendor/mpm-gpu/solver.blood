@@ -1,4 +1,4 @@
-namespace mpm.gpu
+namespace mpm_gpu
 
 priv const STORAGE: u64 = bgpu_types.BufferUsages.STORAGE
 priv const SRC: u64 = bgpu_types.BufferUsages.COPY_SRC
@@ -121,7 +121,7 @@ pub fn Solver.open_configured(d: bgpu.Device, plan: mpm.Plan, initial: [mpm.Part
     let pass = encoder.begin_compute_pass()
     programs[0].seed.record(mut pass)
     pass.end(mut encoder)
-    let _ = bcompute.gpu.submit(d, move encoder)?
+    let _ = bcompute_gpu.submit(d, move encoder)?
     Solver { device: d.share(), resources: move resources, programs, particles, momentum, velocity, original, history,
              bins: move bins, samples: contact, until_rebin: std.num.max(opt.rebin_delay, opt.rebin) }
 }
@@ -190,7 +190,7 @@ priv fn restart(mut s: Solver, index: u64, source: Option<bgpu.Buffer>) needs { 
     let pass = encoder.begin_compute_pass()
     s.programs[index].seed.record(mut pass)
     pass.end(mut encoder)
-    let _ = bcompute.gpu.submit(s.device, move encoder)?
+    let _ = bcompute_gpu.submit(s.device, move encoder)?
     s.current = index
     let opt = s.plan().options()
     s.until_rebin = std.num.max(opt.rebin_delay, opt.rebin)
@@ -246,7 +246,7 @@ pub fn Solver.advance(mut s: Solver, steps: u32) needs { bgpu.Gpu, std.Log } fai
     let pass = encoder.begin_compute_pass()
     s.record(mut pass, steps)
     pass.end(mut encoder)
-    let _ = bcompute.gpu.submit(s.device, move encoder)?
+    let _ = bcompute_gpu.submit(s.device, move encoder)?
 }
 
 /// Explicit synchronization for inspection or export only.

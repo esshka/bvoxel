@@ -310,7 +310,7 @@ pub fn Renderer.show(mut r: Renderer, target: bgpu.TextureView, camera: Camera, 
         }
     }
     fullscreen(mut e, target, r.pipelines.composite, r.canvas.water_group)
-    let _ = bcompute.gpu.submit(d, move e)?
+    let _ = bcompute_gpu.submit(d, move e)?
     count
 }
 
@@ -329,7 +329,7 @@ pub fn Renderer.draw(mut r: Renderer, camera: Camera, scene: Scene, props: Optio
     let e = d.create_command_encoder()
     e.copy_texture_to_buffer(output.texture().as_image_copy(),
         .{ buffer: readback, layout: .{ bytes_per_row: .Some(row_bytes(w)) } }, .{ width: w, height: h })
-    let _ = bcompute.gpu.submit(d, move e)?
+    let _ = bcompute_gpu.submit(d, move e)?
     let padded = d.read_buffer(readback)?
     let errors = d.take_errors()
     if !errors.is_empty() { fail errors[0].clone() }

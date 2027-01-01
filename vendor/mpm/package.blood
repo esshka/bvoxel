@@ -1,1 +1,1 @@
-Package { name: "mpm", src: ".", deps: [Dep { name: "bcompute" }, Dep { name: "bnaga" }], caps: [.Scheduler] }
+Package { name: "mpm", version: "0.1.0", src: ".", deps: [Dep { name: "bcompute" }, Dep { name: "bnaga" }], caps: [] }

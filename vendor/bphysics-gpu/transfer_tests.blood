@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 // The pump picks particles and their supply points by ID. Packed plans move
 // the records, so the edit must see the ID and not the place of a record.
@@ -9,7 +9,7 @@ test "a custom transfer receives stable particle IDs while records move" {
         defer instance.close()
         let adapter = instance.request_adapter(power_preference: .HighPerformance)?
         defer adapter.close()
-        let needed = mpm.gpu.required(.Packed)
+        let needed = mpm_gpu.required(.Packed)
         if !adapter.features().contains(needed) { return }
         let d = adapter.request_device(required_features: needed)?
         defer d.close()
@@ -25,8 +25,8 @@ test "a custom transfer receives stable particle IDs while records move" {
             let volume = k.add(one, label)
             mpm.Transfer { position: state.position, velocity: state.velocity, volume, matrix: state.matrix }
         }
-        let custom = mpm.gpu.CustomTransfer { module: move module, extra: [] }
-        let s = mpm.gpu.Solver.open_configured(d, plan, plan.drop_scene(), .None, false, mpm.gpu.Integration {},
+        let custom = mpm_gpu.CustomTransfer { module: move module, extra: [] }
+        let s = mpm_gpu.Solver.open_configured(d, plan, plan.drop_scene(), .None, false, mpm_gpu.Integration {},
                                                .Some(custom))?
         defer s.close()
         s.advance(7)?

@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 // Each brick maps to a workgroup. Only one lane can write a particular
 // grid node, even where two independently moving shapes overlap.

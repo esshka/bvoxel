@@ -1,4 +1,4 @@
-namespace mpm.gpu
+namespace mpm_gpu
 
 priv const NVIDIA: u32 = 0x10DE
 

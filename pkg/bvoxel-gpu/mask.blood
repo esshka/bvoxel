@@ -51,8 +51,8 @@ pub fn mask_module() -> bnaga.Module {
 /// Allocate for the full batch. Fill unused tiles with AIR or ignore their
 /// output. Record the result into a compute pass via dispatch.record(mut pass).
 pub fn prepare(d: bgpu.Device, mut scope: bgpu.Scope, tiles: bgpu.Buffer,
-               masks: bgpu.Buffer) -> bcompute.gpu.Dispatch
+               masks: bgpu.Buffer) -> bcompute_gpu.Dispatch
     needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
-    let p = bcompute.gpu.Pipeline.compile(d, mut scope, mask_module())?
+    let p = bcompute_gpu.Pipeline.compile(d, mut scope, mask_module())?
     p.bind(d, mut scope, [tiles, masks], CELLS)?
 }

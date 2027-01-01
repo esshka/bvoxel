@@ -26,7 +26,7 @@ pub linear struct Pool {
     priv bodies: bbox3d.World
     priv crate: bbox3d.BodyId
     priv ground: bvoxel.world.Ground
-    priv sim: bphysics.gpu.System
+    priv sim: bphysics_gpu.System
     priv frame: bvoxel.Frame
     priv corner: [f64; 3]
 }
@@ -42,12 +42,12 @@ priv fn liquid_at(corner: [f64; 3], mode: mpm.Accumulation) -> bphysics.Liquid f
 
 priv fn all_drops(liquid: bphysics.Liquid, s: Start) -> Vec<mpm.Particle> requires s.drops.len() <= DROPS {
     let drops = [liquid.particle(pos(p)) for p in s.drops]
-    let park = bphysics.gpu.DRAIN_PARK
+    let park = bphysics_gpu.DRAIN_PARK
     while drops.len() < DROPS { drops.push(mpm.Particle { x: park, y: park, z: park }) }
     drops
 }
 
-/// The device needs the features of mpm.gpu.required(mode). Takes most of a
+/// The device needs the features of mpm_gpu.required(mode). Takes most of a
 /// second, for the shaders. Use move_to for the next place.
 pub fn Pool.open(d: bgpu.Device, mode: mpm.Accumulation, w: bvoxel.world.World, s: Start) -> Pool
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
@@ -59,8 +59,8 @@ pub fn Pool.open(d: bgpu.Device, mode: mpm.Accumulation, w: bvoxel.world.World, 
     let half = CRATE_HALF_M.to_f32()
     let _ = bodies.create_hull(crate, bbox3d.ShapeDef { density: 450.0 }, bbox3d.Hull.from_box(half, half, half))?
     let proxy = bphysics.Collider { body: crate, half: bbox3d.Vec3.splat(half), friction: 0.1 }
-    let sim = bphysics.gpu.System.open(d, liquid, all_drops(liquid, s), .Some(ground.field()), [proxy],
-                                          bphysics.gpu.Options { drain: true })?
+    let sim = bphysics_gpu.System.open(d, liquid, all_drops(liquid, s), .Some(ground.field()), [proxy],
+                                          bphysics_gpu.Options { drain: true })?
     Pool { bodies: move bodies, crate, ground: move ground, sim: move sim, frame: s.frame.clone(), corner: s.corner }
 }
 

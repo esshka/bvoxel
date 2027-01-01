@@ -1,4 +1,4 @@
-== vendor/LICENSE
+== vendor/bphysics/vendor/bcompute/vendor/LICENSE
 
 MIT License
 
@@ -22,7 +22,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== vendor/THIRD-PARTY-NOTICES.md
+== vendor/bphysics/vendor/bcompute/vendor/THIRD-PARTY-NOTICES.md
 
 # Third-party notices
 
@@ -342,7 +342,7 @@ The functions that wgpu-native adds are those of its `wgpu.h`, from [wgpu-native
 License or the Apache License 2.0. bgpu uses it under the MIT License, Copyright (c) 2021 The gfx-rs developers, whose text is above, under wgpu and naga.
 The packages of bgpu-native come with both headers.
 
-== vendor/bbox3d/LICENSE
+== vendor/bphysics/vendor/bbox3d/LICENSE
 
 MIT License
 
@@ -366,7 +366,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== vendor/bbox3d/THIRD-PARTY-NOTICES.md
+== vendor/bphysics/vendor/bbox3d/THIRD-PARTY-NOTICES.md
 
 # Third-party notices
 

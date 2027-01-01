@@ -1,9 +1,0 @@
-Package {
-    name: "bphysics"
-    src: "."
-    deps: [
-        Dep { name: "bbox3d", caps: [.Scheduler] }
-        Dep { name: "mpm", caps: [.Scheduler] }
-    ]
-    caps: [.Scheduler]
-}

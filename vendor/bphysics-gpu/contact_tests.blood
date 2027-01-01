@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 // A single packet strikes the side of a free body above its centre. No
 // rigid gravity, constraints, external torques or damping. Horizontal
@@ -39,6 +39,6 @@ test "delayed off-centre contact balances horizontal momentum and reset forgets 
         s.reset()?
         s.advance(mut w)?
         assert s.reaction(id).linear.length_squared() == 0.0
-        bcompute.gpu.wait(d)?
+        bcompute_gpu.wait(d)?
     } }
 }

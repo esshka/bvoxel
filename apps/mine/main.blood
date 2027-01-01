@@ -40,8 +40,8 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
     defer instance.close()
     let adapter = instance.request_adapter(power_preference: .HighPerformance)?
     defer adapter.close()
-    let mode = mpm.gpu.preferred(adapter)
-    let d = adapter.request_device(required_features: mpm.gpu.required(mode).union(bvoxel.render.required()))?
+    let mode = mpm_gpu.preferred(adapter)
+    let d = adapter.request_device(required_features: mpm_gpu.required(mode).union(bvoxel.render.required()))?
     defer d.close()
     d.keep_errors()
     let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?

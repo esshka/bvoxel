@@ -1,6 +1,6 @@
 /// Sparse nodal contact. All lengths and speeds in this shader have
 /// already been transformed to the solver's grid and time units.
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 @derive(Copy) priv struct ContactData {
     grid: bcompute.Buffer4

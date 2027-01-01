@@ -1,4 +1,4 @@
-namespace mpm.gpu
+namespace mpm_gpu
 
 // One hardware check on the actual generated laws. At the hydrostatic
 // endpoints of the two yield surfaces the expected answer is analytic.
@@ -44,6 +44,6 @@ test "hydrostatic return and replay discard prior material history" {
         }
         s.replay(.Water)?
         assert s.plastic_state()?.is_empty()
-        bcompute.gpu.wait(d)?
+        bcompute_gpu.wait(d)?
     } }
 }

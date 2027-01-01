@@ -1,4 +1,4 @@
-namespace mpm.gpu
+namespace mpm_gpu
 
 @derive(Copy) priv struct Floor { hole: bool }
 

@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 priv const ROWS: u32 = 8
 

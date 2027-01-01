@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 priv const METER_WORDS: u32 = 2
 

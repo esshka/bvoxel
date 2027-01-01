@@ -1,4 +1,4 @@
-namespace mpm.gpu
+namespace mpm_gpu
 
 // Packed transfers, block skipping and moving the records must only change
 // speed. Tiled plans evaluate the same expressions with plain 32-bit sums.

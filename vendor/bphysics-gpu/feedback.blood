@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 // Bound each component by 2*SPEED times mass. A given shape visits each
 // node at most once per substep. Even if every particle hits it four times,

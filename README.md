@@ -31,9 +31,11 @@ Each dig is on disk before it is visible. You can open a shaft under running wat
 
 Try the [live planet](https://esshka.github.io/bvoxel/live/) without installing anything. It is the same program compiled to WebAssembly and needs WebGPU in Chrome or Edge 137, Firefox 153, Safari 27 or newer. Its holes last until you leave the page.
 
-To run it natively, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. Dependencies are [vendored](vendor/README.md). Run from the repository root.
+To run it natively, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. [bphysics](https://github.com/esshka/bphysics) and [bcompute](https://github.com/esshka/bcompute) are [Git submodules](vendor/README.md), and nothing builds without them. In an existing clone, run `git submodule update --init --recursive`.
 
 ```sh
+git clone --recurse-submodules https://github.com/esshka/bvoxel
+cd bvoxel
 make explore
 ```
 
@@ -101,7 +103,7 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 | [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
 | [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) | Window, checked demo with water, timing of the view |
 | [explore-web](apps/explore-web) | Entry point of the window as a WebAssembly module for the live page |
-| [vendor](vendor/README.md) | The vendor directory of bphysics plus its two packages, with local additions |
+| [vendor](vendor/README.md) | bphysics v0.1.0 as a submodule, with bcompute, bgpu and bbox3d inside, and four packages with local additions |
 | [site](site) | Static GitHub Pages landing and the live page |
 
 ## Verification and limits

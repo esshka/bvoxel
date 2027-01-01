@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 /// Cells at the sides and at the bottom where drops leave the grid.
 pub const DRAIN_CELLS: f32 = 3.0

@@ -59,7 +59,7 @@ test "the GPU finds the same surface cells as the CPU" {
         let pass = encoder.begin_compute_pass()
         dispatch.record(mut pass)
         pass.end(mut encoder)
-        let _ = bcompute.gpu.submit(d, move encoder)?
+        let _ = bcompute_gpu.submit(d, move encoder)?
         let masks = bgpu.to_u32s(d.download_buffer(output)?)
         let expected = reference(data)
         assert masks == expected

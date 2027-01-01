@@ -1,4 +1,16 @@
 Workspace {
     toolchain: "0.0.30"
-    members: ["pkg/*", "apps/*", "vendor/*"]
+    // vendor/* has the four packages that bvoxel extends. All others come from
+    // bphysics and the bcompute inside of it.
+    members: [
+        "pkg/*", "apps/*"
+        "vendor/mpm", "vendor/mpm-gpu", "vendor/bphysics-gpu", "vendor/bgpu-window"
+        "vendor/bphysics/pkg/bphysics", "vendor/bphysics/vendor/bbox3d"
+        "vendor/bphysics/vendor/bcompute/pkg/bcompute", "vendor/bphysics/vendor/bcompute/pkg/bcompute-gpu"
+        "vendor/bphysics/vendor/bcompute/vendor/bgpu", "vendor/bphysics/vendor/bcompute/vendor/bgpu-core"
+        "vendor/bphysics/vendor/bcompute/vendor/bgpu-d3d12", "vendor/bphysics/vendor/bcompute/vendor/bgpu-gl"
+        "vendor/bphysics/vendor/bcompute/vendor/bgpu-hal", "vendor/bphysics/vendor/bcompute/vendor/bgpu-metal"
+        "vendor/bphysics/vendor/bcompute/vendor/bgpu-types", "vendor/bphysics/vendor/bcompute/vendor/bgpu-vk"
+        "vendor/bphysics/vendor/bcompute/vendor/bnaga"
+    ]
 }

@@ -36,7 +36,7 @@ demo: build/mine
 # The live page. Needs wasm-ld, or its path in BLOOD_WASM_LD.
 web:
 	$(BLOOD) build --opt z --target wasm32-unknown-unknown --emit cdylib explore_web.run -o site/live/explore.wasm
-	for f in vendor/LICENSE vendor/THIRD-PARTY-NOTICES.md vendor/bbox3d/LICENSE vendor/bbox3d/THIRD-PARTY-NOTICES.md \
+	for f in vendor/bphysics/vendor/bcompute/vendor/LICENSE vendor/bphysics/vendor/bcompute/vendor/THIRD-PARTY-NOTICES.md vendor/bphysics/vendor/bbox3d/LICENSE vendor/bphysics/vendor/bbox3d/THIRD-PARTY-NOTICES.md \
 		pkg/bvoxel/TRANSVOXEL-LICENSE; do printf '%s\n\n' "== $$f"; cat "$$f"; echo; done > site/live/notices.txt
 
 # The app starts in /, so its launcher names a save directory.
@@ -45,10 +45,10 @@ mac-app: build/explore
 	cp apps/explore/macos/Info.plist $(APP)/Info.plist
 	cp apps/explore/macos/AppIcon.icns $(APP)/Resources/AppIcon.icns
 	cp pkg/bvoxel/TRANSVOXEL-LICENSE $(APP)/Resources/Transvoxel-LICENSE
-	cp vendor/LICENSE $(APP)/Resources/bgpu-LICENSE
-	cp vendor/THIRD-PARTY-NOTICES.md $(APP)/Resources/bgpu-NOTICES.md
-	cp vendor/bbox3d/LICENSE $(APP)/Resources/bbox3d-LICENSE
-	cp vendor/bbox3d/THIRD-PARTY-NOTICES.md $(APP)/Resources/bbox3d-NOTICES.md
+	cp vendor/bphysics/vendor/bcompute/vendor/LICENSE $(APP)/Resources/bgpu-LICENSE
+	cp vendor/bphysics/vendor/bcompute/vendor/THIRD-PARTY-NOTICES.md $(APP)/Resources/bgpu-NOTICES.md
+	cp vendor/bphysics/vendor/bbox3d/LICENSE $(APP)/Resources/bbox3d-LICENSE
+	cp vendor/bphysics/vendor/bbox3d/THIRD-PARTY-NOTICES.md $(APP)/Resources/bbox3d-NOTICES.md
 	cp build/explore $(APP)/MacOS/explore
 	install -m 755 apps/explore/macos/launch.sh $(APP)/MacOS/bvoxel
 	codesign --force --sign - --timestamp=none $(APP)/MacOS/explore

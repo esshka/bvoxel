@@ -7,8 +7,8 @@ test "water runs off the edge, stays in a pit, and follows a dig" {
         defer instance.close()
         let adapter = instance.request_adapter(power_preference: .HighPerformance)?
         defer adapter.close()
-        let mode = mpm.gpu.preferred(adapter)
-        let d = adapter.request_device(required_features: mpm.gpu.required(mode))?
+        let mode = mpm_gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm_gpu.required(mode))?
         defer d.close()
         d.keep_errors()
         let w = bvoxel.world.World.open("save", small().planet())?

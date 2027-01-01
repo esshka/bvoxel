@@ -1,4 +1,4 @@
-namespace bphysics.gpu
+namespace bphysics_gpu
 
 priv const STORAGE: u64 = bgpu_types.BufferUsages.STORAGE
 priv const SRC: u64 = bgpu_types.BufferUsages.COPY_SRC
@@ -23,7 +23,7 @@ priv struct Receipt {
 pub linear struct System {
     priv device: bgpu.Device
     priv resources: bgpu.Scope
-    priv fluid: mpm.gpu.Solver
+    priv fluid: mpm_gpu.Solver
     priv liquid: bphysics.Liquid
     priv options: Options
     priv shapes: Vec<bphysics.Collider>
@@ -31,7 +31,7 @@ pub linear struct System {
     priv owners: Vec<u64>
     priv reactions: Vec<bphysics.Reaction>
     priv receipts: Vec<Receipt>
-    priv passes: Vec<bcompute.gpu.Dispatch>
+    priv passes: Vec<bcompute_gpu.Dispatch>
     priv poses: Vec<bgpu.Buffer>
     priv table: bgpu.Buffer
     priv forces: bgpu.Buffer
@@ -82,23 +82,23 @@ pub fn System.open(d: bgpu.Device, liquid: bphysics.Liquid, initial: [mpm.Partic
     let length = (meter + METER_WORDS).to_u64() * 4
     let forces = resources.keep(d.create_buffer(label: "contact impulses", size: length, usage: STORAGE | SRC | DST))
     let pump: Option<bgpu.Buffer> = .None
-    let custom: Option<mpm.gpu.CustomTransfer> = .None
+    let custom: Option<mpm_gpu.CustomTransfer> = .None
     if return_path is .Some(path) {
         let converted = path.in_grid(liquid)?
         let phase = resources.keep(d.create_buffer(label: "pump phase", size: 16,
             usage: bgpu_types.BufferUsages.UNIFORM | DST))
         let module = pump_kernel(liquid.plan(), field, converted, meter)
-        custom = .Some(mpm.gpu.CustomTransfer { module: move module, extra: [phase, forces] })
+        custom = .Some(mpm_gpu.CustomTransfer { module: move module, extra: [phase, forces] })
         pump = .Some(phase)
     }
     let gone: Option<bgpu.Buffer> = .None
     if options.drain {
         let flags = resources.keep(d.create_buffer(label: "drained", size: liquid.plan().options().particles.to_u64() * 4, usage: STORAGE | DST))
-        custom = .Some(mpm.gpu.CustomTransfer { module: drain_kernel(liquid.plan(), field), extra: [flags] })
+        custom = .Some(mpm_gpu.CustomTransfer { module: drain_kernel(liquid.plan(), field), extra: [flags] })
         gone = .Some(flags)
     }
-    let integration = mpm.gpu.Integration { keep_mass: true, cache_initial: true }
-    let fluid = mpm.gpu.Solver.open_configured(d, liquid.plan(), initial, field, false, integration, move custom)?
+    let integration = mpm_gpu.Integration { keep_mass: true, cache_initial: true }
+    let fluid = mpm_gpu.Solver.open_configured(d, liquid.plan(), initial, field, false, integration, move custom)?
     errdefer fluid.close()
     let receipts: Vec<Receipt> = []
     for _ in 0..options.latency {
@@ -106,9 +106,9 @@ pub fn System.open(d: bgpu.Device, liquid: bphysics.Liquid, initial: [mpm.Partic
             usage: bgpu_types.BufferUsages.MAP_READ | DST))
         receipts.push(Receipt { staging })
     }
-    let pipeline = bcompute.gpu.Pipeline.compile(d, mut resources, contact_module(n, count))?
+    let pipeline = bcompute_gpu.Pipeline.compile(d, mut resources, contact_module(n, count))?
     let poses: Vec<bgpu.Buffer> = []
-    let passes: Vec<bcompute.gpu.Dispatch> = []
+    let passes: Vec<bcompute_gpu.Dispatch> = []
     for _ in 0..bphysics.SUBSTEPS {
         let buf = resources.keep(d.create_buffer(label: "collider pose", size: shapes.len() * ROWS.to_u64() * 16,
                                                   usage: STORAGE | DST))
@@ -181,7 +181,7 @@ priv fn receive(d: bgpu.Device, mut r: Receipt, liquid: bphysics.Liquid, owners:
     }
 }
 
-/// Change the static rock between two ticks. See mpm.gpu.Solver.patch_field.
+/// Change the static rock between two ticks. See mpm_gpu.Solver.patch_field.
 pub fn System.patch_terrain(s: System, field: mpm.Field, bricks: [mpm.FieldBrick])
     needs { bgpu.Gpu, std.Log } fails { mpm.Invalid } { s.fluid.patch_field(field, bricks)? }
 
@@ -222,7 +222,7 @@ pub fn System.advance(mut s: System, mut world: bbox3d.World,
     let readback = s.receipts[slot].staging
     encoder.copy_buffer_to_buffer(s.forces, 0, readback, 0)
     encoder.map_buffer_on_submit(readback, .Read)
-    let submission = bcompute.gpu.submit(s.device, move encoder)?
+    let submission = bcompute_gpu.submit(s.device, move encoder)?
     s.receipts[slot].arms.clear()
     s.receipts[slot].arms.append_copy(s.sweep.arms)
     s.receipts[slot].submission = .Some(submission)
@@ -231,7 +231,7 @@ pub fn System.advance(mut s: System, mut world: bbox3d.World,
 
 // Wait for the GPU, then forget every reaction on its way.
 priv fn System.quiet(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
-    bcompute.gpu.wait(s.device)?
+    bcompute_gpu.wait(s.device)?
     for r in mut s.receipts {
         if r.submission.is_some() {
             s.device.unmap(r.staging)
@@ -243,7 +243,7 @@ priv fn System.quiet(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Err
     if s.gone is .Some(flags) {
         let encoder = s.device.create_command_encoder()
         encoder.clear_buffer(flags)
-        let _ = bcompute.gpu.submit(s.device, move encoder)?
+        let _ = bcompute_gpu.submit(s.device, move encoder)?
     }
     s.tick = 0
     s.flow = bphysics.Flow {}

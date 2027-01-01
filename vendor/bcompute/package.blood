@@ -1,1 +1,0 @@
-Package { name: "bcompute", src: ".", deps: [Dep { name: "bnaga" }], caps: [] }
