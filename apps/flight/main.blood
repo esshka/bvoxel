@@ -17,7 +17,7 @@ priv fn eye(path: u32, i: u32) -> [f64; 3] {
 
 priv fn ms(all: [u64], part: u64) -> f64 { (all[(all.len() - 1) * part / 100] / 1000).to_f64() / 1000.0 }
 
-priv fn fly(t: bplanet.Terrain, f: bvoxel.physics.Frame, path: u32, name: str)
+priv fn fly(t: bplanet.Terrain, f: bvoxel.Frame, path: u32, name: str)
     needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let v = bvoxel.world.View.new(t, look(f, path, 0))
     let clock = std.time.Timer.start()
@@ -38,7 +38,7 @@ priv fn fly(t: bplanet.Terrain, f: bvoxel.physics.Frame, path: u32, name: str)
     std.sys.Stdio.write_out("$name: load $loaded in $load ms, frame p50 ${ms(times, 50)} p95 ${ms(times, 95)} p99 ${ms(times, 99)} max ${ms(times, 100)} ms, $built built, queue at most $most, $late late at the end, ${v.cubes()} cubes\n")?
 }
 
-priv fn look(f: bvoxel.physics.Frame, path: u32, i: u32) -> bvoxel.world.Lens {
+priv fn look(f: bvoxel.Frame, path: u32, i: u32) -> bvoxel.world.Lens {
     let at = eye(path, i)
     bvoxel.world.Lens { eye: f.to_planet(at[0], at[1], at[2]), height_px: 1080.0, fov_y: 0.9 }
 }
@@ -51,7 +51,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sy
         let (x, y, z) = (6340103.4f64, -768.0f64, -640000.7f64)
         let r = (x * x + y * y + z * z).sqrt()
         let up = (planet.radius_m + planet.height_m(x, y, z)) / r
-        let f = bvoxel.physics.Frame.at([x * up, y * up, z * up])
+        let f = bvoxel.Frame.at([x * up, y * up, z * up])
         let names = ["stand", "walk 5 m/s", "fly 300 m/s", "fall from orbit"]
         let only = std.os.args()
         for path in 0..4u32 { if only.is_empty() || only.contains("$path") { fly(t, f, path, names[path.to_u64()])? } }

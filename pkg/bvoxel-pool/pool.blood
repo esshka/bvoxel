@@ -1,0 +1,143 @@
+/// Water and a wooden crate on one piece of ground, 19 m wide. Both feel the
+/// rock, each other, and every dig. The place does not move, and water that
+/// reaches its edge is gone.
+namespace bvoxel.pool
+
+/// Between drops at the start, in metres. Eight drops fill a cell of the fluid.
+pub const SPACING: f64 = 0.075
+pub const CELL_M: f64 = 0.15
+/// Width, height and depth of the piece of ground.
+pub const SIZE_M: f64 = 19.2
+pub const CRATE_HALF_M: f64 = 0.4
+/// The most drops. The fluid always has this many, because the number is part
+/// of its shaders and every new one takes long to compile.
+pub const DROPS: u64 = 110592
+
+/// Where things start, in the local metres of `frame`.
+pub struct Start {
+    pub frame: bvoxel.Frame
+    /// The low corner of the piece of ground.
+    pub corner: [f64; 3]
+    pub drops: Vec<[f64; 3]>
+    pub crate: [f64; 3]
+}
+
+pub linear struct Pool {
+    priv bodies: bbox3d.World
+    priv crate: bbox3d.BodyId
+    priv ground: bvoxel.world.Ground
+    priv sim: bphysics.gpu.System
+    priv frame: bvoxel.Frame
+    priv corner: [f64; 3]
+}
+
+priv fn pos(p: [f64; 3]) -> bbox3d.Pos { bbox3d.Pos.new(p[0].to_f32(), p[1].to_f32(), p[2].to_f32()) }
+
+priv fn liquid_at(corner: [f64; 3], mode: mpm.Accumulation) -> bphysics.Liquid fails { mpm.Invalid } {
+    bphysics.Liquid.new(bphysics.Water {
+        reference_volume: (DROPS.to_f64() * SPACING * SPACING * SPACING).to_f32(), particles: DROPS.to_u32(),
+        cell_m: CELL_M.to_f32(), origin: pos(corner),
+    }, mode)?
+}
+
+priv fn all_drops(liquid: bphysics.Liquid, s: Start) -> Vec<mpm.Particle> requires s.drops.len() <= DROPS {
+    let drops = [liquid.particle(pos(p)) for p in s.drops]
+    let park = bphysics.gpu.DRAIN_PARK
+    while drops.len() < DROPS { drops.push(mpm.Particle { x: park, y: park, z: park }) }
+    drops
+}
+
+/// The device needs the features of mpm.gpu.required(mode). Takes most of a
+/// second, for the shaders. Use move_to for the next place.
+pub fn Pool.open(d: bgpu.Device, mode: mpm.Accumulation, w: bvoxel.world.World, s: Start) -> Pool
+    needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
+    let liquid = liquid_at(s.corner, mode)?
+    let bodies = bbox3d.World.new(bbox3d.WorldDef { gravity: bbox3d.Vec3 { y: bphysics.GRAVITY } })?
+    let ground = bvoxel.world.Ground.open(w, mut bodies, s.frame, liquid)?
+    // Awake all the time, because water does not wake a body that sleeps.
+    let crate = bodies.create_body(bbox3d.BodyDef { body_type: .Dynamic, position: pos(s.crate), enable_sleep: false })?
+    let half = CRATE_HALF_M.to_f32()
+    let _ = bodies.create_hull(crate, bbox3d.ShapeDef { density: 450.0 }, bbox3d.Hull.from_box(half, half, half))?
+    let proxy = bphysics.Collider { body: crate, half: bbox3d.Vec3.splat(half), friction: 0.1 }
+    let sim = bphysics.gpu.System.open(d, liquid, all_drops(liquid, s), .Some(ground.field()), [proxy],
+                                          bphysics.gpu.Options { drain: true })?
+    Pool { bodies: move bodies, crate, ground: move ground, sim: move sim, frame: s.frame.clone(), corner: s.corner }
+}
+
+/// New water and the crate in another place, on the rock of today. The corner
+/// must be the one of open, because the shaders know it.
+pub fn Pool.move_to(mut p: Pool, w: bvoxel.world.World, s: Start)
+    needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
+    assert s.corner == p.corner
+    p.ground.remove(mut p.bodies)?
+    let liquid = p.sim.liquid().clone()
+    p.ground = bvoxel.world.Ground.open(w, mut p.bodies, s.frame, liquid)?
+    p.frame = s.frame.clone()
+    p.bodies.set_transform(p.crate, pos(s.crate), bbox3d.Quat.IDENTITY)?
+    p.bodies.set_linear_velocity(p.crate, bbox3d.Vec3.ZERO)?
+    p.bodies.set_angular_velocity(p.crate, bbox3d.Vec3.ZERO)?
+    p.sim.restart(all_drops(liquid, s), p.ground.field())?
+}
+
+pub fn Pool.close(move p: Pool) needs { bgpu.Gpu, std.Log } {
+    let Pool { sim, .. } = move p
+    sim.close()
+}
+
+/// Steps of 1/60 s.
+pub fn Pool.run(mut p: Pool, ticks: u32) needs { bgpu.Gpu, std.Log } fails { bgpu.Error, bbox3d.WorldError } {
+    for _ in 0..ticks { p.sim.advance(mut p.bodies)? }
+}
+
+/// The new rock, for the crate and the water, between two ticks. Call it for
+/// every change of the world, also for one that is far away.
+pub fn Pool.publish(mut p: Pool, w: bvoxel.world.World, c: bvoxel.world.Change)
+    needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { mpm.Invalid, bbox3d.WorldError } {
+    let bricks = p.ground.publish(w, mut p.bodies, c)?
+    p.sim.patch_terrain(p.ground.field(), bricks)?
+}
+
+/// How the water lies. `low` are the drops under a height. Drops that left
+/// count nowhere.
+@derive(Copy) pub struct Count { pub total: u64, pub low: u64, pub in_rock: u64, pub worst_m: f64 }
+
+pub fn Count.text(c: Count) -> str {
+    let cm = (-100.0 * c.worst_m).round().to_i64()
+    "water: ${c.total} drops, ${c.low} ran down, ${c.in_rock} in the rock, at most $cm cm deep"
+}
+
+/// Waits for the GPU and reads the water back. For checks, not for a frame.
+pub fn Pool.count(p: Pool, below_m: f64) -> Count needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    let out = Count { total: 0, low: 0, in_rock: 0, worst_m: 0.0 }
+    for q in p.sim.snapshot()? {
+        if q.x < 2.0 && q.y < 2.0 && q.z < 2.0 { continue }
+        let (x, y, z) = (p.corner[0] + CELL_M * q.x.to_f64(), p.corner[1] + CELL_M * q.y.to_f64(), p.corner[2] + CELL_M * q.z.to_f64())
+        let d = p.ground.site().distance_m(x, y, z)
+        out.total += 1
+        if y < below_m { out.low += 1 }
+        // One cell of the fluid is the resolution of the contact.
+        if d < -CELL_M { out.in_rock += 1 }
+        out.worst_m = std.f64.min(out.worst_m, d)
+    }
+    out
+}
+
+/// For Renderer.show and Renderer.draw.
+pub fn Pool.props(p: Pool) -> bvoxel.render.Props fails { bbox3d.WorldError } {
+    let t = p.bodies.body_transform(p.crate)?
+    let half = CRATE_HALF_M.to_f32()
+    let boxes: Vec<f32> = [t.p.x, t.p.y, t.p.z, half, half, half]
+    for axis in [bbox3d.Vec3.AXIS_X, bbox3d.Vec3.AXIS_Y, bbox3d.Vec3.AXIS_Z] {
+        let a = t.q.rotate(axis)
+        for x in [a.x, a.y, a.z] { boxes.push(x) }
+    }
+    for x in [0.55f32, 0.27, 0.09] { boxes.push(x) }
+    let c = p.corner
+    bvoxel.render.Props {
+        frame: p.frame.clone(), boxes,
+        water: .Some(bvoxel.render.Water {
+            buffer: p.sim.particle_buffer(), count: p.sim.liquid().options().particles,
+            origin: [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()], cell_m: CELL_M.to_f32(),
+        }),
+    }
+}

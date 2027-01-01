@@ -1,0 +1,104 @@
+namespace explore
+
+priv struct Controls {
+    held: Set<u32>
+    digging: bool = false
+    /// Asked once with each press.
+    pour: bool = false
+    turn: f64 = 0.0
+    tilt: f64 = 0.0
+    gear: f64 = 1.0
+    radius_m: f64 = 1.5
+    /// The window has the mouse.
+    aiming: bool = true
+    quit: bool = false
+}
+
+// The actions are numbers, so that two keys can mean one.
+priv const AHEAD: u32 = 0
+priv const BACK: u32 = 1
+priv const LEFT: u32 = 2
+priv const RIGHT: u32 = 3
+priv const RISE: u32 = 4
+priv const SINK: u32 = 5
+priv const FAST: u32 = 6
+priv const RADIANS_PER_PIXEL: f64 = 0.0022
+
+// A Cyrillic layout has no Latin letters. Then macOS tells the place of the key.
+priv fn action(k: bgpu_window.Key) -> Option<u32> {
+    match k {
+        .Char('W') | .Up | .Other(13) => .Some(AHEAD)
+        .Char('S') | .Down | .Other(1) => .Some(BACK)
+        .Char('A') | .Left | .Other(0) => .Some(LEFT)
+        .Char('D') | .Right | .Other(2) => .Some(RIGHT)
+        .Space => .Some(RISE)
+        .Char('C') | .Other(8) => .Some(SINK)
+        .Shift => .Some(FAST)
+        _ => .None
+    }
+}
+
+priv fn new_controls() -> Controls { Controls { held: Set.new() } }
+
+priv fn release_all(mut c: Controls) {
+    c.held = Set.new()
+    c.digging = false
+}
+
+priv fn react(mut c: Controls, e: bgpu_window.Event) {
+    match e {
+        .CloseRequested => c.quit = true
+        // First gives the mouse back, then quits.
+        .Key { key: .Escape, pressed: true } => if c.aiming {
+            c.aiming = false
+            release_all(mut c)
+        } else { c.quit = true }
+        .Key { key: .Char(digit), pressed: true } if digit >= '1' && digit <= '5' => {
+            c.radius_m = [0.5f64, 1.0, 1.5, 3.0, 6.0][(digit - '1').to_u64()]
+        }
+        // 3 is the place of F on macOS.
+        .Key { key: .Char('F') | .Other(3), pressed: true } => c.pour = true
+        .Key { key, pressed } => {
+            let .Some(a) = action(key) else { return }
+            if pressed { let _ = c.held.insert(a) } else { let _ = c.held.remove(a) }
+        }
+        .MouseMotion { dx, dy } => if c.aiming {
+            c.turn += RADIANS_PER_PIXEL * dx.to_f64()
+            c.tilt -= RADIANS_PER_PIXEL * dy.to_f64()
+        }
+        .MouseButton { button: .Left, pressed } => if c.aiming { c.digging = pressed } else if pressed { c.aiming = true }
+        .Scrolled(lines) => c.gear = std.f64.clamp(c.gear * std.f64.exp(0.15 * lines.to_f64()), 0.1, 20.0)
+        _ => ()
+    }
+}
+
+priv fn axis(c: Controls, plus: u32, minus: u32) -> f64 {
+    (if c.held.contains(plus) { 1.0f64 } else { 0.0f64 }) - (if c.held.contains(minus) { 1.0f64 } else { 0.0f64 })
+}
+
+/// The stick for one frame. Mouse motion counts once.
+priv fn take_stick(mut c: Controls) -> Stick {
+    let s = Stick {
+        ahead: axis(c, AHEAD, BACK), right: axis(c, RIGHT, LEFT), up: axis(c, RISE, SINK), fast: c.held.contains(FAST),
+        turn: c.turn, tilt: c.tilt,
+    }
+    c.turn = 0.0
+    c.tilt = 0.0
+    s
+}
+
+test "keys of both layouts fly, and Escape lets go before it quits" {
+    let c = new_controls()
+    react(mut c, .Key { key: .Char('W'), pressed: true })
+    react(mut c, .Key { key: .Other(2), pressed: true })
+    react(mut c, .MouseMotion { dx: 100.0, dy: 0.0 })
+    let s = take_stick(mut c)
+    assert s.ahead == 1.0 && s.right == 1.0 && s.turn > 0.2
+    assert take_stick(mut c).turn == 0.0
+    react(mut c, .Key { key: .Char('4'), pressed: true })
+    assert c.radius_m == 3.0
+    react(mut c, .Key { key: .Escape, pressed: true })
+    assert !c.aiming && !c.quit && take_stick(mut c).ahead == 0.0
+    react(mut c, .Key { key: .Escape, pressed: true })
+    assert c.quit
+}

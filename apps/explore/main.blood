@@ -1,0 +1,225 @@
+/// A window on the planet. Fly from orbit to the ground and dig.
+namespace explore
+
+priv const EARTH: bplanet.Planet = bplanet.Planet { seed: 20270101 }
+priv const FOV: f32 = 1.05
+/// Meshes per frame while the first picture loads.
+priv const LOADING: u64 = 1024
+priv const DIG_EVERY_S: f64 = 0.12
+priv const REACH_M: f64 = 60.0
+
+priv const HELP: str = """
+W A S D or arrows  fly        Space / C    up / down
+Mouse              look       Shift        four times faster
+Left button        dig        1 to 5       size of the hole
+F                  pour water with a crate where you look
+Wheel              speed      Escape       free the mouse, then quit
+The higher you are, the faster you fly. Every hole is saved, water is not.
+"""
+
+priv struct Settings { dir: str, tour: Option<str> }
+
+priv fn settings(args: [str]) -> Option<Settings> {
+    match args.len() {
+        0 => .Some(Settings { dir: "saves/earth", tour: .None })
+        1 => if args[0].starts_with("-") { .None } else { .Some(Settings { dir: args[0].clone(), tour: .None }) }
+        3 => if args[0] == "--tour" { .Some(Settings { dir: args[2].clone(), tour: .Some(args[1].clone()) }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn start_pilot() -> Pilot {
+    let (x, y, z) = (6340103.4f64, -768.0f64, -640000.7f64)
+    let r = (x * x + y * y + z * z).sqrt()
+    let s = (EARTH.radius_m + EARTH.height_m(x, y, z) + 12.0) / r
+    let p = new_pilot([x * s, y * s, z * s], [0.3, 1.0, 0.6])
+    p.pitch = -0.12
+    p
+}
+
+priv fn scene_at(height: f64, aiming: bool, sun: [f64; 3]) -> bvoxel.render.Scene {
+    let space = std.f64.smoothstep(15000.0, 150000.0, height)
+    bvoxel.render.Scene { sun, haze_m: std.f64.max(6000.0, 20.0 * height).to_f32(), space: space.to_f32(), crosshair: aiming }
+}
+
+priv fn camera_of(p: Pilot) -> bvoxel.render.Camera {
+    bvoxel.render.Camera { eye: p.eye, forward: look(p), up: view_up(p), fov_y: FOV }
+}
+
+// Meshes for the next frame, so that the view takes 3 to 5 ms also on a busy
+// computer. Detail then comes later, but the flight stays smooth.
+priv fn next_budget(now: u64, view_ns: u64) -> u64 {
+    if view_ns > 5000000 { return std.num.max(now * 2 / 3, 16) }
+    if view_ns < 3000000 { return std.num.min(now + 8, 256) }
+    now
+}
+
+priv fn lens_of(p: Pilot, height: u32) -> bvoxel.world.Lens {
+    bvoxel.world.Lens { eye: p.eye, height_px: height.to_f64(), fov_y: FOV.to_f64() }
+}
+
+/// What a frame costs the CPU, in microseconds.
+priv struct Timing { frames: Vec<u64> = [], view: Vec<u64> = [], late: u64 = 0 }
+
+priv fn part(all: [u64], percent: u64) -> f64 {
+    let sorted = all.to_vec()
+    sorted.sort()
+    sorted[(sorted.len() - 1) * percent / 100].to_f64() / 1000.0
+}
+
+priv fn report(t: Timing, cubes: u32) -> str {
+    if t.frames.is_empty() { return "no frames\n" }
+    "${t.frames.len()} frames, CPU p50 ${part(t.frames, 50)} p99 ${part(t.frames, 99)} max ${part(t.frames, 100)} ms, of it view p50 ${part(t.view, 50)} p99 ${part(t.view, 99)} ms, ${t.late} frames later than 20 ms, $cubes cubes in the last picture\n"
+}
+
+priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgpu.Gpu, bgpu_window.System, std.Log }
+    fails { bgpu_window.Error, bgpu.Error, std.sys.IoError, bvoxel.world.Damage, bvoxel.store.Error, mpm.Invalid, bbox3d.WorldError } {
+    if s.tour is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let world = bvoxel.world.World.open(s.dir, EARTH)?
+    defer bvoxel.world.World.close(move world)
+    std.sys.Stdio.write_out("$HELP\n${s.dir}: ${world.revision()} holes\n")?
+    let window = bgpu_window.Window.open(title: "bvoxel", width: 1600, height: 900)?
+    defer window.close()
+    let instance = bgpu.Instance.from_env(window.handle().display)
+    defer instance.close()
+    let surface = instance.create_surface(window.handle())?
+    defer surface.close()
+    let adapter = instance.request_adapter(compatible_surface: .Some(surface), power_preference: .HighPerformance)?
+    defer adapter.close()
+    let mode = mpm.gpu.preferred(adapter)
+    let d = adapter.request_device(required_features: mpm.gpu.required(mode).union(bvoxel.render.required()))?
+    defer d.close()
+    d.keep_errors()
+    let (width, height) = window.size()
+    let .Some(config) = surface.get_default_config(adapter, width, height) else {
+        fail bgpu.Error { kind: .Unavailable, message: "no usable presentation format" }
+    }
+    config.present_mode = .Fifo
+    config.format = .Bgra8UnormSrgb
+    surface.configure(d, config)
+    let r = bvoxel.render.Renderer.open(d, width, height, config.format)?
+    defer bvoxel.render.Renderer.close(move r)
+
+    let pilot = start_pilot()
+    let basin = Basin.open(d, mode, world, pilot.eye)?
+    defer Basin.close(move basin)
+    let sun = bvoxel.Frame.at(pilot.eye).direction([0.45, 0.75, 0.5])
+    let controls = new_controls()
+    let view_ = bvoxel.world.View.new(world.terrain(), lens_of(pilot, height))
+    let timing = Timing {}
+    // The same for the frames with water.
+    let wet = Timing {}
+    let loading = true
+    let cubes = 0u32
+    let budget = 96u64
+    let cooldown = 0.0f64
+    let frame_number = 0u32
+    let before = std.time.Timer.start()
+    while window.is_open() && !controls.quit {
+        while window.next_event() is .Some(e) { react(mut controls, e) }
+        if s.tour.is_some() {
+            script(mut controls, if loading { 0u32 } else { frame_number })
+            if frame_number > TOUR_FRAMES { break }
+        } else if controls.aiming {
+            controls.aiming = window.hold_mouse(true)
+            // Another window has the keyboard, and key releases go there.
+            if !window.is_mouse_held() { release_all(mut controls) }
+        } else { let _ = window.hold_mouse(false) }
+        let (w, h) = window.size()
+        if w == 0 || h == 0 {
+            std.time.sleep(std.time.millis(30))
+            continue
+        }
+        if w != config.width || h != config.height {
+            config.width = w
+            config.height = h
+            surface.configure(d, config)
+            r.resize(w, h)
+        }
+        let real = before.elapsed_ns().to_f64() * 1.0e-9
+        before = std.time.Timer.start()
+        // A hitch must not throw the eye far away.
+        let dt = if s.tour.is_some() { 1.0f64 / 60.0 } else { std.f64.min(real, 0.05) }
+        if !loading {
+            frame_number += 1
+            if frame_number > 1 && real > 0.020 { if basin.is_wet() { wet.late += 1 } else { timing.late += 1 } }
+        }
+        let clock = std.time.Timer.start()
+        pilot.gear = controls.gear
+        fly(mut pilot, world.terrain(), take_stick(mut controls), dt)
+        cooldown -= dt
+        if controls.digging && cooldown <= 0.0 && !loading {
+            if aim(mut pilot, world.terrain(), REACH_M) is .Some(at) {
+                let change = world.dig(hole(at, controls.radius_m))?
+                basin.publish(world, change)?
+                view_.invalidate(world.terrain(), change)
+                cooldown = DIG_EVERY_S
+            }
+        }
+        if controls.pour && !loading {
+            if aim(mut pilot, world.terrain(), REACH_M) is .Some(at) { let _ = basin.pour(world, at, pilot.eye)? }
+        }
+        controls.pour = false
+        basin.live(dt)?
+        let props = basin.props()?
+        let shown_props: Option<view bvoxel.render.Props> = if props is .Some(p) { .Some(p) } else { .None }
+        let begin = clock.elapsed_ns()
+        let progress = view_.update(world.terrain(), lens_of(pilot, h), if loading { LOADING } else { budget })
+        let viewed = clock.elapsed_ns() - begin
+        if !loading { budget = next_budget(budget, viewed) }
+        for n in view_.take_changes() { if view_.mesh(n) is .Some(m) { r.put(n, m)? } else { r.drop(n) } }
+        let prepared = clock.elapsed_ns()
+        let image = try { surface.get_current_texture(d)? } catch { e => {
+            if e is .Lost | .Validation { fail bgpu.Error { kind: .DeviceLost, message: "presentation failed: $e" } }
+            if e is .Outdated { surface.configure(d, config) }
+            std.time.sleep(std.time.millis(15))
+            continue
+        } }
+        // Waiting for the screen is not work.
+        clock = std.time.Timer.start()
+        let target = d.create_view(image.texture())
+        let shown = try r.show(target, camera_of(pilot), scene_at(height_m(pilot, EARTH), controls.aiming, sun), shown_props)
+        d.drop(target)
+        image.present(surface, d)
+        cubes = shown?
+        let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
+        let errors = d.take_errors()
+        if !errors.is_empty() { fail errors[0].clone() }
+        if !loading {
+            let whole = (prepared + clock.elapsed_ns()) / 1000
+            if props.is_some() {
+                wet.frames.push(whole)
+                wet.view.push(viewed / 1000)
+            } else {
+                timing.frames.push(whole)
+                timing.view.push(viewed / 1000)
+            }
+        }
+        if progress.waiting == 0 { loading = false }
+        if s.tour is .Some(dir) {
+            if !loading && is_picture(frame_number) {
+                let pixels = r.draw(camera_of(pilot), scene_at(height_m(pilot, EARTH), true, sun), shown_props)?
+                std.sys.Fs.write(std.path.join(dir, "tour-$frame_number.png"), bvoxel.render.png(config.width, config.height, pixels))?
+                before = std.time.Timer.start()
+            }
+        }
+    }
+    world.checkpoint()?
+    std.sys.Stdio.write_out("dry ${report(timing, cubes)}wet ${report(wet, cubes)}")?
+    if s.tour.is_some() { std.sys.Stdio.write_out("${basin.text()?}\n")? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { bgpu_window.Error, bgpu.Error, std.sys.IoError, bvoxel.world.Damage, bvoxel.store.Error, mpm.Invalid, bbox3d.WorldError } {
+    let .Some(s) = settings(std.os.args()) else {
+        std.sys.Stdio.eprintln("usage: explore [SAVE_DIR]\n       explore --tour PICTURE_DIR SAVE_DIR")
+        return 2
+    }
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null } { run(s)? } }
+    0
+}
+
+test "the work per frame falls fast and grows slowly" {
+    assert next_budget(96, 9000000) == 64 && next_budget(16, 9000000) == 16
+    assert next_budget(96, 1000000) == 104 && next_budget(96, 4000000) == 96
+}

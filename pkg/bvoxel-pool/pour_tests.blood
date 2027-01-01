@@ -1,0 +1,41 @@
+namespace bvoxel.pool
+
+priv fn small() -> bplanet.Terrain { bplanet.Terrain.new(bplanet.Planet { seed: 11, radius_m: 3000.0, relief_m: 0.0 }) }
+
+// Smooth ground without a cave.
+priv fn place(depth: f64) -> [f64; 3] {
+    let s = (3000.0 - depth) / (1.0f64 + 0.25 + 0.09).sqrt()
+    [s, 0.5 * s, -0.3 * s]
+}
+
+priv fn bubble(at: [f64; 3], radius_m: f64) -> bvoxel.Dig {
+    let q = bvoxel.Point.new((1024.0 * at[0]).to_i64(), (1024.0 * at[1]).to_i64(), (1024.0 * at[2]).to_i64())
+    bvoxel.Dig { from: q, to: q, radius: (radius_m * 1024.0).to_u32() }
+}
+
+test "water fills a ball in the open and only the room in a cave" {
+    provide { std.tasks.PoolTasks } {
+        let t = small()
+        let .Some(open) = pour(t, place(0.0), place(-20.0)) else { return assert false }
+        // 44.6 m3 less the crate, and eight drops in each cell of 0.15 m.
+        assert open.drops.len() > 100000 && open.drops.len() < 107000
+        assert pour(t, place(20.0), place(0.0)) is .None
+
+        let _ = t.dig(bubble(place(20.0), 1.6))
+        let .Some(cave) = pour(t, place(21.5), place(18.0)) else { return assert false }
+        assert cave.drops.len() > 10000 && cave.drops.len() < 45000
+        // The end of a tunnel that goes down at 45 degrees, seen along it.
+        let f = bvoxel.Frame.at(place(0.0))
+        let _ = t.dig(bvoxel.Dig { from: f.quanta(20.0, 0.0, 0.0), to: f.quanta(32.0, -12.0, 0.0), radius: 1536 })
+        let end = f.to_planet(32.0 + 1.05, -12.0 - 1.05, 0.0)
+        let .Some(tunnel) = pour(t, end, f.to_planet(20.0, 0.0, 0.0)) else { return assert false }
+        assert tunnel.drops.len() > 20000 && tunnel.drops.len() < 90000
+        let probe = bplanet.Probe.new()
+        for s in [open, cave, tunnel] {
+            for p in s.drops {
+                assert t.distance_m(mut probe, s.frame.to_planet(p[0], p[1], p[2])) > 0.1
+                for a in 0..3u64 { assert p[a] > s.corner[a] + 0.3 && p[a] < s.corner[a] + SIZE_M - 0.3 }
+            }
+        }
+    }
+}

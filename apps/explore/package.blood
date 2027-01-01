@@ -1,0 +1,22 @@
+Package {
+    name: "explore"
+    version: "0.1.0"
+    src: "."
+    entry: "explore.main"
+    deps: [
+        Dep { name: "bvoxel" }
+        Dep { name: "bplanet", caps: [.Scheduler] }
+        Dep { name: "bvoxel_store" }
+        Dep { name: "bvoxel_world", caps: [.Scheduler] }
+        Dep { name: "bvoxel_pool", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "mpm", caps: [.Scheduler] }
+        Dep { name: "mpm_gpu", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bbox3d", caps: [.Scheduler] }
+        Dep { name: "bvoxel_render", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_types", caps: [.Env] }
+        Dep { name: "bgpu_window", caps: [.Env], allow_ffi: true }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]
+    ffi: Ffi {}
+}

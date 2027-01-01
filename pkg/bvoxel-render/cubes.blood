@@ -1,0 +1,171 @@
+/// The meshes of the view on the GPU, drawn with one call.
+namespace bvoxel.render
+
+// 16 bytes per vertex: position in 1/1024 cells and material, then normal.
+priv const VERTEX_BYTES: u64 = 16
+priv const VERTICES: u64 = 8388608
+priv const INDICES: u64 = 33554432
+/// The most cubes in one picture.
+priv const DRAWS: u64 = 65536
+// Ranges grow in steps, so that a freed one mostly fits the next cube.
+priv const STEP: u64 = 64
+
+/// Rooms in a buffer. A freed room waits for a mesh of the same size class.
+priv struct Rooms {
+    size: u64
+    end: u64 = 0
+    free: Map<u64, Vec<u64>>
+}
+
+// Up to a quarter more than asked, in few classes.
+priv fn room_for(count: u64) -> u64 {
+    let step = STEP
+    while step * 8 < count { step *= 2 }
+    (count + step - 1) / step * step
+}
+
+priv fn take_room(mut r: Rooms, count: u64) -> Option<u64> {
+    let room = room_for(count)
+    if r.free.index_of_opt(room) is .Some(i) {
+        if !r.free.values_view()[i].is_empty() { return try r.free.pop_at(i) }
+    }
+    if r.end + room > r.size { return .None }
+    r.end += room
+    .Some(r.end - room)
+}
+
+priv fn free_room(mut r: Rooms, at: u64, count: u64) { r.free.push_entry(room_for(count), at) }
+
+@derive(Copy) priv struct Slot {
+    node: bvoxel.Node
+    vertex: u64
+    vertices: u64
+    index: u64
+    indices: u64
+}
+
+priv struct Cubes {
+    vertices: bgpu.Buffer
+    indices: bgpu.Buffer
+    places: bgpu.Buffer
+    calls: bgpu.Buffer
+    vertex_rooms: Rooms
+    index_rooms: Rooms
+    /// Close together in memory, because every picture reads all of them.
+    slots: Vec<Slot> = []
+    where_: Map<bvoxel.Node, u64>
+}
+
+priv fn open_cubes(d: bgpu.Device, mut resources: bgpu.Scope) -> Cubes needs { bgpu.Gpu, std.Log } {
+    let copy = bgpu_types.BufferUsages.COPY_DST
+    Cubes {
+        vertices: resources.keep(d.create_buffer(label: "cube vertices", size: VERTICES * VERTEX_BYTES, usage: bgpu_types.BufferUsages.VERTEX | copy)),
+        indices: resources.keep(d.create_buffer(label: "cube indices", size: INDICES * 2, usage: bgpu_types.BufferUsages.INDEX | copy)),
+        places: resources.keep(d.create_buffer(label: "cube places", size: DRAWS * 16, usage: bgpu_types.BufferUsages.VERTEX | copy)),
+        calls: resources.keep(d.create_buffer(label: "cube calls", size: DRAWS * 20, usage: bgpu_types.BufferUsages.INDIRECT | copy)),
+        vertex_rooms: Rooms { size: VERTICES, free: Map.new() },
+        index_rooms: Rooms { size: INDICES, free: Map.new() },
+        where_: Map.new(),
+    }
+}
+
+priv fn drop_cube(mut c: Cubes, n: bvoxel.Node) {
+    let .Some(at) = c.where_.remove(n) else { return }
+    let old = c.slots[at]
+    free_room(mut c.vertex_rooms, old.vertex, old.vertices)
+    free_room(mut c.index_rooms, old.index, old.indices)
+    let last = c.slots[c.slots.len() - 1]
+    c.slots.truncate(c.slots.len() - 1)
+    if last.node != n {
+        c.slots[at] = last
+        c.where_.insert(last.node, at)
+    }
+}
+
+priv fn snorm(x: f32) -> u16 {
+    let i = (std.f32.clamp(x, -1.0, 1.0) * 32767.0).round().to_i32()
+    (if i < 0 { i + 65536 } else { i }).to_u16()
+}
+
+priv fn packed_vertices(m: bvoxel.Mesh) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(8 * m.vertices.len())
+    for v in m.vertices {
+        for x in [v.at[0].to_u16(), v.at[1].to_u16(), v.at[2].to_u16(), v.material, snorm(v.normal[0]), snorm(v.normal[1]), snorm(v.normal[2]), 0u16] { out.push(x) }
+    }
+    out
+}
+
+// A write lands after all earlier submissions, so a freed room can be used again at once.
+priv fn put_cube(mut c: Cubes, d: bgpu.Device, n: bvoxel.Node, m: bvoxel.Mesh) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    drop_cube(mut c, n)
+    if m.indices.is_empty() { return }
+    assert m.vertices.len() < 65536
+    if c.slots.len() == DRAWS { fail bgpu.Error { kind: .OutOfMemory, message: "too many terrain cubes" } }
+    let .Some(vertex) = take_room(mut c.vertex_rooms, m.vertices.len()) else {
+        fail bgpu.Error { kind: .OutOfMemory, message: "no room for more terrain vertices" }
+    }
+    let .Some(index) = take_room(mut c.index_rooms, m.indices.len()) else {
+        fail bgpu.Error { kind: .OutOfMemory, message: "no room for more terrain indices" }
+    }
+    d.write_buffer(c.vertices, vertex * VERTEX_BYTES, bgpu.bytes_of(packed_vertices(m)))
+    let short: Vec<u16> = Vec.with_capacity(m.indices.len() + 1)
+    for i in m.indices { short.push(i.to_u16()) }
+    // Copies come in multiples of four bytes.
+    if short.len() % 2 == 1 { short.push(0) }
+    d.write_buffer(c.indices, index * 2, bgpu.bytes_of(short))
+    c.where_.insert(n, c.slots.len())
+    c.slots.push(Slot { node: n, vertex, vertices: m.vertices.len(), index, indices: m.indices.len() })
+}
+
+/// The camera in planet space, relative to a lattice point near the eye. From
+/// there every vertex has an exact f32 position, equal in both cubes that
+/// share it.
+priv struct Anchor {
+    cell: bvoxel.Point
+    eye: [f32; 3]
+}
+
+priv fn anchor_at(eye: [f64; 3]) -> Anchor {
+    let a: [i64; 3] = [0; 3]
+    let rest: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        a[i] = (4.0 * eye[i]).floor().to_i64()
+        rest[i] = (eye[i] - 0.25 * a[i].to_f64()).to_f32()
+    }
+    Anchor { cell: bvoxel.Point.new(a[0], a[1], a[2]), eye: rest }
+}
+
+/// Planes through the eye, with their normals towards the picture.
+priv fn view_planes(right: [f32; 3], up: [f32; 3], forward: [f32; 3], sx: f32, sy: f32) -> [[f32; 3]; 4] {
+    [normalized(plus(right, forward, 1.0 / sx)), normalized(plus([-right[0], -right[1], -right[2]], forward, 1.0 / sx)),
+     normalized(plus(up, forward, 1.0 / sy)), normalized(plus([-up[0], -up[1], -up[2]], forward, 1.0 / sy))]
+}
+
+/// Fill the buffers with the cubes that can be in the picture. Returns how many.
+priv fn choose_cubes(c: Cubes, d: bgpu.Device, a: Anchor, planes: [[f32; 3]; 4]) -> u32 needs { bgpu.Gpu, std.Log } {
+    let places: Vec<f32> = []
+    let calls: Vec<u32> = []
+    let count = 0u32
+    for s in c.slots {
+        let size = 8i64 << s.node.level.to_i64()
+        let x = (0.25 * (s.node.at.x * size - a.cell.x).to_f64()).to_f32()
+        let y = (0.25 * (s.node.at.y * size - a.cell.y).to_f64()).to_f32()
+        let z = (0.25 * (s.node.at.z * size - a.cell.z).to_f64()).to_f32()
+        let half = 0.125 * size.to_f32()
+        let (cx, cy, cz) = (x + half - a.eye[0], y + half - a.eye[1], z + half - a.eye[2])
+        let hidden = false
+        for p in planes {
+            let reach = half * (p[0].abs() + p[1].abs() + p[2].abs())
+            if cx * p[0] + cy * p[1] + cz * p[2] < -reach { hidden = true }
+        }
+        if hidden { continue }
+        for f in [x, y, z, size.to_f32() / 32768.0] { places.push(f) }
+        for u in [s.indices.to_u32(), 1u32, s.index.to_u32(), s.vertex.to_u32(), count] { calls.push(u) }
+        count += 1
+    }
+    if count > 0 {
+        d.write_buffer(c.places, 0, bgpu.bytes_of(places))
+        d.write_buffer(c.calls, 0, bgpu.bytes_of(calls))
+    }
+    count
+}

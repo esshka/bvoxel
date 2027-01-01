@@ -3,49 +3,32 @@ namespace mine
 priv const WIDTH: u32 = 1280
 priv const HEIGHT: u32 = 800
 
+/// In the local metres of the mine.
 priv struct Shot {
     name: str
-    eye: [f32; 3]
-    target: [f32; 3]
-    up: [f32; 3] = [0.0, 1.0, 0.0]
+    eye: [f64; 3]
+    target: [f64; 3]
     near: f32 = 0.05
-    space: bool = false
+    space: f32 = 0.0
     /// Leave out the rock in front of this local z.
-    cut: Option<f32> = .None
-}
-
-priv fn cut_away(v: [f32], indices: [u32], z: f32) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for t in 0..indices.len() / 3 {
-        let keep = true
-        for k in 0..3u64 { if v[8 * indices[3 * t + k].to_u64() + 2] > z { keep = false } }
-        if keep { for k in 0..3u64 { out.push(indices[3 * t + k]) } }
-    }
-    out
+    cut: Option<f64> = .None
 }
 
 /// Updates the view for the camera and writes one PNG. Returns what was built.
-priv fn take(mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View, t: bplanet.Terrain, f: bvoxel.physics.Frame, shot: Shot,
-             boxes: [f32], water: Option<bgpu.Buffer>, count: u32, dir: str) -> str
+priv fn take(mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View, t: bplanet.Terrain, f: bvoxel.Frame, shot: Shot,
+             props: Option<view bvoxel.render.Props>, dir: str) -> str
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bgpu.Error, std.sys.IoError } {
-    let camera = bvoxel.render.Camera { eye: shot.eye, target: shot.target, up: shot.up, near: shot.near }
+    let (e, g) = (shot.eye, shot.target)
+    let camera = bvoxel.render.Camera {
+        eye: f.to_planet(e[0], e[1], e[2]), forward: f.direction([g[0] - e[0], g[1] - e[1], g[2] - e[2]]), up: f.y, near: shot.near,
+    }
     let clock = std.time.Timer.start()
-    let eye = f.to_planet(shot.eye[0].to_f64(), shot.eye[1].to_f64(), shot.eye[2].to_f64())
-    let built = v.finish(t, bvoxel.world.Lens { eye, height_px: HEIGHT.to_f64(), fov_y: camera.fov_y.to_f64() })
+    let built = v.finish(t, bvoxel.world.Lens { eye: camera.eye, height_px: HEIGHT.to_f64(), fov_y: camera.fov_y.to_f64() })
     let ms = clock.elapsed_ms()
-    let (vertices, all) = v.triangles(f)
-    let indices = if shot.cut is .Some(z) { cut_away(vertices, all, z) } else { all }
-    r.set_mesh(vertices, indices)?
-    let centre = f.to_local([0.0, 0.0, 0.0])
-    let scene = bvoxel.render.Scene {
-        sun: [0.45, 0.75, 0.5], centre: [centre[0].to_f32(), centre[1].to_f32(), centre[2].to_f32()], space: shot.space,
-    }
-    let drops: Option<bvoxel.render.Water> = .None
-    if water is .Some(buffer) {
-        let o = water_origin()
-        drops = .Some(bvoxel.render.Water { buffer, count, origin: [o.x, o.y, o.z], cell_m: 0.15 })
-    }
-    let image = r.draw(camera, scene, boxes, drops)?
+    for n in v.take_changes() { if v.mesh(n) is .Some(m) { r.put(n, m)? } else { r.drop(n) } }
+    let scene = bvoxel.render.Scene { sun: f.direction([0.45, 0.75, 0.5]), space: shot.space }
+    if shot.cut is .Some(z) { scene.cut = .Some(bvoxel.render.Cut { point: f.to_planet(0.0, 0.0, z), normal: f.z }) }
+    let image = r.draw(camera, scene, props)?
     std.sys.Fs.write(std.path.join(dir, "${shot.name}.png"), bvoxel.render.png(WIDTH, HEIGHT, image))?
-    "${shot.name}: ${v.cubes()} cubes, $built built in $ms ms, ${indices.len() / 3} triangles"
+    "${shot.name}: ${v.cubes()} cubes, $built built in $ms ms"
 }

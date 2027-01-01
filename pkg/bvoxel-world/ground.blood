@@ -8,13 +8,16 @@ pub struct Ground {
     priv revision: u64
 }
 
-pub fn Ground.open(w: World, mut bodies: bbox3d.World, frame: bvoxel.physics.Frame, liquid: bphysics.Liquid) -> Ground
+pub fn Ground.open(w: World, mut bodies: bbox3d.World, frame: bvoxel.Frame, liquid: bphysics.Liquid) -> Ground
     needs { std.tasks.Tasks } fails { mpm.Invalid, bbox3d.WorldError } {
     let site = bvoxel.physics.Site.open(w.terrain(), frame, liquid.options())
     let colliders = bvoxel.physics.Colliders.open(mut bodies, site)?
     let field = site.field(liquid)?
     Ground { site, colliders, field, revision: w.revision() }
 }
+
+/// Take the colliders out of the world, before another ground comes.
+pub fn Ground.remove(g: Ground, mut bodies: bbox3d.World) fails { bbox3d.WorldError } { g.colliders.remove(mut bodies)? }
 
 /// For System.open and System.patch_terrain.
 pub fn Ground.field(g: Ground) -> view mpm.Field from { g } { g.field }

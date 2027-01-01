@@ -6,7 +6,7 @@ namespace bvoxel.physics
 pub const CHUNK: i64 = 32
 
 pub struct Site {
-    priv frame: Frame
+    priv frame: bvoxel.Frame
     /// Collider chunks that cover the domain.
     priv chunks: bvoxel.Box
     priv box: bvoxel.Box
@@ -17,7 +17,7 @@ pub struct Site {
 }
 
 /// The fluid domain is placed in the frame by its own origin.
-pub fn Site.open(t: bplanet.Terrain, frame: Frame, water: bphysics.Water) -> Site needs { std.tasks.Tasks } {
+pub fn Site.open(t: bplanet.Terrain, frame: bvoxel.Frame, water: bphysics.Water) -> Site needs { std.tasks.Tasks } {
     let size = (water.cell_m * water.side.to_f32()).to_f64()
     let o = water.origin
     let lo: [f64; 3] = [std.f64.INFINITY; 3]
@@ -142,7 +142,8 @@ pub fn Site.update_field(s: Site, mut f: mpm.Field, changed: bvoxel.Box) -> Vec<
         let y = if c & 2 == 0 { b.lo.y } else { b.hi.y }
         let z = if c & 4 == 0 { b.lo.z } else { b.hi.z }
         let p = s.frame.cell_to_local(x.to_f64(), y.to_f64(), z.to_f64())
-        let g: [f32; 3] = [(p.x - s.origin.x) / s.cell_m, (p.y - s.origin.y) / s.cell_m, (p.z - s.origin.z) / s.cell_m]
+        let g: [f32; 3] = [(p[0].to_f32() - s.origin.x) / s.cell_m, (p[1].to_f32() - s.origin.y) / s.cell_m,
+                            (p[2].to_f32() - s.origin.z) / s.cell_m]
         for a in 0..3u64 {
             lo[a] = std.f32.min(lo[a], g[a])
             hi[a] = std.f32.max(hi[a], g[a])

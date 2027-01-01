@@ -1,5 +1,6 @@
 Package {
     name: "bvoxel_physics"
+    version: "0.1.0"
     src: "."
     deps: [
         Dep { name: "bvoxel" }

@@ -19,6 +19,7 @@ priv struct Shell { seams: u8, mesh: bvoxel.Mesh }
 pub struct View {
     priv tree: bvoxel.Tree
     priv shells: Map<bvoxel.Node, Shell>
+    priv changed: Set<bvoxel.Node>
 }
 
 /// Meshes built by a call, and cubes that still wait for their turn.
@@ -27,7 +28,7 @@ pub struct View {
 /// Call update before the first use.
 pub fn View.new(t: bplanet.Terrain, lens: Lens) -> View {
     let roots = bvoxel.roots(t.planet().radius_m + t.planet().highest_m())
-    View { tree: bvoxel.Tree.new(roots, lens.eye_of(), { n => t.judge(n) }), shells: Map.new() }
+    View { tree: bvoxel.Tree.new(roots, lens.eye_of(), { n => t.judge(n) }), shells: Map.new(), changed: Set.new() }
 }
 
 pub fn View.cubes(v: View) -> u64 { v.shells.len() }
@@ -60,9 +61,13 @@ pub fn View.invalidate(mut v: View, t: bplanet.Terrain, c: Change) {
 pub fn View.update(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64) -> Progress needs { std.tasks.Tasks } {
     v.tree.follow(lens.eye_of(), budget, { n => t.judge(n) })
     let (drawn, gone) = v.tree.take_changes()
-    for n in gone { let _ = v.shells.remove(n) }
+    for n in gone {
+        let _ = v.shells.remove(n)
+        let _ = v.changed.insert(n)
+    }
     let missing = drawn.filter { p => if v.shells.get_view(p.node) is .Some(s) { s.seams != p.seams } else { true } }
     let built = std.tasks.par_map_dynamic(missing, 4, { p => build(t, p) })
+    for p in missing { let _ = v.changed.insert(p.node) }
     for i in 0..missing.len() { v.shells.insert(missing[i].node, Shell { seams: missing[i].seams, mesh: built[i].clone() }) }
     Progress { built: missing.len(), waiting: v.tree.waiting() }
 }
@@ -77,23 +82,15 @@ pub fn View.finish(mut v: View, t: bplanet.Terrain, lens: Lens) -> u64 needs { s
     }
 }
 
-/// Eight floats per vertex (position in the frame, material, normal, zero)
-/// and the indices, as bvoxel_render takes them.
-pub fn View.triangles(v: View, f: bvoxel.physics.Frame) -> (Vec<f32>, Vec<u32>) {
-    let vertices: Vec<f32> = []
-    let indices: Vec<u32> = []
-    for n in v.shells.keys_view() {
-        let .Some(shell) = v.shells.get_view(n) else { continue }
-        let base = (vertices.len() / 8).to_u32()
-        let lo = n.samples().lo
-        let unit = (1i64 << n.level.to_i64()).to_f64() / bvoxel.UNIT.to_f64()
-        for q in shell.mesh.vertices {
-            let at = f.cell_to_local(lo.x.to_f64() + unit * q.at[0].to_f64(), lo.y.to_f64() + unit * q.at[1].to_f64(),
-                                     lo.z.to_f64() + unit * q.at[2].to_f64())
-            let up = f.turn(q.normal)
-            for x in [at.x, at.y, at.z, q.material.to_f32(), up[0], up[1], up[2], 0.0f32] { vertices.push(x) }
-        }
-        for i in shell.mesh.indices { indices.push(base + i) }
-    }
-    (vertices, indices)
+/// The cubes that were built, replaced or removed since the last call. Ask
+/// mesh for each: none means it is gone.
+pub fn View.take_changes(mut v: View) -> Vec<bvoxel.Node> {
+    let out = v.changed.items_view().to_vec()
+    v.changed.clear()
+    out
+}
+
+pub fn View.mesh(v: View, n: bvoxel.Node) -> Option<view bvoxel.Mesh> from { v } {
+    let .Some(shell) = v.shells.get_view(n) else { return .None }
+    .Some(shell.mesh)
 }

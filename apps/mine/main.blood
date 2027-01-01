@@ -41,7 +41,7 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
     let adapter = instance.request_adapter(power_preference: .HighPerformance)?
     defer adapter.close()
     let mode = mpm.gpu.preferred(adapter)
-    let d = adapter.request_device(required_features: mpm.gpu.required(mode))?
+    let d = adapter.request_device(required_features: mpm.gpu.required(mode).union(bvoxel.render.required()))?
     defer d.close()
     d.keep_errors()
     let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?
@@ -54,14 +54,14 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
 }
 
 priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View,
-                    frame: bvoxel.physics.Frame, all: [bvoxel.Dig], dir: str, out: str) -> u64
+                    frame: bvoxel.Frame, all: [bvoxel.Dig], dir: str, out: str) -> u64
     needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
     let w = bvoxel.world.World.open(dir, EARTH)?
     defer bvoxel.world.World.close(move w)
     check(w.revision() == 0, "the save directory is new")?
-    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: true }, [], .None, 0, out)?)?
-    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "2-flight", eye: [-900.0, 420.0, 1400.0], target: [0.0, 0.0, 0.0], near: 1.0 }, [], .None, 0, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: 1.0 }, .None, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "2-flight", eye: [-900.0, 420.0, 1400.0], target: [0.0, 0.0, 0.0], near: 1.0 }, .None, out)?)?
 
     for i in 0..2u64 {
         let change = w.dig(all[i])?
@@ -69,17 +69,15 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
     }
     check(w.terrain().regions().len() == 8, "the gallery changed 8 regions")?
     let clock = std.time.Timer.start()
-    let s = start(d, mode, w, frame)?
-    defer Session.close(move s)
+    let s = bvoxel.pool.Pool.open(d, mode, w, start(frame))?
+    defer bvoxel.pool.Pool.close(move s)
     say("ground ready in ${clock.elapsed_ms()} ms")?
     s.run(150)?
-    let held = s.count()?
+    let held = s.count(-5.0)?
     say(held.text())?
-    check(held.deep == 0 && held.in_rock * 1000 < held.total, "the basin holds its water")?
-    let drops = s.sim.particle_buffer()
-    let count = held.total.to_u32()
-    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "3-basin", eye: [3.5, 4.0, 7.0], target: [-3.8, -1.0, 0.0] }, s.boxes()?, .Some(drops), count, out)?)?
-    say(take(mut r, mut v, w.terrain(), frame, section("4-closed"), s.boxes()?, .Some(drops), count, out)?)?
+    check(held.low == 0 && held.in_rock * 1000 < held.total, "the basin holds its water")?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "3-basin", eye: [3.5, 4.0, 7.0], target: [-3.8, -1.0, 0.0] }, .Some(s.props()?), out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, section("4-closed"), .Some(s.props()?), out)?)?
 
     clock = std.time.Timer.start()
     let change = w.dig(all[2])?
@@ -88,13 +86,13 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
     v.invalidate(w.terrain(), change)
     say("live dig: saved and cut in $saved ms, colliders and water field in ${clock.elapsed_ms() - saved} ms")?
     s.run(45)?
-    say(take(mut r, mut v, w.terrain(), frame, section("5-breakthrough"), s.boxes()?, .Some(drops), count, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, section("5-breakthrough"), .Some(s.props()?), out)?)?
     s.run(400)?
-    let fell = s.count()?
+    let fell = s.count(-5.0)?
     say(fell.text())?
-    check(fell.deep * 2 > fell.total, "most of the water went down the new shaft")?
+    check(fell.low * 2 > fell.total, "most of the water went down the new shaft")?
     check(fell.in_rock * 1000 < fell.total, "no water is in the rock")?
-    say(take(mut r, mut v, w.terrain(), frame, section("6-flooded"), s.boxes()?, .Some(drops), count, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, section("6-flooded"), .Some(s.props()?), out)?)?
 
     w.checkpoint()?
     let last = w.dig(all[3])?
@@ -103,7 +101,7 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
 }
 
 priv fn second_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View,
-                     frame: bvoxel.physics.Frame, all: [bvoxel.Dig], dir: str, out: str, before: u64)
+                     frame: bvoxel.Frame, all: [bvoxel.Dig], dir: str, out: str, before: u64)
     needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
     let clock = std.time.Timer.start()
@@ -111,15 +109,14 @@ priv fn second_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.rende
     defer bvoxel.world.World.close(move w)
     say("opened again in ${clock.elapsed_ms()} ms")?
     check(w.revision() == 4 && digest(w.terrain(), all) == before, "every sample of the mine came back")?
-    let s = start(d, mode, w, frame)?
-    defer Session.close(move s)
+    let s = bvoxel.pool.Pool.open(d, mode, w, start(frame))?
+    defer bvoxel.pool.Pool.close(move s)
     s.run(450)?
-    let fell = s.count()?
+    let fell = s.count(-5.0)?
     say(fell.text())?
-    check(fell.deep * 2 > fell.total && fell.in_rock * 1000 < fell.total, "water runs through the saved mine")?
-    let drops = Option.Some(s.sim.particle_buffer())
-    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "7-inside", eye: [4.6, -8.0, 0.6], target: [-3.0, -9.6, 0.0] }, s.boxes()?, drops, fell.total.to_u32(), out)?)?
-    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "8-leaving", eye: [0.0, 60.0, 90.0], target: [0.0, 0.0, 0.0], near: 0.5 }, s.boxes()?, drops, fell.total.to_u32(), out)?)?
+    check(fell.low * 2 > fell.total && fell.in_rock * 1000 < fell.total, "water runs through the saved mine")?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "7-inside", eye: [4.6, -8.0, 0.6], target: [-3.0, -9.6, 0.0] }, .Some(s.props()?), out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "8-leaving", eye: [0.0, 60.0, 90.0], target: [0.0, 0.0, 0.0], near: 0.5 }, .Some(s.props()?), out)?)?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }

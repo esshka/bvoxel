@@ -1,0 +1,22 @@
+Package {
+    name: "bvoxel_pool"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "bvoxel" }
+        Dep { name: "bplanet", caps: [.Scheduler] }
+        Dep { name: "bvoxel_physics", caps: [.Scheduler] }
+        Dep { name: "bvoxel_world", caps: [.Scheduler] }
+        Dep { name: "bvoxel_render", caps: [.Env], allow_ffi: true }
+        Dep { name: "bphysics", caps: [.Scheduler] }
+        Dep { name: "bphysics_gpu", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bbox3d", caps: [.Scheduler] }
+        Dep { name: "mpm", caps: [.Scheduler] }
+        Dep { name: "mpm_gpu", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_types", caps: [.Env] }
+    ]
+    caps: [.Env, .Scheduler]
+    test_caps: [.Fs, .Env, .Scheduler]
+    ffi: Ffi {}
+}

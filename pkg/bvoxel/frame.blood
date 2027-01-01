@@ -1,5 +1,5 @@
 /// A fixed piece of the planet with +Y up, where f32 metres are precise.
-namespace bvoxel.physics
+namespace bvoxel
 
 pub struct Frame {
     /// Planet metres of the local origin, then the local axes in planet space.
@@ -42,22 +42,19 @@ pub fn Frame.to_local(f: Frame, p: [f64; 3]) -> [f64; 3] {
 }
 
 /// Local metres of a lattice position. Fractions of a cell are allowed.
-pub fn Frame.cell_to_local(f: Frame, x: f64, y: f64, z: f64) -> bbox3d.Vec3 {
-    let p = f.to_local([0.25 * x, 0.25 * y, 0.25 * z])
-    bbox3d.Vec3.new(p[0].to_f32(), p[1].to_f32(), p[2].to_f32())
-}
+pub fn Frame.cell_to_local(f: Frame, x: f64, y: f64, z: f64) -> [f64; 3] { f.to_local([0.25 * x, 0.25 * y, 0.25 * z]) }
 
 priv fn to_quanta(m: f64) -> i64 { (m * 1024.0).round_ties_even().to_i64() }
 
 /// Planet point in quanta, for an edit.
-pub fn Frame.quanta(f: Frame, x: f64, y: f64, z: f64) -> bvoxel.Point {
+pub fn Frame.quanta(f: Frame, x: f64, y: f64, z: f64) -> Point {
     let p = f.to_planet(x, y, z)
-    bvoxel.Point.new(to_quanta(p[0]), to_quanta(p[1]), to_quanta(p[2]))
+    Point.new(to_quanta(p[0]), to_quanta(p[1]), to_quanta(p[2]))
 }
 
-/// A planet direction in local axes.
-pub fn Frame.turn(f: Frame, v: [f32; 3]) -> [f32; 3] {
-    let d: [f64; 3] = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
-    [(d[0] * f.x[0] + d[1] * f.x[1] + d[2] * f.x[2]).to_f32(), (d[0] * f.y[0] + d[1] * f.y[1] + d[2] * f.y[2]).to_f32(),
-     (d[0] * f.z[0] + d[1] * f.z[1] + d[2] * f.z[2]).to_f32()]
+/// A local direction in planet axes.
+pub fn Frame.direction(f: Frame, v: [f64; 3]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 { out[i] = v[0] * f.x[i] + v[1] * f.y[i] + v[2] * f.z[i] }
+    out
 }
