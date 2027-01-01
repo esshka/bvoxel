@@ -34,7 +34,7 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   the same to the last bit. See [the measurements](docs/benchmarks.md).
 - `View.finish` settles the detail before it builds, so it returns fewer meshes.
 - `bvoxel.mesh` takes at most 63 cells per side and 31 with seams, not 64.
-- bphysics 0.2.0 is a Git submodule in `vendor/bphysics`, with bcompute 0.2.0
+- bphysics 0.2.1 is a Git submodule in `vendor/bphysics`, with bcompute 0.2.1
   inside. An existing clone needs `git submodule update --init --recursive`. The
   namespaces `bcompute.gpu`, `mpm.gpu` and `bphysics.gpu` are now `bcompute_gpu`,
   `mpm_gpu` and `bphysics_gpu`, also in the API of `bvoxel_gpu`.

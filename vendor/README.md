@@ -1,7 +1,7 @@
 # Dependencies
 
-[bphysics](https://github.com/esshka/bphysics) is a Git submodule at v0.2.0. It brings bbox3d, and inside of it
-[bcompute](https://github.com/esshka/bcompute) at v0.2.0 with [bgpu and bnaga](https://github.com/esshka/bcompute/blob/v0.2.0/vendor/README.md).
+[bphysics](https://github.com/esshka/bphysics) is a Git submodule at v0.2.1. It brings bbox3d, and inside of it
+[bcompute](https://github.com/esshka/bcompute) at v0.2.1 with [bgpu and bnaga](https://github.com/esshka/bcompute/blob/v0.2.1/vendor/README.md).
 Nothing here is changed for bvoxel. After a clone without `--recurse-submodules`, run
 `git submodule update --init --recursive`.
 
@@ -11,10 +11,10 @@ Nothing here is changed for bvoxel. After a clone without `--recurse-submodules`
 ## Update
 
 Change bcompute and bphysics in their own repositories and release them first. Then move the submodule, here to
-v0.2.1. Stage it before the second command, which goes back to the staged commit.
+v0.2.2. Stage it before the second command, which goes back to the staged commit.
 
 ```sh
-git -C vendor/bphysics fetch --tags && git -C vendor/bphysics checkout v0.2.1 && git add vendor/bphysics
+git -C vendor/bphysics fetch --tags && git -C vendor/bphysics checkout v0.2.2 && git add vendor/bphysics
 git submodule update --init --recursive
 ```
 
