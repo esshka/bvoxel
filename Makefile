@@ -18,7 +18,6 @@ check:
 # Tests tagged gpu need an adapter.
 test:
 	$(BLOOD) test pkg apps --release
-	$(BLOOD) test vendor/mpm-gpu/live_tests.blood --release
 
 # A window on the planet. The holes are kept in saves/earth.
 explore: build/explore

@@ -103,7 +103,7 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 | [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
 | [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) | Window, checked demo with water, timing of the view |
 | [explore-web](apps/explore-web) | Entry point of the window as a WebAssembly module for the live page |
-| [vendor](vendor/README.md) | bphysics v0.1.0 as a submodule, with bcompute, bgpu and bbox3d inside, and four packages with local additions |
+| [vendor](vendor/README.md) | bphysics v0.2.0 as a submodule, with bcompute, bgpu and bbox3d inside |
 | [site](site) | Static GitHub Pages landing and the live page |
 
 ## Verification and limits
