@@ -1,0 +1,17 @@
+Package {
+    name: "explore"
+    src: "."
+    entry: "explore.main"
+    deps: [
+        Dep { name: "bvoxel" }
+        Dep { name: "bplanet", caps: [.Scheduler] }
+        Dep { name: "bvoxel_store" }
+        Dep { name: "bvoxel_world", caps: [.Scheduler] }
+        Dep { name: "bvoxel_render", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_types", caps: [.Env] }
+        Dep { name: "bgpu_window", caps: [.Env], allow_ffi: true }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]
+    ffi: Ffi {}
+}

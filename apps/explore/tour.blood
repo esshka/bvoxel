@@ -1,0 +1,29 @@
+/// A flight without hands: along the ground, up to space, back, and digging.
+namespace explore
+
+priv const TOUR_FRAMES: u32 = 900
+
+/// The start, the flight, two heights in space, the return, the shaft.
+priv fn is_picture(frame: u32) -> bool { frame is 1 | 230 | 330 | 470 | 719 | 900 }
+
+priv fn hold(mut c: Controls, a: u32) { let _ = c.held.insert(a) }
+
+priv fn script(mut c: Controls, frame: u32) {
+    release_all(mut c)
+    c.radius_m = 3.0
+    if frame == 0 { return }
+    if frame < 240 {
+        hold(mut c, AHEAD)
+        c.turn = 0.004
+    } else if frame < 480 {
+        hold(mut c, RISE)
+        hold(mut c, FAST)
+    } else if frame < 720 {
+        hold(mut c, SINK)
+        hold(mut c, FAST)
+    } else {
+        // Look down in half a second, then dig a shaft and follow it.
+        if frame < 750 { c.tilt = -0.035 } else { c.digging = true }
+        if frame > 840 { hold(mut c, AHEAD) }
+    }
+}

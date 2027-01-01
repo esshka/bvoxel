@@ -1,0 +1,54 @@
+namespace explore
+
+priv fn small() -> bplanet.Terrain { bplanet.Terrain.new(bplanet.Planet { seed: 5, radius_m: 3000.0, relief_m: 30.0 }) }
+
+priv fn over(t: bplanet.Terrain, dir: [f64; 3], height: f64) -> [f64; 3] {
+    let u = unit(dir)
+    let r = t.planet().radius_m + t.planet().height_m(u[0] * 3000.0, u[1] * 3000.0, u[2] * 3000.0)
+    scaled(u, r + height)
+}
+
+test "a flight around the planet keeps the eye level and out of the rock" {
+    let t = small()
+    let p = new_pilot(over(t, [1.0, 0.3, -0.2], 20.0), [0.0, 1.0, 0.0])
+    p.pitch = -0.3
+    let start = p.eye
+    let probe = bplanet.Probe.new()
+    let turned = 0.0f64
+    for i in 0..3000u32 {
+        let before = p.eye
+        fly(mut p, t, Stick { ahead: 1.0, fast: true, turn: if i % 50 == 0 { 0.1 } else { 0.0 }, right: if i % 200 > 150 { 1.0 } else { 0.0 } }, 1.0 / 60.0)
+        assert dot(p.heading, view_up(p)).abs() < 0.01 && (dot(p.heading, p.heading) - 1.0).abs() < 1.0e-9
+        assert t.distance_m(mut probe, p.eye) > 0.05
+        turned += dot(add(p.eye, before, -1.0), add(p.eye, before, -1.0)).sqrt()
+    }
+    // It slides over the ground and does not stop at it.
+    assert turned > 500.0 && dot(add(p.eye, start, -1.0), add(p.eye, start, -1.0)).sqrt() > 50.0
+}
+
+test "you dig where you look, and a held button makes a tunnel" {
+    provide { std.tasks.PoolTasks } {
+        let t = small()
+        let p = new_pilot(over(t, [1.0, 0.1, 0.4], 5.0), [0.0, 0.0, 1.0])
+        p.pitch = -1.5
+        let .Some(first) = aim(mut p, t, 60.0) else { return assert false }
+        let far = dot(add(first, p.eye, -1.0), add(first, p.eye, -1.0)).sqrt()
+        assert far > 2.0 && far < 9.0
+        let last = far
+        for _ in 0..8 {
+            let .Some(at) = aim(mut p, t, 60.0) else { return assert false }
+            let d = hole(at, 1.5)
+            assert d.valid() && t.dig(d).len() > 0
+            let .Some(next) = aim(mut p, t, 60.0) else { return assert false }
+            let deeper = dot(add(next, p.eye, -1.0), add(next, p.eye, -1.0)).sqrt()
+            assert deeper > last + 1.0
+            last = deeper
+        }
+        p.pitch = 1.0
+        assert aim(mut p, t, 60.0) is .None
+        // The eye can go down the hole.
+        p.pitch = -1.55
+        for _ in 0..240 { fly(mut p, t, Stick { ahead: 1.0 }, 1.0 / 60.0) }
+        assert height_m(p, t.planet()) < -2.0
+    }
+}

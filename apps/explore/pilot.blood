@@ -1,0 +1,122 @@
+/// The flying eye. It knows the planet and nothing of windows.
+namespace explore
+
+/// What the person holds down now, and how the mouse moved since last time.
+@derive(Copy) priv struct Stick {
+    ahead: f64 = 0.0
+    right: f64 = 0.0
+    up: f64 = 0.0
+    fast: bool = false
+    turn: f64 = 0.0
+    tilt: f64 = 0.0
+}
+
+priv struct Pilot {
+    /// Metres from the centre of the planet.
+    eye: [f64; 3]
+    /// Level direction of view.
+    heading: [f64; 3]
+    pitch: f64 = 0.0
+    velocity: [f64; 3] = [0.0, 0.0, 0.0]
+    /// Changed with the wheel.
+    gear: f64 = 1.0
+    probe: bplanet.Probe
+}
+
+priv const BODY_M: f64 = 0.6
+
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn add(a: [f64; 3], b: [f64; 3], s: f64) -> [f64; 3] { [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]] }
+priv fn unit(v: [f64; 3]) -> [f64; 3] {
+    let n = dot(v, v).sqrt()
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+priv fn new_pilot(eye: [f64; 3], towards: [f64; 3]) -> Pilot {
+    let up = unit(eye)
+    Pilot { eye, heading: unit(add(towards, up, -dot(towards, up))), probe: bplanet.Probe.new() }
+}
+
+priv fn view_up(p: Pilot) -> [f64; 3] { unit(p.eye) }
+priv fn look(p: Pilot) -> [f64; 3] { add(scaled(p.heading, p.pitch.cos()), view_up(p), p.pitch.sin()) }
+priv fn scaled(v: [f64; 3], s: f64) -> [f64; 3] { [v[0] * s, v[1] * s, v[2] * s] }
+
+/// Height over the ground that the planet had before any dig.
+priv fn height_m(p: Pilot, planet: bplanet.Planet) -> f64 {
+    dot(p.eye, p.eye).sqrt() - planet.radius_m - planet.height_m(p.eye[0], p.eye[1], p.eye[2])
+}
+
+/// Near the ground a walk of a few metres per second, and far from it a speed
+/// that reaches the ground in about the same time from any height.
+priv fn speed_m_s(p: Pilot, planet: bplanet.Planet, fast: bool) -> f64 {
+    std.f64.clamp(height_m(p, planet), 6.0, 3000000.0) * p.gear * (if fast { 4.0f64 } else { 1.0f64 })
+}
+
+priv fn fly(mut p: Pilot, t: bplanet.Terrain, s: Stick, dt: f64) {
+    let up = view_up(p)
+    // The level of one place is not the level of the next.
+    p.heading = unit(add(p.heading, up, -dot(p.heading, up)))
+    let right = cross(p.heading, up)
+    p.heading = unit(add(scaled(p.heading, s.turn.cos()), right, s.turn.sin()))
+    p.pitch = std.f64.clamp(p.pitch + s.tilt, -1.55, 1.55)
+    right = cross(p.heading, up)
+
+    let wish = add(add(scaled(look(p), s.ahead), right, s.right), up, s.up)
+    let length = dot(wish, wish).sqrt()
+    let target: [f64; 3] = if length > 0.0 { scaled(wish, speed_m_s(p, t.planet(), s.fast) / length) } else { [0.0, 0.0, 0.0] }
+    p.velocity = add(p.velocity, add(target, p.velocity, -1.0), 1.0 - std.f64.exp(-10.0 * dt))
+    let old = p.eye
+    p.eye = add(p.eye, p.velocity, dt)
+    if !make_room(mut p, t) {
+        p.eye = old
+        p.velocity = [0.0, 0.0, 0.0]
+    }
+}
+
+// Push the eye out of the rock. False if there is no way out near by.
+priv fn make_room(mut p: Pilot, t: bplanet.Terrain) -> bool {
+    for _ in 0..8 {
+        let d = t.distance_m(mut p.probe, p.eye)
+        if d >= BODY_M { return true }
+        if d < -4.0 { return false }
+        let n = rock_normal(t, mut p.probe, p.eye)
+        p.eye = add(p.eye, n, BODY_M - d + 0.01)
+        let into = dot(p.velocity, n)
+        if into < 0.0 { p.velocity = add(p.velocity, n, -into) }
+    }
+    t.distance_m(mut p.probe, p.eye) > 0.1
+}
+
+priv fn rock_normal(t: bplanet.Terrain, mut probe: bplanet.Probe, at: [f64; 3]) -> [f64; 3] {
+    let g: [f64; 3] = [0.0; 3]
+    for a in 0..3u64 {
+        let (lo, hi) = (at, at)
+        lo[a] -= 0.25
+        hi[a] += 0.25
+        g[a] = t.distance_m(mut probe, hi) - t.distance_m(mut probe, lo)
+    }
+    if dot(g, g) < 1.0e-12 { return unit(at) }
+    unit(g)
+}
+
+/// The rock in the middle of the picture, if it is within reach.
+priv fn aim(mut p: Pilot, t: bplanet.Terrain, reach_m: f64) -> Option<[f64; 3]> {
+    let dir = look(p)
+    let gone = 0.0f64
+    while gone < reach_m {
+        let at = add(p.eye, dir, gone)
+        let d = t.distance_m(mut p.probe, at)
+        if d < 0.02 { return .Some(at) }
+        // The distance can be too long on steep ground.
+        gone += std.f64.max(0.5 * d, 0.02)
+    }
+    .None
+}
+
+priv fn hole(at: [f64; 3], radius_m: f64) -> bvoxel.Dig {
+    let q = bvoxel.Point.new((at[0] * 1024.0).to_i64(), (at[1] * 1024.0).to_i64(), (at[2] * 1024.0).to_i64())
+    bvoxel.Dig { from: q, to: q, radius: (radius_m * 1024.0).to_u32() }
+}

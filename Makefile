@@ -1,6 +1,6 @@
 BLOOD ?= blood
 
-.PHONY: all check test demo flight
+.PHONY: all check test demo flight explore
 
 all: out/mine
 
@@ -14,12 +14,20 @@ check:
 
 # Tests tagged gpu need an adapter.
 test:
-	$(BLOOD) test pkg --release
+	$(BLOOD) test pkg apps --release
 	$(BLOOD) test vendor/mpm-gpu/live_tests.blood --release
 
 out/flight: workspace.blood $(shell find pkg apps vendor -name '*.blood')
 	mkdir -p out
 	$(BLOOD) build flight.main -o $@
+
+out/explore: workspace.blood $(shell find pkg apps vendor -name '*.blood')
+	mkdir -p out
+	$(BLOOD) build explore.main -o $@
+
+# A window on the planet. The holes are kept in saves/earth.
+explore: out/explore
+	./out/explore
 
 flight: out/flight
 	./out/flight
