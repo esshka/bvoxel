@@ -34,7 +34,7 @@ priv const PIECE_WORDS: u64 = 5
 priv const VERTEX_WORDS: u64 = 5
 
 priv fn build_here(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(pieces, 4, { p => bvoxel.world.build(t, p) })
+    bvoxel.world.build_all(t, pieces)
 }
 
 priv fn build_away(pieces: [bvoxel.Piece]) -> Option<Vec<bvoxel.Mesh>> needs { Page } {

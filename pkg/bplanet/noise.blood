@@ -18,14 +18,14 @@ namespace bplanet
 /// The random values at the corners of one lattice cell. Near points mostly
 /// share the cell, and the corners are most of the work.
 @derive(Copy) priv struct Corners {
-    ix: i64 = std.i64.MIN
-    iy: i64 = 0
-    iz: i64 = 0
+    /// The low corner, whole numbers. No cell is at infinity.
+    at: [f64; 4] = [std.f64.INFINITY; 4]
     values: [f64; 8] = [0.0; 8]
 }
 
-priv fn load_corners(mut c: Corners, salt: u64, ix: i64, iy: i64, iz: i64) {
-    c = Corners { ix, iy, iz }
+priv fn load_corners(mut c: Corners, salt: u64, x: f64, y: f64, z: f64) {
+    c.at = [x, y, z, 0.0]
+    let (ix, iy, iz) = (x.to_i64(), y.to_i64(), z.to_i64())
     for k in 0..2i64 {
         let plane = mix(salt, (iz + k).cast_unsigned())
         for j in 0..2i64 {
@@ -41,8 +41,7 @@ priv fn load_corners(mut c: Corners, salt: u64, ix: i64, iy: i64, iz: i64) {
 /// salt. The result never depends on what was in it.
 @inline priv fn noise(mut c: Corners, salt: u64, x: f64, y: f64, z: f64) -> f64 {
     let (fx, fy, fz) = (x.floor(), y.floor(), z.floor())
-    let (ix, iy, iz) = (fx.to_i64(), fy.to_i64(), fz.to_i64())
-    if ix != c.ix || iy != c.iy || iz != c.iz { load_corners(mut c, salt, ix, iy, iz) }
+    if fx != c.at[0] || fy != c.at[1] || fz != c.at[2] { load_corners(mut c, salt, fx, fy, fz) }
     let (u, v, w) = (ease(x - fx), ease(y - fy), ease(z - fz))
     let n = c.values
     let s0 = n[0] + u * (n[1] - n[0])
@@ -54,42 +53,127 @@ priv fn load_corners(mut c: Corners, salt: u64, ix: i64, iy: i64, iz: i64) {
     p + w * (q - p)
 }
 
-priv fn mixed(a: f64, b: f64, t: f64) -> f64 { a + t * (b - a) }
+/// A box in x, y and z, with a lane to spare that is zero.
+@derive(Copy) priv struct Span { lo: simd<f64, 4>, hi: simd<f64, 4> }
+
+@inline priv fn span_of(lo: [f64; 3], hi: [f64; 3]) -> Span {
+    Span { lo: std.simd.f64x4.from_array([lo[0], lo[1], lo[2], 0.0]), hi: std.simd.f64x4.from_array([hi[0], hi[1], hi[2], 0.0]) }
+}
 
 /// Limits of the noise over a box. In one lattice cell the noise is linear in
 /// each eased coordinate, so its extremes are at the corners of the box.
-priv fn noise_range(mut c: Corners, salt: u64, lo: [f64; 3], hi: [f64; 3]) -> (f64, f64) {
-    let first: [i64; 3] = [0; 3]
-    let last: [i64; 3] = [0; 3]
-    for a in 0..3u64 {
-        // Too wide to gain anything.
-        if hi[a] - lo[a] > 1.0 { return (-1.0, 1.0) }
-        first[a] = lo[a].floor().to_i64()
-        last[a] = hi[a].floor().to_i64()
+@inline priv fn noise_range(mut c: Corners, salt: u64, b: Span) -> (f64, f64) {
+    let first = floor4(b.lo)
+    if (first == floor4(b.hi)).all() {
+        if !(first == std.simd.f64x4.from_array(c.at)).all() {
+            let at: [f64; 4] = std.simd.f64x4.to_array(first)
+            load_corners(mut c, salt, at[0], at[1], at[2])
+        }
+        return cell_range(c, b)
     }
+    wide_range(mut c, salt, b)
+}
+
+// The same for a box in some cells.
+@inline(never) priv fn wide_range(mut c: Corners, salt: u64, b: Span) -> (f64, f64) {
+    // Too wide to gain anything.
+    if (b.hi - b.lo > std.simd.f64x4.splat(1.0)).any() { return (-1.0, 1.0) }
+    let first: [f64; 4] = std.simd.f64x4.to_array(floor4(b.lo))
+    let last: [f64; 4] = std.simd.f64x4.to_array(floor4(b.hi))
     let least = 1.0f64
     let most = -1.0f64
-    for iz in first[2]..=last[2] {
-        for iy in first[1]..=last[1] {
-            for ix in first[0]..=last[0] {
-                if ix != c.ix || iy != c.iy || iz != c.iz { load_corners(mut c, salt, ix, iy, iz) }
-                let cell: [f64; 3] = [ix.to_f64(), iy.to_f64(), iz.to_f64()]
-                let t: [f64; 6] = [0.0; 6]
-                for a in 0..3u64 {
-                    t[2 * a] = ease(std.f64.max(lo[a] - cell[a], 0.0))
-                    t[2 * a + 1] = ease(std.f64.min(hi[a] - cell[a], 1.0))
-                }
-                let n = c.values
-                for k in 0..8u64 {
-                    let (u, v, w) = (t[k & 1], t[2 + ((k >> 1) & 1)], t[4 + (k >> 2)])
-                    let p = mixed(mixed(n[0], n[1], u), mixed(n[2], n[3], u), v)
-                    let q = mixed(mixed(n[4], n[5], u), mixed(n[6], n[7], u), v)
-                    let value = mixed(p, q, w)
-                    least = std.f64.min(least, value)
-                    most = std.f64.max(most, value)
-                }
+    let z = first[2]
+    while z <= last[2] {
+        let y = first[1]
+        while y <= last[1] {
+            let x = first[0]
+            while x <= last[0] {
+                if x != c.at[0] || y != c.at[1] || z != c.at[2] { load_corners(mut c, salt, x, y, z) }
+                let (p, q) = cell_range(c, b)
+                least = std.f64.min(least, p)
+                most = std.f64.max(most, q)
+                x += 1.0
+            }
+            y += 1.0
+        }
+        z += 1.0
+    }
+    (least, most)
+}
+
+@inline priv fn mixed(a: f64, b: f64, t: f64) -> f64 { a + t * (b - a) }
+
+@inline priv fn mixed4(a: simd<f64, 4>, b: simd<f64, 4>, t: simd<f64, 4>) -> simd<f64, 4> { a + t * (b - a) }
+
+// The part of the box in the cell. Lanes are its four corners in x and y.
+@inline priv fn cell_range(c: Corners, b: Span) -> (f64, f64) {
+    let cell = std.simd.f64x4.from_array(c.at)
+    let from: [f64; 4] = std.simd.f64x4.to_array(ease4(std.simd.f64x4.max(b.lo - cell, std.simd.f64x4.splat(0.0))))
+    let to: [f64; 4] = std.simd.f64x4.to_array(ease4(std.simd.f64x4.min(b.hi - cell, std.simd.f64x4.splat(1.0))))
+    let u = std.simd.f64x4.from_array([from[0], to[0], from[0], to[0]])
+    let v = std.simd.f64x4.from_array([from[1], from[1], to[1], to[1]])
+    let n = c.values
+    let p = mixed4(mixed4(std.simd.f64x4.splat(n[0]), std.simd.f64x4.splat(n[1]), u), mixed4(std.simd.f64x4.splat(n[2]), std.simd.f64x4.splat(n[3]), u), v)
+    let q = mixed4(mixed4(std.simd.f64x4.splat(n[4]), std.simd.f64x4.splat(n[5]), u), mixed4(std.simd.f64x4.splat(n[6]), std.simd.f64x4.splat(n[7]), u), v)
+    let near = mixed4(p, q, std.simd.f64x4.splat(from[2]))
+    let far = mixed4(p, q, std.simd.f64x4.splat(to[2]))
+    (std.simd.f64x4.reduce_min(std.simd.f64x4.min(near, far)), std.simd.f64x4.reduce_max(std.simd.f64x4.max(near, far)))
+}
+
+/// The same limits but for rounding, sooner for a box in up to eight cells.
+/// Its faces and the walls between the cells meet in at most 27 points, and
+/// the extremes are there.
+@inline priv fn noise_limits(mut c: Corners, salt: u64, b: Span) -> (f64, f64) {
+    let first = floor4(b.lo)
+    if (first == floor4(b.hi)).all() { return noise_range(mut c, salt, b) }
+    if (b.hi - b.lo > std.simd.f64x4.splat(1.0)).any() { return (-1.0, 1.0) }
+    cross_limits(salt, b)
+}
+
+/// The points along one axis, as a cell and the way into it, eased. The last
+/// one comes again to fill a lane.
+@derive(Copy) priv struct Stops { count: u64, cell: [u64; 4], part: [f64; 4] }
+
+@inline priv fn stops(first: f64, lo: f64, hi: f64) -> Stops {
+    let from = ease(lo - first)
+    if hi - first < 1.0 {
+        let to = ease(hi - first)
+        return Stops { count: 2, cell: [0; 4], part: [from, to, to, to] }
+    }
+    let to = ease(hi - first - 1.0)
+    Stops { count: 3, cell: [0, 1, 1, 1], part: [from, 0.0, to, to] }
+}
+
+@inline(never) priv fn cross_limits(salt: u64, b: Span) -> (f64, f64) {
+    let (lo, hi) = (std.simd.f64x4.to_array(b.lo), std.simd.f64x4.to_array(b.hi))
+    let first: [f64; 4] = std.simd.f64x4.to_array(floor4(b.lo))
+    let (x, y, z) = (stops(first[0], lo[0], hi[0]), stops(first[1], lo[1], hi[1]), stops(first[2], lo[2], hi[2]))
+    let (ix, iy, iz) = (first[0].to_i64(), first[1].to_i64(), first[2].to_i64())
+    let along = std.simd.f64x4.from_array(x.part)
+    // A row of corners, at the points along x.
+    let rows: [[simd<f64, 4>; 3]; 3] = [[along; 3]; 3]
+    for k in 0..z.count {
+        let plane = mix(salt, (iz + k.to_i64()).cast_unsigned())
+        for j in 0..y.count {
+            let row = mix(plane, (iy + j.to_i64()).cast_unsigned())
+            let (p, q) = (corner(row, ix), corner(row, ix + 1))
+            let r = if x.count == 3 { corner(row, ix + 2) } else { q }
+            rows[k][j] = if x.count == 3 { mixed4(std.simd.f64x4.from_array([p, q, q, q]), std.simd.f64x4.from_array([q, r, r, r]), along) } else {
+                mixed4(std.simd.f64x4.splat(p), std.simd.f64x4.splat(q), along)
             }
         }
     }
-    (least, most)
+    let least = std.simd.f64x4.splat(1.0)
+    let most = std.simd.f64x4.splat(-1.0)
+    for j in 0..y.count {
+        let (cell, part) = (y.cell[j], std.simd.f64x4.splat(y.part[j]))
+        let lines: [simd<f64, 4>; 3] = [along; 3]
+        for k in 0..z.count { lines[k] = mixed4(rows[k][cell], rows[k][cell + 1], part) }
+        for k in 0..z.count {
+            let v = mixed4(lines[z.cell[k]], lines[z.cell[k] + 1], std.simd.f64x4.splat(z.part[k]))
+            least = std.simd.f64x4.min(least, v)
+            most = std.simd.f64x4.max(most, v)
+        }
+    }
+    (std.simd.f64x4.reduce_min(least), std.simd.f64x4.reduce_max(most))
 }

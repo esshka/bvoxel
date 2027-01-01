@@ -1,0 +1,64 @@
+/// Cubes that wait until the eye has come some way. Time only goes forward
+/// here, so entries need no order but a bucket for each power of two to go.
+namespace bvoxel
+
+@derive(Copy) priv struct Appointment { due: u64, node: Node }
+
+priv struct Agenda {
+    now: u64
+    /// Entry e is in bucket i if i is the highest bit in which e.due and now
+    /// differ.
+    buckets: Vec<Vec<Appointment>>
+    /// Empty, for its memory.
+    spare: Vec<Appointment>
+}
+
+priv fn new_agenda() -> Agenda {
+    let buckets: Vec<Vec<Appointment>> = []
+    for _ in 0..64u32 { buckets.push([]) }
+    Agenda { now: 0, buckets, spare: [] }
+}
+
+// The time must be later than now.
+priv fn note(mut a: Agenda, e: Appointment) requires e.due > a.now {
+    a.buckets[63 - std.u64.leading_zeros(e.due ^ a.now)].push(e)
+}
+
+/// Goes on to a later time and takes what is due there, in no certain order.
+priv fn take_due(mut a: Agenda, now: u64) -> Vec<Appointment> requires now >= a.now {
+    let out: Vec<Appointment> = []
+    if now == a.now { return out }
+    // The times up to this bit are over. Those with this bit are divided
+    // again, and the others keep their highest difference.
+    let top = 63 - std.u64.leading_zeros(now ^ a.now)
+    a.now = now
+    for i in 0..top {
+        if a.buckets[i].is_empty() { continue }
+        out.append_copy(a.buckets[i])
+        a.buckets[i].clear()
+    }
+    let mixed = std.mem.replace(mut a.buckets[top], std.mem.replace(mut a.spare, []))
+    for e in mixed { if e.due <= now { out.push(e) } else { note(mut a, e) } }
+    mixed.clear()
+    a.spare = move mixed
+    out
+}
+
+test "the agenda gives each entry once and in time" {
+    let a = new_agenda()
+    let open: Map<Node, u64> = Map.new()
+    let now = 0u64
+    let seed = 7u64
+    for i in 0..4000i64 {
+        seed = std.u64.wrapping_mul(seed ^ (seed >> 29), 0x9E3779B97F4A7C15) ^ 12345
+        let n = Node { level: 0, at: Point.new(i, 0, 0) }
+        let due = now + 1 + (seed >> (20 + seed % 40))
+        note(mut a, Appointment { due, node: n })
+        open.insert(n, due)
+        if i % 3 != 0 { continue }
+        now += seed % (1u64 << (seed % 41))
+        for e in take_due(mut a, now) { assert e.due <= now && open.remove(e.node) == .Some(e.due) }
+        for due in open.values_view() { assert due > now }
+    }
+    assert open.len() > 10
+}

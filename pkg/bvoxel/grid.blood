@@ -1,0 +1,94 @@
+/// A box of samples of which only a few are ever read in full. For most of
+/// them it is enough to know on which side of the surface they are.
+namespace bvoxel
+
+/// w * h * d samples, w at most 66. The outer ring is only there for slopes,
+/// the surface never crosses it. Bit x - 1 of row y + h * z in `rock` is the
+/// sample (x, y, z), and bits of the ring are zero.
+pub struct Grid {
+    pub w: u64
+    pub h: u64
+    pub d: u64
+    pub rock: Vec<u64>
+    /// Distances in quanta. Right at the samples that `reads` names.
+    pub values: Vec<i32>
+}
+
+pub fn Grid.new(w: u64, h: u64, d: u64) -> Grid requires w >= 3 && w <= 66 && h >= 3 && d >= 3 {
+    Grid { w, h, d, rock: Vec.filled(h * d, 0u64), values: Vec.filled(w * h * d, 0i32) }
+}
+
+/// Every sample from a function of its place, counted from -1 on the ring.
+priv fn fill_grid(mut g: Grid, value: (i32, i32, i32) -> i32) {
+    let i = 0u64
+    for z in 0..g.d {
+        for y in 0..g.h {
+            let row = 0u64
+            for x in 0..g.w {
+                let q = value(x.to_i32() - 1, y.to_i32() - 1, z.to_i32() - 1)
+                g.values[i] = q
+                i += 1
+                if q < 0 && x > 0 && x + 1 < g.w { row |= 1u64 << (x - 1) }
+            }
+            if y > 0 && y + 1 < g.h && z > 0 && z + 1 < g.d { g.rock[y + g.h * z] = row }
+        }
+    }
+}
+
+/// Whether the surface crosses an edge between two samples inside the ring.
+pub fn Grid.crossed(g: Grid) -> bool {
+    let first = g.rock[1 + g.h]
+    if first != 0 && first != low_bits(g.w - 2) { return true }
+    for z in 1..g.d - 1 {
+        for y in 1..g.h - 1 { if g.rock[y + g.h * z] != first { return true } }
+    }
+    false
+}
+
+priv fn low_bits(n: u64) -> u64 { if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 } }
+
+/// What a mesh reads. Rows are as in Grid.rock, but bit x is the sample x.
+pub struct Reads {
+    /// The ends of each crossed edge and their neighbours, for the distance.
+    pub distances: Vec<u64>
+    /// The ends in the rock, for the material.
+    pub materials: Vec<u64>
+}
+
+pub fn Grid.reads(g: Grid) -> Reads requires g.w <= 64 {
+    let ends = Vec.filled(g.h * g.d, 0u64)
+    let inner = low_bits(g.w - 2)
+    for z in 1..g.d - 1 {
+        for y in 1..g.h - 1 {
+            let i = y + g.h * z
+            let row = g.rock[i]
+            let along = (row ^ (row >> 1)) & (inner >> 1)
+            ends[i] |= along | (along << 1)
+            if y + 2 < g.h {
+                let c = row ^ g.rock[i + 1]
+                ends[i] |= c
+                ends[i + 1] |= c
+            }
+            if z + 2 < g.d {
+                let c = row ^ g.rock[i + g.h]
+                ends[i] |= c
+                ends[i + g.h] |= c
+            }
+        }
+    }
+    let out = Vec.filled(g.h * g.d, 0u64)
+    for z in 1..g.d - 1 {
+        for y in 1..g.h - 1 {
+            let i = y + g.h * z
+            let row = ends[i] << 1
+            if row == 0 { continue }
+            ends[i] = row & (g.rock[i] << 1)
+            out[i] |= row | (row << 1) | (row >> 1)
+            out[i - 1] |= row
+            out[i + 1] |= row
+            out[i - g.h] |= row
+            out[i + g.h] |= row
+        }
+    }
+    Reads { distances: out, materials: ends }
+}

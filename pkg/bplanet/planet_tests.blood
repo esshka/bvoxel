@@ -33,6 +33,30 @@ test "bounds hold for every sample of cubes at all depths and levels" {
     }
 }
 
+test "a glance sees what a survey does" {
+    for p in [Planet { seed: 20270101 }, Planet { seed: 9, radius_m: 300.0, relief_m: 20.0 }, Planet { seed: 8, radius_m: 60.0, relief_m: 5.0 }] {
+        let probe = Probe.new()
+        let (surface, buried) = (0u64, 0u64)
+        for i in 0..20000u64 {
+            let level = (mix(6, i) % 20).to_u32()
+            let n = bvoxel.Node { level, at: place(p, i, 1).div_floor(8i64 << level.to_i64()) }
+            let s = p.survey(n.samples())
+            let g = glance(p, mut probe, n.samples())
+            assert g.surface == s.bounds.surface() && g.buried == s.buried
+            // The same for all parts of its parent, in turn.
+            for k in 0..8u32 {
+                let part = n.parent().child(k)
+                let t = p.survey(part.samples())
+                let h = glance_at(p, mut probe, part)
+                assert h.surface == t.bounds.surface() && h.buried == t.buried
+            }
+            if g.surface { surface += 1 }
+            if g.buried { buried += 1 }
+        }
+        assert surface > 5000 && buried > 500
+    }
+}
+
 test "a used probe never changes a value" {
     let p = Planet { seed: 20270101 }
     for i in 0..60u64 {

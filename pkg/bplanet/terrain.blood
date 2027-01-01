@@ -42,6 +42,121 @@ priv fn Terrain.stored(t: Terrain, s: bvoxel.Point) -> Option<u32> {
     r.read(at.brick, at.sample)
 }
 
+// The part of a box that edits can have changed.
+priv fn edits_in(t: Terrain, box: bvoxel.Box) -> Option<bvoxel.Box> {
+    let out: Option<bvoxel.Box> = .None
+    for b in t.edits.values_view() {
+        if !b.touches(box) { continue }
+        let part = bvoxel.Box {
+            lo: bvoxel.Point.new(std.num.max(b.lo.x, box.lo.x), std.num.max(b.lo.y, box.lo.y), std.num.max(b.lo.z, box.lo.z)),
+            hi: bvoxel.Point.new(std.num.min(b.hi.x, box.hi.x), std.num.min(b.hi.y, box.hi.y), std.num.min(b.hi.z, box.hi.z)),
+        }
+        out = .Some(if out is .Some(o) { o.join(part) } else { part })
+    }
+    out
+}
+
+/// Samples of a grid side that are in one brick, from the first to before the
+/// last.
+@derive(Copy) priv struct Run { brick: i64 = 0, from: u64 = 0, to: u64 = 0 }
+
+// The runs of a side inside some limits.
+priv fn runs(at: [i64; 20], count: u64, lo: i64, hi: i64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for i in 0..count {
+        if at[i] < lo || at[i] > hi { continue }
+        let brick = std.i64.div_floor(at[i], 8)
+        let n = out.len()
+        if n > 0 && out[n - 1].brick == brick { out[n - 1].to = i + 1 } else { out.push(Run { brick, from: i, to: i + 1 }) }
+    }
+    out
+}
+
+// Puts the edits into a grid of samples, over what the generator has there.
+priv fn overlay(t: Terrain, place: Place, mut g: bvoxel.Grid, mut known: [u64]) -> Edits {
+    let out = Edits { rows: Vec.filled(known.len(), 0u64), words: Vec.filled(g.values.len(), 0u32) }
+    let sides: [u64; 3] = [g.w, g.h, g.d]
+    let first: [i64; 3] = [0; 3]
+    let last: [i64; 3] = [0; 3]
+    for s in 0..3u64 {
+        first[place.axes[s]] = place.at[s][0]
+        last[place.axes[s]] = place.at[s][sides[s] - 1]
+    }
+    let box = bvoxel.Box { lo: bvoxel.Point.new(first[0], first[1], first[2]), hi: bvoxel.Point.new(last[0], last[1], last[2]) }
+    let .Some(part) = edits_in(t, box) else { return out }
+    let lo: [i64; 3] = [part.lo.x, part.lo.y, part.lo.z]
+    let hi: [i64; 3] = [part.hi.x, part.hi.y, part.hi.z]
+    let (a, b, c) = (place.axes[0], place.axes[1], place.axes[2])
+    let (us, vs, ws) = (runs(place.at[0], g.w, lo[a], hi[a]), runs(place.at[1], g.h, lo[b], hi[b]), runs(place.at[2], g.d, lo[c], hi[c]))
+    // The step in a brick along each axis.
+    let steps: [u64; 3] = [1, 8, 64]
+    for rw in ws { for rv in vs { for ru in us {
+        let corner: [i64; 3] = [0; 3]
+        corner[a] = ru.brick
+        corner[b] = rv.brick
+        corner[c] = rw.brick
+        let at = bvoxel.locate(bvoxel.Point.new(corner[0], corner[1], corner[2]).scale(8))
+        let .Some(r) = t.regions.get_view(at.region_id) else { continue }
+        let .Some(words) = r.brick(at.brick) else { continue }
+        for w in rw.from..rw.to { for v in rv.from..rv.to {
+            let base = steps[c] * (place.at[2][w] & 7).to_u64() + steps[b] * (place.at[1][v] & 7).to_u64()
+            let row = v + g.h * w
+            for u in ru.from..ru.to {
+                let word = if words.len() == 1 { words[0] } else { words[base + steps[a] * (place.at[0][u] & 7).to_u64()] }
+                let q = bvoxel.distance_q(word)
+                let i = u + g.w * row
+                g.values[i] = q
+                out.words[i] = word
+                out.rows[row] |= 1u64 << u
+                known[row] |= 1u64 << u
+                mark(mut g, i, q < 0)
+            }
+        } }
+    } } }
+    out
+}
+
+/// The distance of every sample in a box in quanta, x first, then y.
+pub fn Terrain.read(t: Terrain, box: bvoxel.Box) -> Vec<i32> {
+    let size: [u64; 3] = [(box.hi.x - box.lo.x + 1).to_u64(), (box.hi.y - box.lo.y + 1).to_u64(), (box.hi.z - box.lo.z + 1).to_u64()]
+    let out = Vec.filled(size[0] * size[1] * size[2], 0i32)
+    let at: [u64; 3] = [0; 3]
+    while at[2] < size[2] {
+        at[1] = 0
+        while at[1] < size[1] {
+            at[0] = 0
+            while at[0] < size[0] {
+                let part: [u64; 3] = [std.num.min(size[0] - at[0], BLOCK), std.num.min(size[1] - at[1], BLOCK), std.num.min(size[2] - at[2], BLOCK)]
+                let b = whole_block(t.planet, box.lo.add(bvoxel.Point.new(at[0].to_i64(), at[1].to_i64(), at[2].to_i64())), part, false)
+                for z in 0..part[2] {
+                    for y in 0..part[1] {
+                        let to = at[0] + size[0] * (at[1] + y + size[1] * (at[2] + z))
+                        let from = BLOCK * (y + BLOCK * z)
+                        for x in 0..part[0] { out[to + x] = b.distances[from + x] }
+                    }
+                }
+                at[0] += BLOCK
+            }
+            at[1] += BLOCK
+        }
+        at[2] += BLOCK
+    }
+    let .Some(changed) = edits_in(t, box) else { return out }
+    for brick in changed.cells(8) {
+        let first = brick.scale(8)
+        let place = bvoxel.locate(first)
+        let .Some(r) = t.regions.get_view(place.region_id) else { continue }
+        let .Some(words) = r.brick(place.brick) else { continue }
+        for i in 0..512u64 {
+            let s = first.add(bvoxel.Point.new((i % 8).to_i64(), (i / 8 % 8).to_i64(), (i / 64).to_i64()))
+            if !changed.touches(bvoxel.Box { lo: s, hi: s }) { continue }
+            out[(s.x - box.lo.x).to_u64() + size[0] * ((s.y - box.lo.y).to_u64() + size[1] * (s.z - box.lo.z).to_u64())] =
+                bvoxel.distance_q(words[if words.len() == 1 { 0u64 } else { i }])
+        }
+    }
+    out
+}
+
 /// Signed distance at an L0 lattice point, in quanta. Coarse levels read the
 /// same points, so they meet the fine ones exactly.
 pub fn Terrain.sample(t: Terrain, mut probe: Probe, s: bvoxel.Point) -> i32 {
@@ -62,11 +177,16 @@ pub fn Terrain.brick(t: Terrain, brick: bvoxel.Point) -> Vec<u32> {
     if t.regions.get_view(at.region_id) is .Some(r) {
         if r.brick(at.brick) is .Some(v) { return if v.len() == 1 { Vec.filled(512, v[0]) } else { v.to_vec() } }
     }
+    let b = whole_block(t.planet, first, [8, 8, 8], true)
     let out: Vec<u32> = Vec.with_capacity(512)
-    let probe = Probe.new()
-    for s in (bvoxel.Box { lo: first, hi: first.add(bvoxel.Point.new(7, 7, 7)) }).cells(1) {
-        let q = std.num.clamp(t.planet.sample(mut probe, s), -32768, 32767)
-        out.push(bvoxel.word(q, if q < 0 { t.planet.material(mut probe, s) } else { 0u16 }))
+    for z in 0..8u64 {
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let i = x + BLOCK * (y + BLOCK * z)
+                let q = std.num.clamp(b.distances[i], -32768, 32767)
+                out.push(bvoxel.word(q, if q < 0 { b.materials[i] } else { 0u16 }))
+            }
+        }
     }
     out
 }
@@ -79,10 +199,16 @@ priv const BURIED: f64 = 0.01
 
 /// For the choice of detail in the view.
 pub fn Terrain.judge(t: Terrain, n: bvoxel.Node) -> bvoxel.Verdict {
+    let probe = Probe.new()
+    t.judge_near(mut probe, n)
+}
+
+/// The same with a probe from the cubes before, which mostly are neighbours.
+pub fn Terrain.judge_near(t: Terrain, mut probe: Probe, n: bvoxel.Node) -> bvoxel.Verdict {
     let box = n.samples()
     if t.edited(box) { return bvoxel.Verdict { surface: true, error_m: n.cell_m() } }
-    let s = t.planet.survey(box)
-    bvoxel.Verdict { surface: s.bounds.surface(), error_m: n.cell_m() * (if s.buried { BURIED } else { SMOOTH }) }
+    let s = glance_at(t.planet, mut probe, n)
+    bvoxel.Verdict { surface: s.surface, error_m: n.cell_m() * (if s.buried { BURIED } else { SMOOTH }) }
 }
 
 /// Apply one dig to all regions it crosses. Returns the regions it changed.

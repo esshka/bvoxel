@@ -1,0 +1,446 @@
+/// The samples of one cube of the view, found out only as far as its mesh
+/// reads them.
+namespace bplanet
+
+// Cells per side of a cube.
+priv const SIDE: u64 = 8
+
+// A polynomial through 4 points per axis stands for what is smooth in the
+// cube and its ring. The points are in cells from the low corner.
+priv const NODES: [f64; 4] = [-0.625, 2.09375, 5.90625, 8.625]
+// The weight of each of them at every half cell from -1 to 9.
+priv const WEIGHTS: [[f64; 24]; 4] = [
+    [1.25204787364497, 0.9231187134998387, 0.6493643453716048, 0.4262185795761113, 0.24911522642920103, 0.11348809624671694, 0.014770999344502067, -0.0516022539616006, -0.09019785335574809, -0.10558198852209741, -0.1023208491448056, -0.08498062490802964, -0.058127505495926546, -0.026327680592653366, 0.005852660117632894, 0.033847326950775226, 0.05309013022261661, 0.059014880249000035, 0.04705538734576848, 0.012645461828764915, -0.048781085986167656, 0.0, 0.0, 0.0],
+    [-0.3682127874802891, 0.10793724637406765, 0.4703005780034134, 0.7299558315594732, 0.8979816311939726, 0.9854566010586362, 1.0034593653051895, 0.963068548085358, 0.8753627735508667, 0.7514206658534408, 0.6023208491448055, 0.4391419475766862, 0.2729625853008079, 0.1148613864688959, -0.02408302476732455, -0.13279202425612827, -0.20018698784579003, -0.21518929138458462, -0.16672031072078677, -0.04370142170267129, 0.16494599982148703, 0.0, 0.0, 0.0],
+    [0.16494599982148703, -0.04370142170267129, -0.16672031072078677, -0.21518929138458462, -0.20018698784579003, -0.13279202425612827, -0.02408302476732455, 0.1148613864688959, 0.2729625853008079, 0.4391419475766862, 0.6023208491448055, 0.7514206658534409, 0.8753627735508667, 0.963068548085358, 1.0034593653051895, 0.9854566010586362, 0.8979816311939725, 0.7299558315594732, 0.4703005780034134, 0.10793724637406764, -0.3682127874802892, 0.0, 0.0, 0.0],
+    [-0.048781085986167656, 0.012645461828764916, 0.04705538734576848, 0.05901488024900003, 0.05309013022261661, 0.033847326950775226, 0.005852660117632895, -0.026327680592653363, -0.058127505495926546, -0.08498062490802964, -0.1023208491448056, -0.10558198852209742, -0.09019785335574809, -0.0516022539616006, 0.014770999344502067, 0.11348809624671694, 0.24911522642920103, 0.4262185795761113, 0.6493643453716048, 0.9231187134998388, 1.25204787364497, 0.0, 0.0, 0.0],
+]
+
+// How far such a polynomial can be from a noise of unit weight, for a half
+// side of s cells. The noise has a third derivative of at most 372 s^3 along a
+// line, and 3800 s^4 is the limit of the fourth inside of one cell. Both hold
+// with the bend around the planet. A function with |f'''| <= M is within M / 24
+// of some parabola on -1..1, and these nodes make that 1 + L times worse, with
+// L = 1.834. With |f''''| <= M the error is at most 0.1262 M / 24. Three axes
+// make it 1 + L + L^2 times larger.
+priv const ACROSS_CELLS: f64 = 273.0
+priv const IN_A_CELL: f64 = 124.5
+// The same for the radius r with |r'''| <= 1.2 / r^2.
+priv const RADIUS_ERROR: f64 = 0.89
+// For telling rock from air a noise helps with an error below this part of it.
+priv const WORTH: f64 = 0.7
+// A noise with an error below this, in metres, is left to the polynomial even
+// in distances. One point in some hundred must then be computed in full.
+priv const TINY: f64 = 0.000002
+
+/// Half cells of a grid along its three sides, in samples of L0.
+priv struct Place {
+    /// The axis of the planet for each side.
+    axes: [u64; 3]
+    at: [[i64; 20]; 3]
+    /// The same in metres.
+    m: [[f64; 20]; 3]
+    /// The place of the first sample of each side in WEIGHTS, and the way to
+    /// the next.
+    from: [u64; 3]
+    step: [u64; 3]
+}
+
+/// Grids for bvoxel.surface with their materials.
+pub struct Cube {
+    priv grids: Vec<bvoxel.Grid>
+    /// Right at the samples in the rock which the mesh asks for.
+    priv materials: Vec<Vec<u16>>
+}
+
+/// The samples of a grid that come from edits, in rows as from Grid.reads.
+priv struct Edits { rows: Vec<u64>, words: Vec<u32> }
+
+/// Points that wait for their batch, with the column and row of each in its grid.
+priv struct Queue { batch: Batch, column: [u64; 64], row: [u64; 64] }
+
+priv fn Queue.new() -> Queue { Queue { batch: new_batch(), column: [0; 64], row: [0; 64] } }
+
+/// A polynomial at its nodes, and in one layer of a grid along its u and v.
+priv struct Smooth { nodes: [f64; 64], layer: u64, flat: [f64; 16] }
+
+priv fn smooth() -> Smooth { Smooth { nodes: [0.0; 64], layer: std.u64.MAX, flat: [0.0; 16] } }
+
+/// What the samples of a cube share.
+priv struct Work {
+    patch: Patch
+    /// The distance from the ground, and how wrong it can be.
+    guess: Smooth
+    band: f64
+    /// The height without the octaves that must be computed.
+    hills: Smooth
+    queue: Queue
+    /// Points that need all octaves.
+    late: Queue
+    /// Height of the ground over the radius, only right where it is known.
+    heights: [f64; 1331]
+}
+
+pub fn Cube.grids(c: Cube) -> [bvoxel.Grid] from { c } { c.grids }
+
+/// The place of the samples of the cube itself, then of its seam faces.
+priv fn places(lo: bvoxel.Point, stride: i64, seams: u8) -> Vec<Place> {
+    let first: [i64; 3] = [lo.x, lo.y, lo.z]
+    let all: Place = Place { axes: [0, 1, 2], at: [[0; 20]; 3], m: [[0.0; 20]; 3], from: [0; 3], step: [2; 3] }
+    for a in 0..3u64 { for i in 0..SIDE + 3 { all.at[a][i] = first[a] + (i.to_i64() - 1) * stride } }
+    let out: Vec<Place> = []
+    out.push(move all)
+    for f in bvoxel.seam_faces(seams) {
+        let p = Place { axes: [(f.axis + 1) % 3, (f.axis + 2) % 3, f.axis], at: [[0; 20]; 3], m: [[0.0; 20]; 3], from: [1, 1, if f.high { 2 * SIDE + 1 } else { 1 }], step: [1; 3] }
+        for s in 0..3u64 {
+            for i in 0..(if s == 2 { 3u64 } else { 2 * SIDE + 3 }) {
+                p.at[s][i] = first[p.axes[s]] + (i.to_i64() - 2 + p.from[s].to_i64()) * stride / 2
+            }
+        }
+        out.push(move p)
+    }
+    for p in mut out { for s in 0..3u64 { for i in 0..20u64 { p.m[s][i] = 0.25 * p.at[s][i].to_f64() } } }
+    out
+}
+
+/// The samples of a cube which its mesh reads, with the edits. Each bit of them
+/// is the one from Terrain.sample and Terrain.material.
+pub fn Terrain.cube(t: Terrain, n: bvoxel.Node, seams: u8) -> Cube {
+    let stride = 1i64 << n.level.to_i64()
+    let box = n.samples()
+    let ring = box.grow(stride)
+    // The corner of a coarse cell is this much below the ground it stands for.
+    let slack_m = if n.level == 0 { 0.0f64 } else { 1.74 * n.cell_m() }
+    let c = Cube { grids: [], materials: [] }
+    let k = new_work(t.planet(), ring)
+    let bores = new_bores(t.planet(), box)
+    let edited = t.edited(ring)
+    let all = places(box.lo, stride, seams)
+    for i in 0..all.len() {
+        let side = if i == 0 { bvoxel.cube_side(8) } else { bvoxel.face_side(8) }
+        let g = bvoxel.Grid.new(side, side, if i == 0 { side } else { 3 })
+        let known: [u64; 121] = [0; 121]
+        k.guess.layer = std.u64.MAX
+        k.hills.layer = std.u64.MAX
+        k.outline(mut bores, all[i], mut g, mut known)
+        let edits = if edited { overlay(t, all[i], mut g, mut known) } else { Edits { rows: [], words: [] } }
+        let materials: Vec<u16> = []
+        if g.crossed() {
+            let reads = g.reads()
+            k.finish(all[i], mut g, mut known, reads.distances)
+            materials = k.paint(all[i], g, edits, reads.materials, slack_m)
+        }
+        c.grids.push(move g)
+        c.materials.push(move materials)
+    }
+    c
+}
+
+priv fn new_work(planet: Planet, ring: bvoxel.Box) -> Work {
+    let (ax, ay, az) = metres(ring.lo)
+    let (bx, by, bz) = metres(ring.hi)
+    let k = Work { patch: new_patch(planet, [ax, ay, az], [bx, by, bz]), guess: smooth(), band: std.f64.INFINITY, hills: smooth(),
+        queue: Queue.new(), late: Queue.new(), heights: [0.0; 1331] }
+    k.survey(ring)
+    k
+}
+
+/// Samples per side of a block.
+priv const BLOCK: u64 = 11
+
+/// Every sample of a small box of L0. Where a distance is negative there is a
+/// material too, if anybody wants them. Both are in rows of BLOCK.
+priv struct Block { distances: Vec<i32>, materials: Vec<u16> }
+
+priv fn whole_block(planet: Planet, lo: bvoxel.Point, size: [u64; 3], painted: bool) -> Block
+    requires size[0] <= BLOCK && size[1] <= BLOCK && size[2] <= BLOCK {
+    let low = lo.add(bvoxel.Point.new(1, 1, 1))
+    let k = new_work(planet, bvoxel.Box { lo, hi: lo.add(bvoxel.Point.new(10, 10, 10)) })
+    let all = places(low, 1, 0)
+    let g = bvoxel.Grid.new(BLOCK, BLOCK, BLOCK)
+    let known: [u64; 121] = [0; 121]
+    for w in 0..size[2] { for v in 0..size[1] { k.add(all[0], mut g, mut known, (1u64 << size[0]) - 1, v, w, false) } }
+    k.settle(mut g, false)
+    k.settle_late(mut g, false)
+    let materials: Vec<u16> = []
+    if painted {
+        let rows: [u64; 121] = [0; 121]
+        for i in 0..g.values.len() { if g.values[i] < 0 { rows[i / BLOCK] |= 1u64 << (i % BLOCK) } }
+        materials = k.paint(all[0], g, Edits { rows: [], words: [] }, rows, 0.0)
+    }
+    Block { distances: move g.values, materials: move materials }
+}
+
+// Evaluates every noise that is smooth over the box at the nodes.
+priv fn Work.survey(mut k: Work, ring: bvoxel.Box) {
+    let (x, y, z) = metres(ring.lo)
+    let half = 0.125 * (ring.hi.x - ring.lo.x).to_f64()
+    let near = k.patch.near_m
+    if near < 4.0 * half || near < 2.0 { return }
+    let b = new_batch()
+    b.count = 64
+    for i in 0..64u64 {
+        b.at[0][i] = x + 0.2 * half * (NODES[i % 4] + 1.0)
+        b.at[1][i] = y + 0.2 * half * (NODES[i / 4 % 4] + 1.0)
+        b.at[2][i] = z + 0.2 * half * (NODES[i / 16] + 1.0)
+    }
+    let radius: [f64; 64] = [0.0; 64]
+    let turn: [[f64; 64]; 3] = [[0.0; 64]; 3]
+    directions(b, mut radius, mut turn)
+    let rest: [f64; 64] = [0.0; 64]
+    // One mm for the rounding to a quantum and of this arithmetic.
+    let band = 0.001 + RADIUS_ERROR * half * half * half / (near * near)
+    let error = 0.0000001f64
+    let octaves = 0u64
+    let weight = k.patch.planet.relief_m
+    let cells = 2.0 * half / near
+    for n in 0..CAVES {
+        let cubed = cells * cells * cells
+        let miss = weight * ACROSS_CELLS * cubed
+        if miss >= WORTH * weight {
+            octaves |= 1u64 << n
+            band += weight
+        } else {
+            if weight * IN_A_CELL * cubed * cells < TINY && is_one_cell(mut k.patch, n) { miss = weight * IN_A_CELL * cubed * cells }
+            if miss < TINY {
+                add_noise(mut k.patch, n, turn, 64, weight, mut k.hills.nodes)
+                error += miss
+            } else {
+                add_noise(mut k.patch, n, turn, 64, weight, mut rest)
+                octaves |= 1u64 << n
+            }
+            band += miss
+        }
+        weight *= GAIN
+        cells *= 2.0
+    }
+    for i in 0..64u64 { k.guess.nodes[i] = radius[i] - k.patch.planet.radius_m - k.hills.nodes[i] - rest[i] }
+    k.band = band
+    k.queue.batch.octaves = octaves
+    k.queue.batch.error_m = error
+}
+
+/// The values of the polynomial in one row of a grid.
+@inline priv fn Smooth.line(mut s: Smooth, place: Place, count: u64, v: u64, w: u64, mut out: [f64; 20]) {
+    if s.layer != w {
+        s.layer = w
+        s.flat = flatten(s.nodes, place, w)
+    }
+    let at = place.from[1] + place.step[1] * v
+    let c = std.simd.f64x4.splat(0.0)
+    for k in 0..4u64 { c = c + std.simd.f64x4.load_slice(s.flat, 4 * k) * std.simd.f64x4.splat(WEIGHTS[k][at]) }
+    let four: [f64; 4] = std.simd.f64x4.to_array(c)
+    let i = 0u64
+    while i < count {
+        let e = std.simd.f64x4.splat(0.0)
+        if place.step[0] == 2 {
+            for k in 0..4u64 { e = e + std.simd.f64x4.splat(four[k]) * std.simd.f64x4.load_slice(CELLS[k], i) }
+        } else {
+            for k in 0..4u64 { e = e + std.simd.f64x4.splat(four[k]) * std.simd.f64x4.load_slice(WEIGHTS[k], i + 1) }
+        }
+        std.simd.f64x4.store_slice(e, mut out, i)
+        i += LANES
+    }
+}
+
+// The polynomial in one layer of a grid, as 4 by 4 nodes.
+priv fn flatten(nodes: [f64; 64], place: Place, w: u64) -> [f64; 16] {
+    let out: [f64; 16] = [0.0; 16]
+    let strides: [u64; 3] = [1, 4, 16]
+    let (a, b, c) = (strides[place.axes[0]], strides[place.axes[1]], strides[place.axes[2]])
+    let at = place.from[2] + place.step[2] * w
+    for k in 0..4u64 {
+        let by = WEIGHTS[k][at]
+        for i in 0..16u64 { out[i] += by * nodes[a * (i % 4) + b * (i / 4) + c * k] }
+    }
+    out
+}
+
+/// The weights of every second half cell, for the samples of a cube.
+priv fn whole_cells() -> [[f64; 12]; 4] {
+    let out: [[f64; 12]; 4] = [[0.0; 12]; 4]
+    for k in 0..4u64 { for i in 0..11u64 { out[k][i] = WEIGHTS[k][2 * i] } }
+    out
+}
+priv const CELLS: [[f64; 12]; 4] = whole_cells()
+
+// Tells rock from air wherever the guess and the tunnels can prove it, and
+// computes the other samples.
+priv fn Work.outline(mut k: Work, mut bores: Bores, place: Place, mut g: bvoxel.Grid, mut known: [u64]) {
+    let all = (1u64 << (g.w - 2)) - 1
+    let (high, low) = (std.simd.f64x4.splat(k.band), std.simd.f64x4.splat(-k.band))
+    // Tunnels cannot make air below the one, and always do above the other.
+    let floor = std.simd.f64x4.splat(-CAVE_DEPTH - k.band)
+    let roof = std.simd.f64x4.splat(-CAVE_DEPTH + k.band)
+    let lines = new_lines()
+    let line: [f64; 20] = [0.0; 20]
+    for w in 1..g.d - 1 {
+        for v in 1..g.h - 1 {
+            let (air, rock, under, over) = (0u64, 0u64, 0u64, 0u64)
+            if k.band < std.f64.INFINITY {
+                k.guess.line(place, g.w, v, w, mut line)
+                let i = 0u64
+                while i < g.w {
+                    let e = std.simd.f64x4.load_slice(line, i)
+                    air |= (e > high).bitmask().to_u64() << i
+                    rock |= (e < low).bitmask().to_u64() << i
+                    under |= (e < floor).bitmask().to_u64() << i
+                    over |= (e > roof).bitmask().to_u64() << i
+                    i += LANES
+                }
+            }
+            // From here without the ring, as in Grid.rock.
+            rock = (rock >> 1) & all
+            let maybe = all & ~((air >> 1) | rock)
+            let hollow = rock & ~(under >> 1)
+            if hollow != 0 {
+                let (open, unsure) = bored(mut k.patch, mut bores, mut lines, place, v, w, hollow)
+                rock &= ~(open & (over >> 1))
+                maybe |= unsure | (open & ~(over >> 1))
+            }
+            g.rock[v + g.h * w] = rock & ~maybe
+            k.add(place, mut g, mut known, maybe << 1, v, w, true)
+        }
+    }
+    k.settle(mut g, true)
+    k.settle_late(mut g, true)
+}
+
+// Puts samples of one row into the queue, and computes each full batch. With
+// `marks` the grid learns which ones are rock.
+priv fn Work.add(mut k: Work, place: Place, mut g: bvoxel.Grid, mut known: [u64], samples: u64, v: u64, w: u64, marks: bool) {
+    if samples == 0 { return }
+    let row = v + g.h * w
+    known[row] |= samples
+    let line: [f64; 20] = [0.0; 20]
+    if k.queue.batch.octaves != ALL { k.hills.line(place, g.w, v, w, mut line) }
+    let (a, b, c) = (place.axes[0], place.axes[1], place.axes[2])
+    let bits = samples
+    while bits != 0 {
+        let u = std.u64.trailing_zeros(bits)
+        bits &= bits - 1
+        let i = k.queue.batch.count
+        k.queue.column[i] = u
+        k.queue.row[i] = row
+        k.queue.batch.at[a][i] = place.m[0][u]
+        k.queue.batch.at[b][i] = place.m[1][v]
+        k.queue.batch.at[c][i] = place.m[2][w]
+        k.queue.batch.base[i] = line[u]
+        k.queue.batch.count = i + 1
+        if i + 1 == BATCH { k.settle(mut g, marks) }
+    }
+}
+
+// Computes the samples of the queue. Where the polynomial could change the
+// result they wait for all octaves.
+priv fn Work.settle(mut k: Work, mut g: bvoxel.Grid, marks: bool) {
+    measure(mut k.patch, mut k.queue.batch)
+    let doubts = k.queue.batch.doubts
+    while doubts != 0 {
+        let i = std.u64.trailing_zeros(doubts)
+        doubts &= doubts - 1
+        let j = k.late.batch.count
+        for a in 0..3u64 { k.late.batch.at[a][j] = k.queue.batch.at[a][i] }
+        k.late.column[j] = k.queue.column[i]
+        k.late.row[j] = k.queue.row[i]
+        k.late.batch.count = j + 1
+        if j + 1 == BATCH { k.settle_late(mut g, marks) }
+    }
+    write(mut k.queue, mut k.heights, mut g, marks, k.queue.batch.doubts)
+}
+
+priv fn Work.settle_late(mut k: Work, mut g: bvoxel.Grid, marks: bool) {
+    measure(mut k.patch, mut k.late.batch)
+    write(mut k.late, mut k.heights, mut g, marks, 0)
+}
+
+priv fn write(mut q: Queue, mut heights: [f64; 1331], mut g: bvoxel.Grid, marks: bool, except: u64) {
+    for i in 0..q.batch.count {
+        if (except >> i) & 1 == 1 { continue }
+        let at = q.column[i] + g.w * q.row[i]
+        g.values[at] = q.batch.distance[i]
+        heights[at] = q.batch.height[i]
+        if marks && q.batch.distance[i] < 0 { g.rock[q.row[i]] |= 1u64 << (q.column[i] - 1) }
+    }
+    q.batch.count = 0
+}
+
+// Computes what the mesh reads and nobody knows yet.
+priv fn Work.finish(mut k: Work, place: Place, mut g: bvoxel.Grid, mut known: [u64], rows: [u64]) {
+    for w in 0..g.d {
+        for v in 0..g.h {
+            let row = v + g.h * w
+            let samples = rows[row] & ~known[row]
+            k.add(place, mut g, mut known, samples, v, w, false)
+        }
+    }
+    k.settle(mut g, false)
+    k.settle_late(mut g, false)
+}
+
+// Tells a grid what a sample is, if it is not on the ring.
+priv fn mark(mut g: bvoxel.Grid, at: u64, is_rock: bool) {
+    let (u, row) = (at % g.w, at / g.w)
+    let (v, w) = (row % g.h, row / g.h)
+    if u == 0 || u + 1 == g.w || v == 0 || v + 1 == g.h || w == 0 || w + 1 == g.d { return }
+    let bit = 1u64 << (u - 1)
+    g.rock[row] = if is_rock { g.rock[row] | bit } else { g.rock[row] & ~bit }
+}
+
+// The material of the given samples, which are in the rock.
+priv fn Work.paint(mut k: Work, place: Place, g: bvoxel.Grid, edits: Edits, rows: [u64], slack_m: f64) -> Vec<u16> {
+    let out = Vec.filled(g.values.len(), 0u16)
+    let planet = k.patch.planet
+    let depths: [f64; 64] = [0.0; 64]
+    for row in 0..rows.len() {
+        let bits = rows[row]
+        if bits == 0 { continue }
+        if !edits.rows.is_empty() {
+            let old = bits & edits.rows[row]
+            bits &= ~old
+            while old != 0 {
+                let at = std.u64.trailing_zeros(old) + g.w * row
+                old &= old - 1
+                out[at] = bvoxel.material(edits.words[at])
+            }
+        }
+        let (v, w) = (row % g.h, row / g.h)
+        while bits != 0 {
+            let u = std.u64.trailing_zeros(bits)
+            bits &= bits - 1
+            let at = u + g.w * row
+            let i = k.late.batch.count
+            let m: [f64; 3] = [0.0; 3]
+            m[place.axes[0]] = place.m[0][u]
+            m[place.axes[1]] = place.m[1][v]
+            m[place.axes[2]] = place.m[2][w]
+            let height = k.heights[at]
+            let depth = depth_m(planet, m[0], m[1], m[2], height, slack_m)
+            if is_near_change(planet, height, depth, k.queue.batch.error_m) {
+                height = planet.height_m(m[0], m[1], m[2])
+                depth = depth_m(planet, m[0], m[1], m[2], height, slack_m)
+            }
+            if skin(planet, height, depth) is .Some(s) {
+                out[at] = s
+                continue
+            }
+            k.late.column[i] = at
+            depths[i] = depth
+            for a in 0..3u64 { k.late.batch.at[a][i] = m[a] }
+            k.late.batch.count = i + 1
+            if i + 1 == BATCH { k.dig_veins(depths, mut out) }
+        }
+    }
+    k.dig_veins(depths, mut out)
+    out
+}
+
+priv fn Work.dig_veins(mut k: Work, depths: [f64; 64], mut out: [u16]) {
+    let ore = veins(mut k.patch, mut k.late.batch)
+    for i in 0..k.late.batch.count { out[k.late.column[i]] = core(depths[i], (ore >> i) & 1 == 1) }
+    k.late.batch.count = 0
+}
+
+/// The material of a sample in the rock at the end of a crossed edge, from its
+/// grid and its place there.
+pub fn Cube.material(c: Cube, grid: u64, at: u64) -> u16 { c.materials[grid][at] }

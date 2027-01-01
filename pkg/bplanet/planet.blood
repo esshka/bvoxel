@@ -1,8 +1,9 @@
 /// The planet before any edit, as a function of seed and lattice point.
 namespace bplanet
 
-/// Bump with any change to this file or to noise.blood. Saved worlds keep the
-/// geology they started with.
+/// Bump with any change to what this file or noise.blood computes. Saved worlds
+/// keep the geology they started with. patch.blood and cube.blood compute the
+/// same many points at a time, to the last bit.
 pub const GENERATOR_VERSION: u32 = 1
 
 /// 524 km in quanta. Farther distances only keep their sign. The difference
@@ -15,6 +16,9 @@ priv const CAVE_SCALE: f64 = 70.0
 priv const CAVE_WIDTH: f64 = 2.6
 priv const CAVE_STEEP: f64 = 26.0
 priv const CAVE_DEPTH: f64 = 220.0
+priv const VEIN_SCALE: f64 = 7.0
+// The noise of a vein is above this in the ore.
+priv const VEIN_WIDTH: f64 = 0.62
 
 /// Material numbers in the rock. Zero is air.
 pub const SOIL: u16 = 1
@@ -45,9 +49,10 @@ pub struct Probe {
     priv octaves: [Corners; 17]
     priv caves: [Corners; 2]
     priv vein: Corners
+    priv family: Family
 }
 
-pub fn Probe.new() -> Probe { Probe { octaves: [Corners {}; 17], caves: [Corners {}; 2], vein: Corners {} } }
+pub fn Probe.new() -> Probe { Probe { octaves: [Corners {}; 17], caves: [Corners {}; 2], vein: Corners {}, family: Family {} } }
 
 /// Height of the ground over the radius, in the direction of a point.
 pub fn Planet.height_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
@@ -101,6 +106,10 @@ priv fn metres(s: bvoxel.Point) -> (f64, f64, f64) { (0.25 * s.x.to_f64(), 0.25 
 
 priv fn quanta(m: f64) -> i32 { std.f64.clamp(m * 1024.0, -FAR.to_f64(), FAR.to_f64()).round_ties_even().to_i32() }
 
+priv fn height_and_sample(p: Planet, mut probe: Probe, x: f64, y: f64, z: f64) -> (f64, i32) {
+    (p.height_near(mut probe, x, y, z), quanta(p.distance_near(mut probe, x, y, z)))
+}
+
 /// Distance at an L0 lattice point in quanta, limited to FAR.
 pub fn Planet.sample(p: Planet, mut probe: Probe, s: bvoxel.Point) -> i32 {
     let (x, y, z) = metres(s)
@@ -112,13 +121,28 @@ pub fn Planet.sample(p: Planet, mut probe: Probe, s: bvoxel.Point) -> i32 {
 pub fn Planet.material(p: Planet, mut probe: Probe, s: bvoxel.Point, slack_m: f64 = 0.0) -> u16 {
     let (x, y, z) = metres(s)
     let height = p.height_near(mut probe, x, y, z)
-    let depth = p.radius_m + height - (x * x + y * y + z * z).sqrt() - slack_m
-    if depth < 0.6 { return if height > 0.55 * p.relief_m { SNOW } else { SOIL } }
-    if depth < 2.5 { return DIRT }
-    let vein = noise(mut probe.vein, mix(p.seed, 201), x / 7.0, y / 7.0, z / 7.0)
-    if vein > 0.62 { return ORE }
-    if depth < 60.0 { ROCK } else { DEEP }
+    let depth = depth_m(p, x, y, z, height, slack_m)
+    if skin(p, height, depth) is .Some(m) { return m }
+    let vein = noise(mut probe.vein, mix(p.seed, 201), x / VEIN_SCALE, y / VEIN_SCALE, z / VEIN_SCALE)
+    core(depth, vein > VEIN_WIDTH)
 }
+
+priv fn depth_m(p: Planet, x: f64, y: f64, z: f64, height: f64, slack_m: f64) -> f64 {
+    p.radius_m + height - (x * x + y * y + z * z).sqrt() - slack_m
+}
+
+// The material near the ground. Deeper there can be veins.
+priv fn skin(p: Planet, height: f64, depth: f64) -> Option<u16> {
+    if depth < 0.6 { return .Some(if height > 0.55 * p.relief_m { SNOW } else { SOIL }) }
+    if depth < 2.5 { .Some(DIRT) } else { .None }
+}
+
+// Whether an error of the height could change the material.
+priv fn is_near_change(p: Planet, height: f64, depth: f64, error: f64) -> bool {
+    (depth - 0.6).abs() <= error || (depth - 2.5).abs() <= error || (depth - 60.0).abs() <= error || (height - 0.55 * p.relief_m).abs() <= error
+}
+
+priv fn core(depth: f64, in_vein: bool) -> u16 { if in_vein { ORE } else if depth < 60.0 { ROCK } else { DEEP } }
 
 /// What can be known about a box without all its samples.
 @derive(Copy) pub struct Survey {
@@ -141,31 +165,105 @@ priv fn radial_range(lo: [f64; 3], hi: [f64; 3]) -> (f64, f64) {
     (near.sqrt(), far.sqrt())
 }
 
-// Nobody in the box sees the centre in a direction more than `turn` away from
-// the one in the middle.
-priv fn Planet.height_range(p: Planet, mut probe: Probe, lo: [f64; 3], hi: [f64; 3], near: f64) -> (f64, f64) {
+/// The directions of a box, doubled. Nobody in it sees the centre in a
+/// direction more than `turn` away from the one in the middle.
+priv fn cone(lo: [f64; 3], hi: [f64; 3], near: f64) -> Span {
     let c: [f64; 3] = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
     let r = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
     let (dx, dy, dz) = (hi[0] - c[0], hi[1] - c[1], hi[2] - c[2])
     let turn = (dx * dx + dy * dy + dz * dz).sqrt() / near
+    let (x, y, z) = (c[0] / r, c[1] / r, c[2] / r)
+    span_of([(x - turn) * 2.0, (y - turn) * 2.0, (z - turn) * 2.0], [(x + turn) * 2.0, (y + turn) * 2.0, (z + turn) * 2.0])
+}
+
+// Limits of one octave. Then the cone is the one for the next.
+@inline priv fn octave_range(p: Planet, mut probe: Probe, k: u64, mut c: Span) -> (f64, f64) {
+    let out = noise_range(mut probe.octaves[k], mix(p.seed, k), c)
+    c.lo = c.lo + c.lo
+    c.hi = c.hi + c.hi
+    out
+}
+
+priv fn Planet.height_range(p: Planet, mut probe: Probe, lo: [f64; 3], hi: [f64; 3], near: f64) -> (f64, f64) {
     let low = 0.0f64
     let high = 0.0f64
-    let scale = 2.0f64
     let weight = p.relief_m
-    for k in 0..OCTAVES {
-        let from: [f64; 3] = [0.0; 3]
-        let to: [f64; 3] = [0.0; 3]
-        for a in 0..3u64 {
-            from[a] = (c[a] / r - turn) * scale
-            to[a] = (c[a] / r + turn) * scale
-        }
-        let (a, b) = noise_range(mut probe.octaves[k.to_u64()], mix(p.seed, k.to_u64()), from, to)
+    let c = cone(lo, hi, near)
+    for k in 0..OCTAVES.to_u64() {
+        let (a, b) = octave_range(p, mut probe, k, mut c)
         low += weight * a
         high += weight * b
         weight *= GAIN
-        scale *= 2.0
     }
     (low, high)
+}
+
+/// The part of a survey that the choice of detail needs.
+@derive(Copy, Eq, Show) priv struct Glance {
+    /// As from Bounds.surface.
+    surface: bool
+    buried: bool
+}
+
+/// The same answers as survey, without the octaves that cannot change them.
+priv fn glance(p: Planet, mut probe: Probe, box: bvoxel.Box) -> Glance {
+    let (ax, ay, az) = metres(box.lo)
+    let (bx, by, bz) = metres(box.hi)
+    let lo: [f64; 3] = [ax, ay, az]
+    let hi: [f64; 3] = [bx, by, bz]
+    let (near, far) = radial_range(lo, hi)
+    if near <= 0.5 * p.radius_m {
+        let s = p.survey(box)
+        return Glance { surface: s.bounds.surface(), buried: s.buried }
+    }
+    let (least, most) = (0.0f64, 0.0f64)
+    let weight = p.relief_m
+    // What the octaves to come can add, and a little for rounding. All of them
+    // together have 1 - GAIN^17 of the endless sum.
+    let rest = 0.99971 * p.highest_m() + 0.00001
+    let c = cone(lo, hi, near)
+    let (low, high) = (near - p.radius_m, far - p.radius_m)
+    let cave: Option<f64> = .None
+    for k in 0..OCTAVES.to_u64() {
+        // Above the ground, or too deep for caves.
+        if low - most - rest > 0.01 { return Glance { surface: false, buried: false } }
+        if high - least + rest < -CAVE_DEPTH - 0.01 { return Glance { surface: false, buried: true } }
+        if low - most + rest < 0.0 && high - least - rest >= 0.0 { return Glance { surface: true, buried: false } }
+        if high - least + rest < -0.01 {
+            let limit = if cave is .Some(m) { m } else { cave_limit(p, mut probe.caves, lo, hi) }
+            cave = .Some(limit)
+            if limit < -0.01 { return Glance { surface: false, buried: true } }
+            if limit >= 0.0 && high - least - rest > -CAVE_DEPTH + 0.01 { return Glance { surface: true, buried: true } }
+        }
+        let (a, b) = octave_range(p, mut probe, k, mut c)
+        least += weight * a
+        most += weight * b
+        rest -= weight
+        weight *= GAIN
+    }
+    let s = p.survey_of(lo, hi, near - p.radius_m - most, far - p.radius_m - least)
+    Glance { surface: s.bounds.surface(), buried: s.buried }
+}
+
+// The end of a survey, when the limits over the ground are known.
+priv fn Planet.survey_of(p: Planet, lo: [f64; 3], hi: [f64; 3], low: f64, high: f64) -> Survey {
+    let corners: [Corners; 2] = [Corners {}; 2]
+    let cave = if high > -CAVE_DEPTH - CAVE_WIDTH && low < CAVE_WIDTH { cave_limit(p, mut corners, lo, hi) } else { CAVE_WIDTH }
+    // One quantum for the rounding.
+    Survey { bounds: bvoxel.Bounds { lo: quanta(low) - 1, hi: quanta(hollow(high, cave)) + 1 }, buried: high < 0.0 }
+}
+
+// No point in the box is farther than this from the rock around its tunnel.
+priv fn cave_limit(p: Planet, mut corners: [Corners; 2], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let from: [f64; 3] = [lo[0] / CAVE_SCALE, lo[1] / CAVE_SCALE, lo[2] / CAVE_SCALE]
+    let to: [f64; 3] = [hi[0] / CAVE_SCALE, hi[1] / CAVE_SCALE, hi[2] / CAVE_SCALE]
+    let sum = 0.0f64
+    for k in 0..2u64 {
+        let (a, b) = noise_range(mut corners[k], mix(p.seed, 101 + k), span_of(from, to))
+        let least = std.f64.max(std.f64.max(a, -b), 0.0)
+        sum += least * least
+    }
+    CAVE_WIDTH - CAVE_STEEP * sum.sqrt()
 }
 
 /// Proven for every sample in the box. Its corners alone would prove nothing,
@@ -185,21 +283,5 @@ pub fn Planet.survey(p: Planet, box: bvoxel.Box) -> Survey {
         low = near - p.radius_m - most
         high = far - p.radius_m - least
     }
-    let cave = CAVE_WIDTH
-    if high > -CAVE_DEPTH - CAVE_WIDTH && low < CAVE_WIDTH {
-        for a in 0..3u64 {
-            lo[a] /= CAVE_SCALE
-            hi[a] /= CAVE_SCALE
-        }
-        let sum = 0.0f64
-        for k in 0..2u64 {
-            let (a, b) = noise_range(mut probe.caves[k], mix(p.seed, 101 + k), lo, hi)
-            let least = std.f64.max(std.f64.max(a, -b), 0.0)
-            sum += least * least
-        }
-        cave = CAVE_WIDTH - CAVE_STEEP * sum.sqrt()
-    }
-    // One quantum for the rounding.
-    let bounds = bvoxel.Bounds { lo: quanta(low) - 1, hi: quanta(hollow(high, cave)) + 1 }
-    Survey { bounds, buried: high < 0.0 }
+    p.survey_of(lo, hi, low, high)
 }

@@ -53,18 +53,18 @@ On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Lib
 
 ## Performance
 
-**Apple M1 Max · Earth at 1080p · at most 96 meshes per frame · 240 frames**
+**Ryzen 9 9950X · Earth at 1080p · at most 96 meshes per frame · 240 frames**
 
 | Camera path | p50 | p99 | Worst of 3 runs |
 |---|---:|---:|---:|
-| Stand on the ground | 0.0 ms | 0.0 ms | 0.0 ms |
-| Walk, 5 m/s | 1.1 ms | 2.7 ms | 7.2 ms |
-| Fly, 300 m/s at 250 m | 3.3 ms | 5.1 ms | 12.3 ms |
-| Fall from 4,000 km in 4 s | 3.9 ms | 5.8 ms | 15.1 ms |
+| Stand on the ground | 0.00 ms | 0.00 ms | 0.00 ms |
+| Walk, 5 m/s | 0.04 ms | 0.16 ms | 0.27 ms |
+| Fly, 300 m/s at 250 m | 0.23 ms | 0.38 ms | 0.47 ms |
+| Fall from 4,000 km in 4 s | 0.29 ms | 0.71 ms | 0.90 ms |
 
-This is the CPU time of `View.update` only, without drawing and physics. After a fast move, far detail comes some frames late.
+The 40,158 meshes around a place on the ground take 78 ms, or 0.9 s on one thread. This is the CPU time of `View.update` only, without drawing and physics. After a fast move, far detail comes some frames late.
 
-A dig that changes the rock under 107,229 water particles took 6 ms to save and cut and 14 ms for colliders and water field together with the upload, in a single run on a busy computer. See [all measurements and their limits](docs/benchmarks.md).
+A dig that changes the rock under 107,229 water particles took 6 ms to save and cut and 14 ms for colliders and water field together with the upload, in a single run on a busy Apple M1 Max. See [all measurements and their limits](docs/benchmarks.md).
 
 ## Run experiments
 

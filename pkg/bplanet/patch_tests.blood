@@ -1,0 +1,39 @@
+namespace bplanet
+
+// Near the ground, in the caves, and far from both.
+priv fn place(p: Planet, i: u64, stride: i64) -> bvoxel.Point {
+    let (x, y, z) = (pick(1, i, 1000).to_f64(), pick(2, i, 1000).to_f64(), pick(3, i, 1000).to_f64())
+    let r = (x * x + y * y + z * z).sqrt() + 1.0
+    let f = 4.0 * (p.radius_m + p.height_m(x, y, z) + pick(4, i, 260).to_f64()) / r
+    bvoxel.Point.new((x * f).to_i64(), (y * f).to_i64(), (z * f).to_i64()).add(bvoxel.Point.new(-5, -5, -5).scale(stride))
+}
+
+test "a batch has the same bits as its points one by one" {
+    for p in [Planet { seed: 20270101 }, Planet { seed: 7, radius_m: 300.0, relief_m: 20.0 }] {
+        let probe = Probe.new()
+        for i in 0..400u64 {
+            let stride = 1i64 << (i % 21).to_i64()
+            let lo = place(p, i, stride)
+            let (x0, y0, z0) = metres(lo)
+            let (x1, y1, z1) = metres(lo.add(bvoxel.Point.new(10, 10, 10).scale(stride)))
+            let patch = new_patch(p, [x0, y0, z0], [x1, y1, z1])
+            let b = new_batch()
+            let points: Vec<bvoxel.Point> = []
+            b.count = 1 + mix(i, 77) % 64
+            for k in 0..b.count {
+                let s = lo.add(bvoxel.Point.new((mix(i, 3 * k) % 11).to_i64(), (mix(i, 3 * k + 1) % 11).to_i64(), (mix(i, 3 * k + 2) % 11).to_i64()).scale(stride))
+                let (x, y, z) = metres(s)
+                points.push(s)
+                b.at[0][k] = x
+                b.at[1][k] = y
+                b.at[2][k] = z
+            }
+            measure(mut patch, mut b)
+            for k in 0..b.count {
+                let (x, y, z) = metres(points[k])
+                assert b.distance[k] == p.sample(mut probe, points[k])
+                assert b.height[k].to_bits() == p.height_m(x, y, z).to_bits()
+            }
+        }
+    }
+}

@@ -1,0 +1,116 @@
+/// The tunnels through one cube. Their noise has no bend around the planet,
+/// so along a row of samples only one of its coordinates changes.
+namespace bplanet
+
+// More cells than this along a side, and it is cheaper to compute the few
+// samples above the depth of the caves.
+priv const WIDEST: f64 = 9.0
+// Squared distance of both noises from zero at the wall of a tunnel, and a mm
+// into the rock.
+priv const WALL: f64 = 0.0099999
+priv const ROCK_WALL: f64 = 0.010008
+
+@derive(Copy, Eq) priv enum BoreState {
+    Unknown
+    /// The whole cube is proven to be without tunnels.
+    None
+    Table
+    Wide
+}
+
+priv struct Bores {
+    planet: Planet
+    lo: [f64; 3]
+    hi: [f64; 3]
+    state: BoreState
+    /// Lowest cell, and corners per side.
+    first: [f64; 3]
+    sides: [u64; 3]
+    corners: [Vec<f64>; 2]
+}
+
+/// The cell of each sample along the three sides of a grid, and how far it is
+/// into the cell, eased.
+priv struct Lines { ready: bool, cell: [[u64; 20]; 3], part: [[f64; 20]; 3] }
+
+priv fn new_lines() -> Lines { Lines { ready: false, cell: [[0; 20]; 3], part: [[0.0; 20]; 3] } }
+
+priv fn new_bores(planet: Planet, box: bvoxel.Box) -> Bores {
+    let (ax, ay, az) = metres(box.lo)
+    let (bx, by, bz) = metres(box.hi)
+    Bores { planet, lo: [ax, ay, az], hi: [bx, by, bz], state: .Unknown, first: [0.0; 3], sides: [0; 3], corners: [[], []] }
+}
+
+priv fn open_bores(mut p: Patch, mut b: Bores) -> BoreState {
+    let state = BoreState.Table
+    for a in 0..3u64 {
+        b.first[a] = (b.lo[a] / CAVE_SCALE).floor()
+        let cells = (b.hi[a] / CAVE_SCALE).floor() - b.first[a] + 1.0
+        if cells > WIDEST { state = .Wide } else { b.sides[a] = cells.to_u64() + 1 }
+    }
+    if state is .Wide { return state }
+    // Mostly the box of the patch is clear already, and that is known.
+    if cave_top(mut p) < -0.001 { return .None }
+    let near: [Corners; 2] = [Corners {}; 2]
+    if near_caves(b.planet, mut near, b.lo, b.hi) < -0.001 { return .None }
+    for n in 0..2u64 {
+        let salt = mix(b.planet.seed, 101 + n)
+        let out: Vec<f64> = Vec.with_capacity(b.sides[0] * b.sides[1] * b.sides[2])
+        for k in 0..b.sides[2] {
+            let plane = mix(salt, (b.first[2].to_i64() + k.to_i64()).cast_unsigned())
+            for j in 0..b.sides[1] {
+                let row = mix(plane, (b.first[1].to_i64() + j.to_i64()).cast_unsigned())
+                for i in 0..b.sides[0] { out.push(corner(row, b.first[0].to_i64() + i.to_i64())) }
+            }
+        }
+        b.corners[n] = move out
+    }
+    state
+}
+
+priv fn trace(mut l: Lines, b: Bores, place: Place) {
+    l.ready = true
+    for s in 0..3u64 {
+        let a = place.axes[s]
+        for i in 0..20u64 {
+            let x = place.m[s][i] / CAVE_SCALE - b.first[a]
+            // Only the ring is outside, and nobody asks for it.
+            let cell = std.f64.clamp(x.floor(), 0.0, (b.sides[a] - 2).to_f64())
+            l.cell[s][i] = cell.to_u64()
+            l.part[s][i] = ease(x - cell)
+        }
+    }
+}
+
+/// Which of the wanted samples in a row are in the air of a tunnel, and which
+/// are too near to its wall to tell.
+priv fn bored(mut p: Patch, mut b: Bores, mut l: Lines, place: Place, v: u64, w: u64, wanted: u64) -> (u64, u64) {
+    if b.state is .Unknown { b.state = open_bores(mut p, mut b) }
+    if b.state is .None { return (0, 0) }
+    if b.state is .Wide { return (0, wanted) }
+    if !l.ready { trace(mut l, b, place) }
+    let steps: [u64; 3] = [1, b.sides[0], b.sides[0] * b.sides[1]]
+    let (along, up, in_) = (steps[place.axes[0]], steps[place.axes[1]], steps[place.axes[2]])
+    let first = l.cell[1][v] * up + l.cell[2][w] * in_
+    let (t, r) = (l.part[1][v], l.part[2][w])
+    let ends: [[f64; 2]; 11] = [[0.0; 2]; 11]
+    for i in 0..b.sides[place.axes[0]] {
+        let at = first + i * along
+        for n in 0..2u64 {
+            let c = b.corners[n].view_of()
+            ends[i][n] = mixed(mixed(c[at], c[at + up], t), mixed(c[at + in_], c[at + up + in_], t), r)
+        }
+    }
+    let (air, unsure) = (0u64, 0u64)
+    let bits = wanted
+    while bits != 0 {
+        let u = std.u64.trailing_zeros(bits)
+        bits &= bits - 1
+        let (cell, part) = (l.cell[0][u + 1], l.part[0][u + 1])
+        let first_noise = mixed(ends[cell][0], ends[cell + 1][0], part)
+        let second_noise = mixed(ends[cell][1], ends[cell + 1][1], part)
+        let d = first_noise * first_noise + second_noise * second_noise
+        if d < WALL { air |= 1u64 << u } else if d < ROCK_WALL { unsure |= 1u64 << u }
+    }
+    (air, unsure)
+}
