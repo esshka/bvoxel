@@ -3,9 +3,9 @@ ARGS ?=
 APP = build/bvoxel.app/Contents
 SOURCES := $(shell find pkg apps vendor -name '*.blood')
 
-.PHONY: all check test demo flight survey agent explore web mac-app bundle icon
+.PHONY: all check test demo flight survey exchange agent explore web mac-app bundle icon
 
-all: build/explore build/mine build/flight build/survey build/agent
+all: build/explore build/mine build/flight build/survey build/exchange build/agent
 
 build/%: workspace.blood $(SOURCES)
 	mkdir -p build
@@ -30,6 +30,12 @@ flight: build/flight
 survey: build/survey
 	mkdir -p out
 	./build/survey out/survey $(ARGS)
+
+# Checks what water, crate, rock and sea do to each other, with pictures.
+exchange: build/exchange
+	rm -rf out/exchange
+	mkdir -p out
+	./build/exchange out/exchange $(ARGS)
 
 # The game for a program, see docs/agent.md. After this the next call of a tool
 # runs the new code.

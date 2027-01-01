@@ -89,6 +89,7 @@ A dig that changes the rock under 107,229 water particles took 6 ms to save and 
 | Check sea and climate, take the pictures of the route | `make survey` |
 | Let a program look, fly and dig, over MCP | `make agent`, see [docs/agent.md](docs/agent.md) |
 | Time a picture on the GPU | `./build/survey --bench` |
+| Check what water, crate, rock and sea do to each other | `make exchange` |
 | Go to all places 6 times without hands | `./build/explore out/rounds --rounds 6` |
 | Dig a mine, flood it, save, open it again | `make demo` |
 | Time the view without a GPU | `make flight` |
@@ -118,7 +119,7 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 | [bvoxel-pool](pkg/bvoxel-pool) | Water and a crate on 19 m of ground, both react to digs |
 | [bvoxel-gpu](pkg/bvoxel-gpu) | Classification of surface cells on the GPU |
 | [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
-| [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) · [survey](apps/survey) · [agent](apps/agent) | Window, checked demo with water, timing of the view, checks of sea and climate, the game for a program |
+| [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) · [survey](apps/survey) · [exchange](apps/exchange) · [agent](apps/agent) | Window, checked demo with water, timing of the view, checks of sea and climate, checks of water and crate, the game for a program |
 | [explore-web](apps/explore-web) | Entry point of the window as a WebAssembly module for the live page |
 | [vendor](vendor/README.md) | bphysics v0.2.1 as a submodule, with bcompute, bgpu and bbox3d inside |
 | [site](site) | Static GitHub Pages landing and the live page |
@@ -129,7 +130,8 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 - `make test` runs all tests. The GPU ones need an adapter. They cover closed surfaces in every frame of a flight with digs, a power cut at every step of a save, and water and bodies on changed rock.
 - `make demo` checks that no water is in the rock and that every sample of the mine comes back after a reload.
 - `make survey` checks the sea and the climate of two planets. See [what was accepted and how](docs/living-planet.md).
-- The sea is a calm surface at one height. It fills what you dig as soon as there is a way for it, at once and without a stream. The camera, the crate and the poured water do not feel it.
+- `make exchange` checks that water and crate move each other, that the camera changes nothing, and that no poured water is in the sea.
+- The sea is a calm surface at one height. It fills what you dig as soon as there is a way for it, at once and without a stream. Poured water that reaches it becomes a part of it. The camera and the crate do not feel it.
 - From a dig the sea goes at most 16 to 32 m into natural caves and basins. A cave that no dig is near stays dry, also under the sea.
 - Dry basins under the sea level have no lakes, and there are no rivers and no plants yet. The seasons do not change.
 - The sun has no shadows, so a deep shaft is lit from one side. Meshes are built on the CPU.

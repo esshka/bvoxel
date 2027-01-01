@@ -1,0 +1,164 @@
+/// The game itself, as a person plays it: A15, and the sea of A16.
+namespace exchange
+
+priv fn open_game(d: bgpu.Device, mode: mpm.Accumulation, dir: str, place: str, height: u32) -> explore.Game
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let w = bvoxel.world.World.open(dir, profile())?
+    let g = explore.Game.open(d, mode, move w, (height * 16 / 9, height), .Rgba8UnormSrgb, .Some(place.clone()))?
+    errdefer explore.Game.close(move g)
+    g.settle(height)?
+    g
+}
+
+// The ground under a place, with +Y up.
+priv fn ground_at(p: [f64; 3]) -> bvoxel.Frame {
+    let e = explore.EARTH
+    let k = (e.radius_m + e.height_m(p[0], p[1], p[2])) / (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    bvoxel.Frame.at([k * p[0], k * p[1], k * p[2]])
+}
+
+@derive(Copy) priv struct View { height: u32 = 450, rate: u32 = 60, moves: bool = false }
+
+/// What the water did after 8 s of a game, how the crate lies, and the rock.
+@derive(Copy) pub struct Outcome { drops: u64, through: u64, crate: [f64; 3], rock: u64, digs: u64, away_m: f64 }
+
+// Water in a pit, and after 4 s a tunnel under it.
+priv fn play(d: bgpu.Device, mode: mpm.Accumulation, dir: str, v: View) -> Outcome
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let g = open_game(d, mode, dir, "wet-side", v.height)?
+    defer explore.Game.close(move g)
+    let f = ground_at(g.pilot.eye)
+    let tunnel = bore(f, [0.0, -4.0, 0.0], [5.0, -7.5, 0.0], 1.2)
+    let _ = g.dig(bore(f, [0.0, -1.0, 0.0], [0.0, -2.0, 0.0], 3.0))?
+    let _ = g.pour(f.to_planet(0.0, -4.0, 0.0))?
+    let c = explore.new_controls()
+    let frames = 8 * v.rate
+    for i in 0..frames {
+        explore.release_all(mut c)
+        if v.moves {
+            // Up and around, to the next place of the route, and down there.
+            explore.hold(mut c, if i < frames / 2 { explore.RISE } else { explore.SINK })
+            explore.hold(mut c, explore.FAST)
+            c.turn = 0.05
+            c.travel = i == frames / 3
+        }
+        if i == frames / 2 { let _ = g.dig(tunnel)? }
+        let _ = g.step(mut c, 1.0 / v.rate.to_f64(), v.height)?
+    }
+    let out = Outcome { drops: 0, through: 0, crate: [0.0; 3], rock: digest(g.world.terrain(), tunnel), digs: g.world.revision(), away_m: 0.0 }
+    for q in g.basin.drops()? {
+        out.drops += 1
+        if f.to_local(q)[1] < -5.5 { out.through += 1 }
+    }
+    if g.props is .Some(p) { out.crate = f.to_local(p.frame.to_planet(p.boxes[0].to_f64(), p.boxes[1].to_f64(), p.boxes[2].to_f64())) }
+    let e = f.to_local(g.pilot.eye)
+    out.away_m = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt()
+    out
+}
+
+pub fn Outcome.text(o: Outcome) -> str {
+    "${o.drops} drops, ${o.through} in the tunnel, crate at ${short(o.crate[0])} ${short(o.crate[1])} ${short(o.crate[2])}, ${o.digs} digs"
+}
+
+// Some drops may differ on another GPU, but not where the water goes.
+priv fn alike(a: Outcome, b: Outcome) -> bool {
+    let apart = 0.0f64
+    for i in 0..3u64 { apart = std.f64.max(apart, (a.crate[i] - b.crate[i]).abs()) }
+    let (x, y) = (a.through.to_f64(), b.through.to_f64())
+    a.rock == b.rock && a.digs == b.digs && a.through > 10000 && (x - y).abs() < 0.03 * x && (a.drops.to_f64() - b.drops.to_f64()).abs() < 0.01 * a.drops.to_f64() && apart < 0.3
+}
+
+/// A15: nothing of the world depends on who looks at it, and how.
+priv fn check_views(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let still = play(d, mode, "$dir/still", View {})?
+    say("      an eye that stands still: ${still.text()}")?
+    let moving = play(d, mode, "$dir/moving", View { moves: true })?
+    r.check("A15", alike(still, moving) && moving.away_m > 1000.0, "an eye that flies ${(moving.away_m / 1000.0).round()} km away: ${moving.text()}")?
+    let fine = play(d, mode, "$dir/fine", View { height: 1440 })?
+    r.check("A15", alike(still, fine), "a picture of 1440 lines in place of 450: ${fine.text()}")?
+    let slow = play(d, mode, "$dir/slow", View { rate: 30 })?
+    r.check("A15", alike(still, slow), "30 pictures per second in place of 60: ${slow.text()}")?
+}
+
+/// The drops of a game, and how many are where none may be.
+@derive(Copy) priv struct Found { all: u64, in_sea: u64, in_rock: u64 }
+
+priv fn find_drops(g: explore.Game) -> Found needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    let out = Found { all: 0, in_sea: 0, in_rock: 0 }
+    let probe = bplanet.Probe.new()
+    for q in g.basin.drops()? {
+        out.all += 1
+        if g.land is .Some(l) { if l.is_under(q) { out.in_sea += 1 } }
+        // A cell of the fluid is the resolution of the contact.
+        if g.world.terrain().distance_m(mut probe, q) < -bvoxel.pool.CELL_M { out.in_rock += 1 }
+    }
+    out
+}
+
+priv fn flooded(g: explore.Game) -> u64 { if g.land is .Some(l) { l.flood.samples() } else { 0 } }
+
+priv fn wait(mut g: explore.Game, seconds: u32) needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, std.sys.IoError } {
+    let c = explore.new_controls()
+    for _ in 0..60 * seconds { let _ = g.step(mut c, 1.0 / 60.0, 450)? }
+}
+
+// The nearest ground to the eye that is between two heights over the sea.
+priv fn find_beach(eye: [f64; 3], low_m: f64, high_m: f64) -> Option<(bvoxel.Frame, f64)> {
+    let around = bvoxel.Frame.at(eye)
+    for i in 1..200u32 { for a in 0..64u32 {
+        let (w, far) = (2.0 * std.f64.PI * a.to_f64() / 64.0, 5.0 * i.to_f64())
+        let f = ground_at(around.to_planet(far * std.f64.cos(w), 0.0, far * std.f64.sin(w)))
+        let o = f.origin
+        let over = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt() - explore.EARTH.radius_m - explore.SEA_M
+        if over > low_m && over < high_m { return .Some((f, over)) }
+    } }
+    .None
+}
+
+/// A16: there is never water of the pool where the sea is, and the sea does not
+/// care about the pool.
+priv fn check_sea(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let g = open_game(d, mode, "$dir/sea", "shore", 450)?
+    defer explore.Game.close(move g)
+    let shore = g.pilot.eye
+    let sunk = g.pour(ground_at(shore).origin)?
+    r.check("A16", sunk is .InSea && g.props.is_none(), "no water is poured into the sea")?
+
+    // Down the beach into the sea.
+    let .Some((beach, over)) = find_beach(shore, 0.4, 1.0) else { return r.check("A16", false, "no beach")? }
+    let poured = g.pour(beach.origin)?
+    let start = find_drops(g)?.all
+    let (worst, rock, last, more) = (0u64, 0u64, start, false)
+    for _ in 0..8 {
+        wait(mut g, 1)?
+        let now = find_drops(g)?
+        worst = std.num.max(worst, now.in_sea)
+        rock = std.num.max(rock, now.in_rock)
+        if now.all > last { more = true }
+        last = now.all
+    }
+    r.check("A16", poured is .Done && start > 50000 && last < start && worst * 100 < start, "on a beach ${short(over)} m over the sea $start drops run down, after 8 s $last are on land, and never more than $worst were in the sea at once")?
+    r.check("A16", !more && rock == 0, "no drop comes back, and none is in the rock")?
+
+    let .Some((f, up)) = find_beach(shore, 1.5, 3.5) else { return r.check("A16", false, "no dry land")? }
+    let _ = g.dig(bore(f, [0.0, 2.0, 0.0], [0.0, -3.0 - up, 0.0], 2.5))?
+    let filled = g.pour(f.to_planet(0.0, -5.5 - up, 0.0))?
+    wait(mut g, 4)?
+    let dry = find_drops(g)?
+    r.check("A16", filled is .Done && dry.all > 50000 && dry.in_sea == 0 && dry.in_rock == 0 && flooded(g) == 0, "a pit that goes 5.5 m under the sea keeps ${dry.all} drops, and the sea stays out")?
+    let e = f.to_local(shore)
+    let _ = g.dig(bore(f, [0.0, -2.5 - up, 0.0], [e[0], -2.5 - up, e[2]], 1.0))?
+    wait(mut g, 2)?
+    let after = find_drops(g)?
+    let sea = flooded(g)
+    r.check("A16", after.in_sea * 1000 < dry.all && after.in_rock == 0 && sea > 1000, "a tunnel lets the sea in. It fills ${sea / 64} cubic metres and takes the water of the pit: ${after.all} drops are left, ${after.in_sea} of them in the sea")?
+    wait(mut g, 2)?
+    r.check("A16", flooded(g) == sea && find_drops(g)?.all <= after.all, "the sea stays as it is, and no water comes back")?
+}

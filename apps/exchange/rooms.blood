@@ -1,0 +1,86 @@
+/// A tank, a channel and a dry room in whole rock, and water and a crate in
+/// them. Local metres, +Y up, with the ground at 0.
+namespace exchange
+
+priv const TANK: [f64; 3] = [-5.0, -5.0, 0.0]
+priv const TANK_R: f64 = 2.2
+// Where the crate waits in the channel.
+priv const IN_WAY: [f64; 3] = [1.0, -7.0, 0.0]
+// A room that no water reaches.
+priv const AWAY: [f64; 3] = [3.0, -3.0, 5.5]
+// Behind the dam, and behind the place of the crate.
+priv const PAST_DAM: f64 = -2.7
+priv const PAST_CRATE: f64 = 2.2
+
+priv fn bore(f: bvoxel.Frame, a: [f64; 3], b: [f64; 3], radius_m: f64) -> bvoxel.Dig {
+    bvoxel.Dig { from: f.quanta(a[0], a[1], a[2]), to: f.quanta(b[0], b[1], b[2]), radius: (radius_m * 1024.0).to_u32() }
+}
+
+/// The first place from the start of the game without a cave for 14 m down.
+priv fn find_rock() -> Option<bvoxel.Frame> {
+    let p = explore.EARTH
+    for i in 0..4000i64 {
+        let d: [f64; 3] = [6340103.4, -768.0 + 40.0 * (i % 61).to_f64(), -640000.7 + 40.0 * (i / 61).to_f64()]
+        let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        let k = (p.radius_m + p.height_m(d[0], d[1], d[2])) / r
+        let f = bvoxel.Frame.at([k * d[0], k * d[1], k * d[2]])
+        let whole = true
+        for j in 0..1000u32 {
+            if !whole { break }
+            let q = f.to_planet(2.0 * (j % 10).to_f64() - 9.0, -14.5 + 1.25 * (j / 10 % 10).to_f64(), 2.0 * (j / 100).to_f64() - 9.0)
+            whole = p.distance_m(q[0], q[1], q[2]) < -0.7
+        }
+        if whole { return .Some(f) }
+    }
+    .None
+}
+
+/// Between tank and channel stands a dam of rock.
+priv fn wide_rooms(f: bvoxel.Frame) -> Vec<bvoxel.Dig> {
+    [bore(f, TANK, TANK, TANK_R), bore(f, [-1.4, -6.6, 0.0], [5.5, -6.6, 0.0], 1.0), bore(f, AWAY, AWAY, 1.1)]
+}
+
+/// The channel gets too narrow for the crate, then the water falls down a shaft.
+priv fn narrow_rooms(f: bvoxel.Frame) -> Vec<bvoxel.Dig> {
+    [bore(f, TANK, TANK, TANK_R), bore(f, [-1.4, -6.6, 0.0], [1.0, -6.6, 0.0], 1.0), bore(f, AWAY, AWAY, 1.1),
+     bore(f, [1.0, -6.9, 0.0], [5.0, -6.9, 0.0], 0.5), bore(f, [5.5, -6.6, 0.0], [5.5, -11.0, 0.0], 1.3)]
+}
+
+priv fn breach(f: bvoxel.Frame) -> bvoxel.Dig { bore(f, [-4.2, -6.2, 0.0], [-1.4, -6.5, 0.0], 0.7) }
+
+/// The same drops with and without a crate, so its place stays free.
+priv fn drops(tank: bool, channel: bool) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    let h = bvoxel.pool.SPACING
+    for k in 0..60u32 { for j in 0..60u32 { for i in 0..180u32 {
+        let (x, y, z) = (-7.4 + h * i.to_f64(), -7.7 + h * j.to_f64(), -2.25 + h * k.to_f64())
+        let from_tank = ((x - TANK[0]) * (x - TANK[0]) + (y - TANK[1]) * (y - TANK[1]) + z * z).sqrt()
+        if tank && from_tank < TANK_R - 0.12 && y < -4.0 { out.push([x, y, z]) }
+        let from_axis = ((y + 6.6) * (y + 6.6) + z * z).sqrt()
+        let free = (x - IN_WAY[0]).abs() > 0.5 || z.abs() > 0.5
+        if channel && from_axis < 0.88 && x > -1.4 && x < 5.5 && y < -6.7 && free { out.push([x, y, z]) }
+    } } }
+    out
+}
+
+/// Where everything is, in local metres.
+@derive(Copy) pub struct State { drops: u64, in_rock: u64, past_dam: u64, past_crate: u64, crate: [f64; 3], turned: f64 }
+
+priv fn look(p: bvoxel.pool.Pool, f: bvoxel.Frame) -> State needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error, bbox3d.WorldError } {
+    let b = p.props()?.boxes
+    // The trace of the axes tells how far the crate turned since it began.
+    let cosine = std.f64.clamp(((b[6] + b[10] + b[14]).to_f64() - 1.0) / 2.0, -1.0, 1.0)
+    let out = State { drops: 0, in_rock: p.count(0.0)?.in_rock, past_dam: 0, past_crate: 0,
+                      crate: [b[0].to_f64(), b[1].to_f64(), b[2].to_f64()], turned: std.f64.acos(cosine) * 180.0 / std.f64.PI }
+    for q in p.drops()? {
+        let x = f.to_local(q)[0]
+        out.drops += 1
+        if x > PAST_DAM { out.past_dam += 1 }
+        if x > PAST_CRATE { out.past_crate += 1 }
+    }
+    out
+}
+
+pub fn State.text(s: State) -> str {
+    "${s.drops} drops, ${s.past_dam} past the dam, ${s.past_crate} past the crate's place, ${s.in_rock} in the rock, crate at ${short(s.crate[0])} ${short(s.crate[1])} ${short(s.crate[2])} turned ${s.turned.round()} degrees"
+}

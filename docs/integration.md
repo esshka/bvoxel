@@ -87,6 +87,17 @@ let _ = renderer.show(target, camera, scene, .Some(props))?
 
 A pool is 19.2 m wide and reaches from 13.5 m under its place to 5.7 m over it. It holds at most 110,592 drops. Water that reaches a side or the bottom leaves for good.
 
+On a planet with a sea the pool must know where the sea is, or its water and the sea are in one place. Call `Pool.meet_sea` after `open` with water, after each `move_to`, and when `Geography.advance` returned a sheet. Call `Pool.meet_flood` when `Flood.advance` returned a box near the pool:
+
+```blood
+if flood.advance(world.terrain(), g, 48) is .Some(box) {
+    view_.touch(box)
+    if pool.is_near(box) { pool.meet_flood(flood)? }
+}
+```
+
+Water that reaches the sea is then a part of it.
+
 ## Saving
 
 `World.dig` waits for the disk, about 5 ms. If it fails, the rock is unchanged. Close the world and open it again. `World.checkpoint` folds the journal into region files, so the next open is fast. Call it at quiet moments and before you close.

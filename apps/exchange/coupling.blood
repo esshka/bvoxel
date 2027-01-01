@@ -1,0 +1,121 @@
+namespace exchange
+
+priv const WIDTH: u32 = 960
+priv const HEIGHT: u32 = 600
+
+priv struct Case { name: str, narrow: bool, tank: bool, channel: bool, open: bool, crate: [f64; 3] }
+
+/// One run of 11 s. The dam opens after 4 s, when everything is at rest, or it
+/// does not. Returns the states at 4 s and at the end, with pictures between.
+priv fn run_case(d: bgpu.Device, mode: mpm.Accumulation, f: bvoxel.Frame, c: Case, dir: str) -> (State, State)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let w = bvoxel.world.World.open("$dir/${c.name}", profile())?
+    defer bvoxel.world.World.close(move w)
+    for x in if c.narrow { narrow_rooms(f) } else { wide_rooms(f) } { let _ = w.dig(x)? }
+    let s = bvoxel.pool.Pool.open(d, mode, w, bvoxel.pool.Start { frame: f.clone(), corner: [-9.6, -13.5, -9.6], drops: drops(c.tank, c.channel), crate: c.crate })?
+    defer bvoxel.pool.Pool.close(move s)
+    s.run(240)?
+    let before = look(s, f)?
+    if c.open {
+        let change = w.dig(breach(f))?
+        s.publish(w, change)?
+    }
+    s.run(180)?
+    photo(d, w, f, s, "$dir/${c.name}.png")?
+    s.run(240)?
+    let after = look(s, f)?
+    say("      ${c.name}, before: ${before.text()}")?
+    say("      ${c.name}, 7 s later: ${after.text()}")?
+    (before, after)
+}
+
+/// A section along the channel.
+priv fn photo(d: bgpu.Device, w: bvoxel.world.World, f: bvoxel.Frame, s: bvoxel.pool.Pool, path: str)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.tasks.Tasks } fails { bgpu.Error, bbox3d.WorldError, std.sys.IoError } {
+    let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT, .Rgba8UnormSrgb, .None)?
+    defer bvoxel.render.Renderer.close(move r)
+    let camera = bvoxel.render.Camera { eye: f.to_planet(0.0, -5.0, 11.0), forward: f.direction([0.0, -2.0, -11.0]), up: f.y }
+    let v = bvoxel.world.View.new(w.terrain(), bvoxel.world.Lens { eye: camera.eye, height_px: HEIGHT.to_f64(), fov_y: camera.fov_y.to_f64() })
+    let _ = v.finish(w.terrain(), bvoxel.world.Lens { eye: camera.eye, height_px: HEIGHT.to_f64(), fov_y: camera.fov_y.to_f64() })
+    for n in v.take_changes() { if v.mesh(n) is .Some(m) { r.put(n, m)? } }
+    let scene = bvoxel.render.Scene { sun: f.direction([0.45, 0.75, 0.5]), cut: .Some(bvoxel.render.Cut { point: f.to_planet(0.0, 0.0, 0.3), normal: f.z }) }
+    std.sys.Fs.write(path, bvoxel.render.png(WIDTH, HEIGHT, r.draw(camera, scene, .Some(s.props()?))?))?
+}
+
+/// A14, and the dam of A09.
+priv fn check_coupling(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let .Some(f) = find_rock() else { return r.check("A14", false, "no whole rock for the rooms")? }
+    let calm = run_case(d, mode, f, Case { name: "calm", narrow: false, tank: true, channel: true, open: false, crate: IN_WAY }, dir)?
+    let stream = run_case(d, mode, f, Case { name: "stream", narrow: false, tank: true, channel: true, open: true, crate: IN_WAY }, dir)?
+    let dry = run_case(d, mode, f, Case { name: "dry", narrow: false, tank: false, channel: false, open: true, crate: IN_WAY }, dir)?
+    let free = run_case(d, mode, f, Case { name: "free-way", narrow: true, tank: true, channel: false, open: true, crate: AWAY }, dir)?
+    let blocked = run_case(d, mode, f, Case { name: "blocked-way", narrow: true, tank: true, channel: false, open: true, crate: [0.6, -7.0, 0.0] }, dir)?
+
+    r.check("A09", free.0.past_dam == 0 && calm.1.past_dam == calm.0.past_dam, "the dam holds all water until it is open")?
+    r.check("A09", free.1.past_dam > 30000 && stream.1.past_dam > 2 * calm.1.past_dam, "then the water goes through the hole")?
+    let in_rock = 0u64
+    for x in [calm, stream, dry, free, blocked] { in_rock += x.0.in_rock + x.1.in_rock }
+    r.check("A09", in_rock == 0, "no water is in the rock in any of the runs")?
+    r.check("A14", stream.0.drops == calm.0.drops && (stream.0.crate[0] - calm.0.crate[0]).abs() < 0.05, "calm water and stream begin with the same water and the crate in the same place")?
+    r.check("A14", moved(calm) < 0.5 && moved(stream) > 2.0, "water moves the crate: ${short(moved(stream))} m in the stream, ${short(moved(calm))} m in calm water")?
+    r.check("A14", moved(dry) < 0.05, "the same hole without water moves it ${short(moved(dry))} m")?
+    r.check("A14", free.0.drops == blocked.0.drops && 2 * blocked.1.past_crate < free.1.past_crate, "the crate holds water back: ${blocked.1.past_crate} drops get past it, ${free.1.past_crate} without it")?
+}
+
+/// How far the crate went along the channel.
+priv fn moved(x: (State, State)) -> f64 { (x.1.crate[0] - x.0.crate[0]).abs() }
+
+// Every sample around a dig.
+priv fn digest(t: bplanet.Terrain, d: bvoxel.Dig) -> u64 {
+    let sum = 0u64
+    let probe = bplanet.Probe.new()
+    for s in d.reach().cells(1) {
+        sum = std.u64.wrapping_mul(sum ^ t.sample(mut probe, s).to_i64().cast_unsigned(), 0x9E3779B97F4A7C15)
+        sum ^= sum >> 29
+    }
+    sum
+}
+
+/// A09 for the crate, and A16 for a closed bowl and an open one.
+priv fn check_ground(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let .Some(f) = find_rock() else { return r.check("A09", false, "no whole rock for the rooms")? }
+    let w = bvoxel.world.World.open("$dir/ground", profile())?
+    defer bvoxel.world.World.close(move w)
+    for x in wide_rooms(f) { let _ = w.dig(x)? }
+    let s = bvoxel.pool.Pool.open(d, mode, w, bvoxel.pool.Start { frame: f.clone(), corner: [-9.6, -13.5, -9.6], drops: drops(true, false), crate: AWAY })?
+    defer bvoxel.pool.Pool.close(move s)
+    s.run(240)?
+    let first = look(s, f)?
+    s.run(1200)?
+    let held = look(s, f)?
+    r.check("A16", held.drops == first.drops && held.past_dam == 0 && held.in_rock == 0, "a closed bowl keeps its ${first.drops} drops for 20 s")?
+    r.check("A09", (held.crate[1] - first.crate[1]).abs() < 0.02, "the crate stands on the rock in the dry room")?
+
+    let under = w.dig(bore(f, AWAY, [AWAY[0], -8.0, AWAY[2]], 1.3))?
+    s.publish(w, under)?
+    s.run(240)?
+    let fell = look(s, f)?
+    let c = f.to_planet(fell.crate[0], fell.crate[1], fell.crate[2])
+    let room = w.terrain().distance_m(mut bplanet.Probe.new(), c)
+    r.check("A09", fell.crate[1] < held.crate[1] - 4.0 && room > 0.3, "without the rock under it the crate falls ${short(held.crate[1] - fell.crate[1])} m, and the rock that is left stops it")?
+
+    // Through the bottom of the piece of ground, 13.5 m down.
+    let hole = bore(f, [TANK[0], -6.0, 0.0], [TANK[0], -15.5, 0.0], 0.8)
+    let open = w.dig(hole)?
+    s.publish(w, open)?
+    let rock = digest(w.terrain(), hole)
+    let all: Vec<u64> = [fell.drops]
+    for t in [60u32, 120, 300, 600] {
+        s.run(t)?
+        all.push(look(s, f)?.drops)
+    }
+    let grows = false
+    for i in 1..all.len() { if all[i] > all[i - 1] { grows = true } }
+    r.check("A16", !grows && all[all.len() - 1] * 100 < all[0], "through an open bottom the drops leave and do not come back: ${std.text.join(["$n" for n in all], ", ")}")?
+    r.check("A16", digest(w.terrain(), hole) == rock && w.revision() == 5, "the water changes no rock")?
+}

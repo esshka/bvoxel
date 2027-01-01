@@ -1,0 +1,33 @@
+      calm, before: 89957 drops, 15340 past the dam, 8120 past the crate's place, 0 in the rock, crate at 0.96 -7.02 -0.0 turned 11.0 degrees
+      calm, 7 s later: 89957 drops, 15340 past the dam, 7913 past the crate's place, 0 in the rock, crate at 1.13 -6.87 0.22 turned 69.0 degrees
+      stream, before: 89957 drops, 15340 past the dam, 8120 past the crate's place, 0 in the rock, crate at 0.96 -7.02 -0.0 turned 11.0 degrees
+      stream, 7 s later: 89957 drops, 65913 past the dam, 31795 past the crate's place, 0 in the rock, crate at 4.65 -6.1 -0.01 turned 3.0 degrees
+      dry, before: 0 drops, 0 past the dam, 0 past the crate's place, 0 in the rock, crate at 1.0 -7.1 -0.0 turned 0.0 degrees
+      dry, 7 s later: 0 drops, 0 past the dam, 0 past the crate's place, 0 in the rock, crate at 1.0 -7.1 -0.0 turned 0.0 degrees
+      free-way, before: 74617 drops, 0 past the dam, 0 past the crate's place, 0 in the rock, crate at 3.0 -3.52 5.5 turned 0.0 degrees
+      free-way, 7 s later: 74617 drops, 56887 past the dam, 38709 past the crate's place, 0 in the rock, crate at 3.0 -3.52 5.5 turned 1.0 degrees
+      blocked-way, before: 74617 drops, 0 past the dam, 0 past the crate's place, 0 in the rock, crate at 0.6 -7.1 -0.0 turned 0.0 degrees
+      blocked-way, 7 s later: 74617 drops, 41722 past the dam, 13771 past the crate's place, 0 in the rock, crate at 1.58 -6.79 0.0 turned 22.0 degrees
+ok    A09 the dam holds all water until it is open
+ok    A09 then the water goes through the hole
+ok    A09 no water is in the rock in any of the runs
+ok    A14 calm water and stream begin with the same water and the crate in the same place
+ok    A14 water moves the crate: 3.69 m in the stream, 0.16 m in calm water
+ok    A14 the same hole without water moves it 0.0 m
+ok    A14 the crate holds water back: 13771 drops get past it, 38709 without it
+ok    A16 a closed bowl keeps its 74617 drops for 20 s
+ok    A09 the crate stands on the rock in the dry room
+ok    A09 without the rock under it the crate falls 5.23 m, and the rock that is left stops it
+ok    A16 through an open bottom the drops leave and do not come back: 74617, 67084, 16580, 0, 0
+ok    A16 the water changes no rock
+ok    A16 no water is poured into the sea
+ok    A16 on a beach 0.52 m over the sea 103392 drops run down, after 8 s 1339 are on land, and never more than 0 were in the sea at once
+ok    A16 no drop comes back, and none is in the rock
+ok    A16 a pit that goes 5.5 m under the sea keeps 102626 drops, and the sea stays out
+ok    A16 a tunnel lets the sea in. It fills 547 cubic metres and takes the water of the pit: 0 drops are left, 0 of them in the sea
+ok    A16 the sea stays as it is, and no water comes back
+      an eye that stands still: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
+ok    A15 an eye that flies 936.0 km away: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
+ok    A15 a picture of 1440 lines in place of 450: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
+ok    A15 30 pictures per second in place of 60: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
+all checks passed

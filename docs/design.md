@@ -66,6 +66,10 @@ Tests cut the power at every step of an append, a checkpoint and the first open.
 
 [A pool](../pkg/bvoxel-pool/pool.blood) is one such domain with water and a crate. The number of drops is part of the fluid shaders, so it is always the same and unused drops wait outside the water. Drops that reach a side or the bottom go there too.
 
+[The sea is an outlet as well](../pkg/bvoxel-pool/outlet.blood). Two waters must not be in one place, so before each tick a small kernel sends every drop that is in the sea to the edge of the piece. It knows the sea in the same way as the picture: the first ground of the planet under each column, and the samples that the flood has filled. In a thin wall with water on one side only it leaves the drop alone. Far from the sea it does not run.
+
+The solver pushes a drop out of the rock before it lets it go. In the corner where unused drops wait, on a slope, that threw them back into the pool. So they go by a place at the edge from where the push leads out.
+
 ## In a browser
 
 The [live page](https://esshka.github.io/bvoxel/live/) runs `explore` itself. Blood compiles it to WebAssembly, bnaga writes the shaders as WGSL, and bgpu calls WebGPU. [explore-web](../apps/explore-web/main.blood) is the entry point, and [page.blood](../apps/explore/page.blood) gets time, text output and meshes from the page. The program waits for the GPU and the next frame as it does natively, so the browser must be able to suspend WebAssembly (JSPI).
@@ -80,6 +84,6 @@ The journal is the same too, but on a file system in memory. Holes last until yo
 - The sun has no shadows, so a deep shaft is lit from one side.
 - Meshes are built on the CPU. The [GPU kernel](../pkg/bvoxel-gpu/mask.blood) only classifies cells so far.
 - Rock that is cut free stays in the air. Water is not saved.
-- The sea fills a hole at once. There is no stream, and nothing floats in it. A natural cave under the sea with no dig near it looks dry from inside and full from above.
+- The sea fills a hole at once. There is no stream, and nothing floats in it. Poured water that reaches it is gone. A natural cave under the sea with no dig near it looks dry from inside and full from above.
 - Inlets narrower than 3 km are only found within about 50 km of wider water, and ponds under 50 m beside a coast count as sea.
 - There is one pool at a time and its place is fixed until new water comes. The camera does not feel water.

@@ -34,6 +34,10 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   stays open. Look, play, dig, pour, probe, slice, rewind and verify. It shares
   `Game` with `explore`. `tools/agent.mjs` starts it, and again after each build.
   It needs the packages `mcp` and `mcp.stdio` of Blood, see `package.lock`.
+- Poured water that reaches the sea becomes a part of it. `bvoxel_pool`:
+  `Pool.meet_sea`, `meet_flood`, `is_near` and `drops`. `bvoxel_world`:
+  `Flood.pack`. In the sea and through it `explore` pours no water.
+- `exchange`: checks what water, crate, rock and sea do to each other.
 - `explore`: a photo with the key **P** or F12. The file has the world and the
   camera as a comment. `bvoxel_render.png` takes such a comment.
 - `bplanet`: `Planet.heights` for many points at once, `Planet.height_near`, and
@@ -72,6 +76,11 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   namespaces `bcompute.gpu`, `mpm.gpu` and `bphysics.gpu` are now `bcompute_gpu`,
   `mpm_gpu` and `bphysics_gpu`, also in the API of `bvoxel_gpu`.
 - `make` puts programs into `build/`. `out/` only has what they write.
+
+### Fixed
+
+- On a slope the drops that `bvoxel_pool` does not use came out of the rock as
+  extra water.
 
 ## [0.1.0] - 2027-01-01
 
