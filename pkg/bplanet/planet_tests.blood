@@ -5,6 +5,7 @@ priv fn pick(rng: u64, i: u64, span: i64) -> i64 { (mix(rng, i) % (2 * span + 1)
 test "bounds hold for every sample of cubes at all depths and levels" {
     for p in [Planet { seed: 7 }, Planet { seed: 9, radius_m: 300.0, relief_m: 20.0 }] {
         let useful = 0u64
+        let probe = Probe.new()
         for i in 0..1500u64 {
             let (x, y, z) = (pick(1, i, 1000).to_f64(), pick(2, i, 1000).to_f64(), pick(3, i, 1000).to_f64())
             let r = (x * x + y * y + z * z).sqrt() + 1.0
@@ -19,7 +20,7 @@ test "bounds hold for every sample of cubes at all depths and levels" {
             for k in 0..40u64 {
                 let s = box.lo.add(bvoxel.Point.new((mix(i, 3 * k) % (side + 1).to_u64()).to_i64(),
                     (mix(i, 3 * k + 1) % (side + 1).to_u64()).to_i64(), (mix(i, 3 * k + 2) % (side + 1).to_u64()).to_i64()))
-                let q = p.sample(s)
+                let q = p.sample(mut probe, s)
                 assert q >= b.lo && q <= b.hi
             }
         }
@@ -28,15 +29,17 @@ test "bounds hold for every sample of cubes at all depths and levels" {
     }
 }
 
-test "a grid has the same samples as single points" {
+test "a used probe never changes a value" {
     let p = Planet { seed: 20270101 }
     for i in 0..60u64 {
         let stride = 1i64 << (i % 20).to_i64()
         let lo = bvoxel.Point.new(25480000 + pick(1, i, 3000), pick(2, i, 400000), pick(3, i, 400000))
-        let grid = p.samples(lo, stride, 11)
+        let probe = Probe.new()
         for k in 0..1331i64 {
             let s = lo.add(bvoxel.Point.new(k % 11, k / 11 % 11, k / 121).scale(stride))
-            assert grid[k.to_u64()] == p.sample(s)
+            let fresh = Probe.new()
+            assert p.sample(mut probe, s) == p.sample(mut fresh, s)
+            assert p.material(mut probe, s) == p.material(mut fresh, s)
         }
     }
 }
@@ -44,9 +47,10 @@ test "a grid has the same samples as single points" {
 test "the generator is pinned to its version" {
     let p = Planet { seed: 20270101 }
     let sum = 0u64
+    let probe = Probe.new()
     for i in 0..2000u64 {
         let s = bvoxel.Point.new(25480000 + pick(1, i, 20000), pick(2, i, 400000), pick(3, i, 400000))
-        sum = mix(sum, p.sample(s).to_i64().cast_unsigned() ^ p.material(s).to_u64())
+        sum = mix(sum, p.sample(mut probe, s).to_i64().cast_unsigned() ^ p.material(mut probe, s).to_u64())
     }
     assert GENERATOR_VERSION == 1 && sum == 1689077727271209284
 }
@@ -59,12 +63,13 @@ test "a dig through a region corner reads back the same from all regions" {
         let c = bvoxel.Point.new(3072, 1024, 1024).scale(256)
         let d = bvoxel.Dig { from: c.add(bvoxel.Point.new(-2000, -1500, -900)), to: c.add(bvoxel.Point.new(2000, 1700, 1100)), radius: 900 }
         assert t.dig(d).len() == 8
+        let probe = Probe.new()
         assert t.dig(d).len() == 0
         for s in d.reach().cells(1) {
-            let old = std.num.clamp(planet.sample(s), -32768, 32767)
-            assert t.sample(s) >= old
+            let old = std.num.clamp(planet.sample(mut probe, s), -32768, 32767)
+            assert t.sample(mut probe, s) >= old
         }
-        assert t.sample(bvoxel.Point.new(3072, 1024, 1024)) > 0
+        assert t.sample(mut probe, bvoxel.Point.new(3072, 1024, 1024)) > 0
         // Each region alone survives a round trip through its snapshot.
         let copy = Terrain.new(planet)
         for id in t.regions() {
@@ -75,6 +80,6 @@ test "a dig through a region corner reads back the same from all regions" {
             // A loaded region must not count as edited from wall to wall.
             assert !copy.edited(bvoxel.Box { lo: id.scale(1024).add(bvoxel.Point.new(400, 400, 400)), hi: id.scale(1024).add(bvoxel.Point.new(600, 600, 600)) })
         }
-        for s in d.reach().cells(1) { assert copy.sample(s) == t.sample(s) && copy.material(s) == t.material(s) }
+        for s in d.reach().cells(1) { assert copy.sample(mut probe, s) == t.sample(mut probe, s) && copy.material(mut probe, s) == t.material(mut probe, s) }
     }
 }

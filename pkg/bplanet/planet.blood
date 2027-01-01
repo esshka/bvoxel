@@ -39,14 +39,19 @@ pub fn Planet.valid(p: Planet) -> bool {
 /// No ground is higher above the radius, or deeper below it, than this.
 pub fn Planet.highest_m(p: Planet) -> f64 { p.relief_m / (1.0 - GAIN) }
 
-// What near points share. Only speed depends on it.
-priv struct Probe { octaves: [Corners; 17], caves: [Corners; 2] }
+/// What near points share. Keep one while reading points beside each other.
+/// Only speed depends on it, never a value.
+pub struct Probe {
+    priv octaves: [Corners; 17]
+    priv caves: [Corners; 2]
+    priv vein: Corners
+}
 
-priv fn new_probe() -> Probe { Probe { octaves: [Corners {}; 17], caves: [Corners {}; 2] } }
+pub fn Probe.new() -> Probe { Probe { octaves: [Corners {}; 17], caves: [Corners {}; 2], vein: Corners {} } }
 
 /// Height of the ground over the radius, in the direction of a point.
 pub fn Planet.height_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
-    let probe = new_probe()
+    let probe = Probe.new()
     p.height_near(mut probe, x, y, z)
 }
 
@@ -82,7 +87,7 @@ priv fn hollow(ground: f64, cave: f64) -> f64 {
 /// Signed distance in metres, negative in the rock. Near the ground its slope
 /// is close to one, in caves it can be lower.
 pub fn Planet.distance_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
-    let probe = new_probe()
+    let probe = Probe.new()
     p.distance_near(mut probe, x, y, z)
 }
 
@@ -97,37 +102,20 @@ priv fn metres(s: bvoxel.Point) -> (f64, f64, f64) { (0.25 * s.x.to_f64(), 0.25 
 priv fn quanta(m: f64) -> i32 { std.f64.clamp(m * 1024.0, -FAR.to_f64(), FAR.to_f64()).round_ties_even().to_i32() }
 
 /// Distance at an L0 lattice point in quanta, limited to FAR.
-pub fn Planet.sample(p: Planet, s: bvoxel.Point) -> i32 {
+pub fn Planet.sample(p: Planet, mut probe: Probe, s: bvoxel.Point) -> i32 {
     let (x, y, z) = metres(s)
-    quanta(p.distance_m(x, y, z))
-}
-
-/// The samples of an n^3 grid of lattice points, x first. Equal to sample at
-/// every point, and several times faster.
-pub fn Planet.samples(p: Planet, lo: bvoxel.Point, stride: i64, n: i64) -> Vec<i32> {
-    let probe = new_probe()
-    let out: Vec<i32> = Vec.with_capacity((n * n * n).to_u64())
-    for k in 0..n {
-        for j in 0..n {
-            for i in 0..n {
-                let (x, y, z) = metres(lo.add(bvoxel.Point.new(i * stride, j * stride, k * stride)))
-                out.push(quanta(p.distance_near(mut probe, x, y, z)))
-            }
-        }
-    }
-    out
+    quanta(p.distance_near(mut probe, x, y, z))
 }
 
 /// Material of a lattice point in the rock. The corner of a coarse cell lies
 /// below the ground it stands for, by up to slack_m.
-pub fn Planet.material(p: Planet, s: bvoxel.Point, slack_m: f64 = 0.0) -> u16 {
+pub fn Planet.material(p: Planet, mut probe: Probe, s: bvoxel.Point, slack_m: f64 = 0.0) -> u16 {
     let (x, y, z) = metres(s)
-    let height = p.height_m(x, y, z)
+    let height = p.height_near(mut probe, x, y, z)
     let depth = p.radius_m + height - (x * x + y * y + z * z).sqrt() - slack_m
     if depth < 0.6 { return if height > 0.55 * p.relief_m { SNOW } else { SOIL } }
     if depth < 2.5 { return DIRT }
-    let probe = Corners {}
-    let vein = noise(mut probe, mix(p.seed, 201), x / 7.0, y / 7.0, z / 7.0)
+    let vein = noise(mut probe.vein, mix(p.seed, 201), x / 7.0, y / 7.0, z / 7.0)
     if vein > 0.62 { return ORE }
     if depth < 60.0 { ROCK } else { DEEP }
 }
@@ -168,7 +156,7 @@ pub fn Planet.survey(p: Planet, box: bvoxel.Box) -> Survey {
     let (x, y, z) = (0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
     let reach = ((bx - x) * (bx - x) + (by - y) * (by - y) + (bz - z) * (bz - z)).sqrt()
     let r = (x * x + y * y + z * z).sqrt()
-    let probe = new_probe()
+    let probe = Probe.new()
     let ground = r - p.radius_m - p.height_near(mut probe, x, y, z)
     let (low, high) = p.ground_limits(r, ground, reach)
     let cave = CAVE_WIDTH

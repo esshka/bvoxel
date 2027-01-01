@@ -17,9 +17,10 @@ priv fn check(ok: bool, what: str) needs { std.sys.Stdio } fails { Wrong, std.sy
 // Every sample of the mine and its surroundings.
 priv fn digest(t: bplanet.Terrain, d: [bvoxel.Dig]) -> u64 {
     let sum = 0u64
+    let probe = bplanet.Probe.new()
     for x in d {
         for s in x.reach().cells(1) {
-            let v = t.sample(s).to_i64().cast_unsigned() ^ (t.material(s).to_u64() << 32)
+            let v = t.sample(mut probe, s).to_i64().cast_unsigned() ^ (t.material(mut probe, s).to_u64() << 32)
             sum = std.u64.wrapping_mul(sum ^ v, 0x9E3779B97F4A7C15)
             sum ^= sum >> 29
         }

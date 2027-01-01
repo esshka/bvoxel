@@ -13,8 +13,9 @@ priv fn digs() -> Vec<bvoxel.Dig> {
 }
 
 priv fn same_rock(a: bplanet.Terrain, b: bplanet.Terrain) -> bool {
+    let probe = bplanet.Probe.new()
     for d in digs() {
-        for s in d.reach().cells(1) { if s.x % 3 == 0 && (a.sample(s) != b.sample(s) || a.material(s) != b.material(s)) { return false } }
+        for s in d.reach().cells(1) { if s.x % 3 == 0 && (a.sample(mut probe, s) != b.sample(mut probe, s) || a.material(mut probe, s) != b.material(mut probe, s)) { return false } }
     }
     true
 }

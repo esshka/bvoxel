@@ -37,12 +37,11 @@ priv fn build(t: bplanet.Terrain, p: bvoxel.Piece) -> bvoxel.Mesh {
     let stride = 1i64 << p.node.level.to_i64()
     let edited = t.edited(box.grow(stride))
     let slack = if p.node.level == 0 { 0.0f64 } else { 1.74 * p.node.cell_m() }
-    let grid = if edited { [] } else { t.planet().samples(box.lo.add(bvoxel.Point.new(-stride, -stride, -stride)), stride, 11) }
+    let (near, deep) = (bplanet.Probe.new(), bplanet.Probe.new())
     bvoxel.mesh(8, p.seams, { x, y, z =>
-        if !edited && x % 2 == 0 && y % 2 == 0 && z % 2 == 0 {
-            grid[(x / 2 + 1 + 11 * (y / 2 + 1 + 11 * (z / 2 + 1))).to_u64()]
-        } else { t.sample(half_cell(box.lo, stride, x, y, z)) }
-    }) { x, y, z => t.material(half_cell(box.lo, stride, x, y, z), slack) }
+        let s = half_cell(box.lo, stride, x, y, z)
+        if edited { t.sample(mut near, s) } else { t.planet().sample(mut near, s) }
+    }) { x, y, z => t.material(mut deep, half_cell(box.lo, stride, x, y, z), slack) }
 }
 
 priv fn half_cell(lo: bvoxel.Point, stride: i64, x: i32, y: i32, z: i32) -> bvoxel.Point {

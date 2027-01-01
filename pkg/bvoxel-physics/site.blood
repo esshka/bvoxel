@@ -44,10 +44,11 @@ priv fn read(t: bplanet.Terrain, box: bvoxel.Box) -> Vec<i32> needs { std.tasks.
     let edited = t.edited(box)
     let parts = std.tasks.par_map_dynamic(planes, 2, { z =>
         let out: Vec<i32> = []
+        let probe = bplanet.Probe.new()
         for y in box.lo.y..=box.hi.y {
             for x in box.lo.x..=box.hi.x {
                 let p = bvoxel.Point.new(x, y, z)
-                out.push(if edited { t.sample(p) } else { t.planet().sample(p) })
+                out.push(if edited { t.sample(mut probe, p) } else { t.planet().sample(mut probe, p) })
             }
         }
         out
