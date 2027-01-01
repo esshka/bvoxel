@@ -1,0 +1,66 @@
+/// What a world is made of from the start. It is saved with the world, and a
+/// saved world always gets the one it was made with.
+namespace bvoxel.world
+
+/// Sea and climate.
+@derive(Copy, Eq) pub struct Living {
+    /// Height of the sea over the radius of the planet.
+    pub sea_m: f64
+    /// Degrees that every place is warmer than usual.
+    pub warmer_c: f64 = 0.0
+}
+
+/// Without `living` it is a planet of bare rock with soil and high snow, as
+/// all worlds before version 0.2.
+@derive(Copy, Eq) pub struct Profile {
+    pub planet: bplanet.Planet
+    pub living: Option<Living> = .None
+}
+
+pub fn living(planet: bplanet.Planet, l: Living) -> Profile { Profile { planet: bplanet.Planet { snowy: false, ..planet }, living: .Some(l) } }
+
+pub fn Profile.valid(p: Profile) -> bool {
+    if !p.planet.valid() { return false }
+    let .Some(l) = p.living else { return p.planet.snowy }
+    // So that the sea is never higher than all land by more than a planet can hold.
+    !p.planet.snowy && l.sea_m.abs() <= p.planet.highest_m() && l.warmer_c.abs() <= 100.0
+}
+
+// A world only opens with the arithmetic it was saved with. Worlds without a
+// climate keep the bytes of version 0.1.
+priv fn identity(p: Profile) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(if p.living is .Some(_) { "BVW2" } else { "BVW1" })
+    b.push_u32_le(bplanet.GENERATOR_VERSION)
+    b.push_u32_le(bvoxel.EDIT_VERSION)
+    b.push_u64_le(p.planet.seed)
+    b.push_u64_le(p.planet.radius_m.to_bits())
+    b.push_u64_le(p.planet.relief_m.to_bits())
+    if p.living is .Some(l) {
+        b.push_u32_le(bclimate.VERSION)
+        b.push_u64_le(l.sea_m.to_bits())
+        b.push_u64_le(l.warmer_c.to_bits())
+    }
+    b.into_vec()
+}
+
+priv fn profile_of(bytes: [u8]) -> Option<Profile> {
+    if bytes.len() < 36 { return .None }
+    let r = std.bytes.Reader.new(bytes[12..bytes.len()])
+    let planet = bplanet.Planet { seed: r.u64_le()?, radius_m: std.f64.from_bits(r.u64_le()?), relief_m: std.f64.from_bits(r.u64_le()?) }
+    let p = Profile { planet }
+    if bytes.starts_with(std.bytes.of_str("BVW2")) {
+        let _ = r.u32_le()?
+        p = living(planet, Living { sea_m: std.f64.from_bits(r.u64_le()?), warmer_c: std.f64.from_bits(r.u64_le()?) })
+    }
+    // Also refuses other versions of the generator, the digs and the climate.
+    if p.valid() && identity(p) == bytes.to_vec() { .Some(p) } else { .None }
+}
+
+/// The profile of the world in a directory, or none if there is no world yet.
+/// Only reads. Fails with IdentityMismatch for a world of another version.
+pub fn saved_profile(dir: str) -> Option<Profile> needs { std.sys.Fs } fails { bvoxel.store.Error, std.sys.IoError } {
+    let .Some(bytes) = bvoxel.store.identity(dir)? else { return .None }
+    let .Some(p) = profile_of(bytes) else { fail .IdentityMismatch }
+    .Some(p)
+}

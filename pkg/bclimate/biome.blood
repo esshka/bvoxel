@@ -1,0 +1,55 @@
+/// Climate of one place: how warm, how moist, and what grows there. The
+/// shaders of the ground blend between the same limits.
+namespace bclimate
+
+/// Bump with any change to where sea, heat or rain are. A saved world keeps
+/// the number it was made with.
+pub const VERSION: u32 = 1
+
+/// Degrees at the equator at sea level, and how much colder a pole is.
+pub const EQUATOR_C: f64 = 28.0
+pub const POLE_DROP_C: f64 = 52.0
+/// Degrees lost for each metre over the sea.
+pub const LAPSE_C: f64 = 0.006
+
+pub const ICE_C: f64 = -11.0
+pub const TUNDRA_C: f64 = -3.0
+pub const TAIGA_C: f64 = 4.0
+pub const WARM_C: f64 = 19.0
+pub const ALPINE_C: f64 = 8.0
+pub const ALPINE_M: f64 = 3200.0
+
+/// Moisture from 0 to 254. Below the first one is desert, and below the next
+/// two no forest grows, in cool and in warm land.
+pub const DRY: f64 = 48.0
+pub const TAIGA_WET: f64 = 62.0
+pub const FOREST: f64 = 105.0
+pub const RAINFOREST: f64 = 150.0
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Biome { Ocean, Ice, Tundra, Taiga, Forest, Steppe, Desert, Savanna, Rainforest, Alpine }
+
+/// What the land of a place is like over many years.
+@derive(Copy) pub struct Climate {
+    pub warmth_c: f64
+    /// 0 to 254.
+    pub moisture: f64
+    pub above_sea_m: f64
+}
+
+/// `up` is the sine of the latitude. Both halves of the planet are alike.
+pub fn warmth(up: f64, above_sea_m: f64, warmer_c: f64 = 0.0) -> f64 {
+    let u = std.f64.clamp(up, -1.0, 1.0)
+    EQUATOR_C - POLE_DROP_C * u * u - LAPSE_C * std.f64.max(0.0, above_sea_m) + warmer_c
+}
+
+/// Dry land only. Whether a place is in the sea is a question for Sea.
+pub fn Climate.biome(c: Climate) -> Biome {
+    if c.warmth_c < ICE_C { return .Ice }
+    if c.above_sea_m > ALPINE_M && c.warmth_c < ALPINE_C { return .Alpine }
+    if c.warmth_c < TUNDRA_C { return .Tundra }
+    if c.warmth_c < TAIGA_C && c.moisture >= TAIGA_WET { return .Taiga }
+    if c.moisture < DRY { return .Desert }
+    if c.warmth_c >= WARM_C { return if c.moisture >= RAINFOREST { .Rainforest } else { .Savanna } }
+    if c.moisture < FOREST { .Steppe } else { .Forest }
+}

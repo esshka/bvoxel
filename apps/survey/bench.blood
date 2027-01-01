@@ -1,0 +1,47 @@
+namespace survey
+
+priv const BENCH_WIDTH: u32 = 1920
+priv const BENCH_HEIGHT: u32 = 1080
+
+/// Milliseconds of a whole picture on the GPU, the best of five times 200
+/// without a pause.
+priv fn frame_ms(d: bgpu.Device, mut r: bvoxel.render.Renderer, c: bvoxel.render.Camera, scene: bvoxel.render.Scene) -> f64
+    needs { bgpu.Gpu, std.Log, std.sys.Clock } fails { bgpu.Error } {
+    let texture = d.create_texture(size: .{ width: BENCH_WIDTH, height: BENCH_HEIGHT }, format: .Rgba8UnormSrgb, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    defer d.drop(texture)
+    let target = d.create_view(texture)
+    defer d.drop(target)
+    let best = std.f64.INFINITY
+    for _ in 0..5u32 {
+        bcompute_gpu.wait(d)?
+        let clock = std.time.Timer.start()
+        for _ in 0..200u32 { let _ = r.show(target, c, scene)? }
+        bcompute_gpu.wait(d)?
+        best = std.f64.min(best, clock.elapsed_ns().to_f64() * 1.0e-6 / 200.0)
+    }
+    best
+}
+
+priv fn bench(d: bgpu.Device, globe: bvoxel.render.Globe, mut s: Studio)
+    needs { bgpu.Gpu, std.Log, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let old = bvoxel.render.Renderer.open(d, BENCH_WIDTH, BENCH_HEIGHT)?
+    defer bvoxel.render.Renderer.close(move old)
+    let new = bvoxel.render.Renderer.open(d, BENCH_WIDTH, BENCH_HEIGHT, .Rgba8UnormSrgb, .Some(globe))?
+    defer bvoxel.render.Renderer.close(move new)
+    for p in explore.route() {
+        let c = camera(s.geography.stand(p.spot))
+        let _ = s.view_.finish(s.terrain, bvoxel.world.Lens { eye: c.eye, height_px: BENCH_HEIGHT.to_f64(), fov_y: FOV.to_f64() })
+        for n in s.view_.take_changes() {
+            if s.view_.mesh(n) is .Some(m) {
+                old.put(n, m)?
+                new.put(n, m)?
+            } else {
+                old.drop(n)
+                new.drop(n)
+            }
+        }
+        for w in s.geography.finish(c.eye) { new.put_window(w.window, w.pixels) }
+        let scene = bvoxel.render.Scene { sun: bvoxel.Frame.at(c.eye).direction(SUN) }
+        say("${p.name}: ${frame_ms(d, mut old, c, scene)?} ms without sea and climate, ${frame_ms(d, mut new, c, scene)?} ms with them")?
+    }
+}

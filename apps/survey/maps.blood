@@ -1,0 +1,58 @@
+/// The whole planet on one picture, as it looks from space: north is up, and
+/// the longitude grows to the left.
+namespace survey
+
+priv fn color(b: bclimate.Biome) -> [u8; 3] {
+    match b {
+        .Ocean => [28, 62, 110], .Ice => [235, 242, 250], .Tundra => [150, 150, 125], .Taiga => [52, 84, 62]
+        .Forest => [74, 124, 52], .Steppe => [150, 160, 84], .Desert => [214, 184, 130], .Savanna => [196, 164, 74]
+        .Rainforest => [24, 96, 40], .Alpine => [130, 124, 120]
+    }
+}
+
+priv fn blend(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+    let out: [u8; 3] = [0; 3]
+    for i in 0..3u64 { out[i] = (a[i].to_f64() + std.f64.clamp(t, 0.0, 1.0) * (b[i].to_f64() - a[i].to_f64())).round().to_u8() }
+    out
+}
+
+/// Biomes, moisture from brown to blue, and warmth from blue over white to
+/// red. Dry ground below the sea is pink on the first one.
+priv fn write_maps(g: bvoxel.world.Geography, dir: str) -> Map<bclimate.Biome, f64> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let a = g.atlas()
+    let rows: Vec<u64> = []
+    for y in 0..a.height { rows.push(y) }
+    let parts = std.tasks.par_map_dynamic(rows, 4, { y =>
+        let pixels: [Vec<u8>; 3] = [[], [], []]
+        let found: Vec<bclimate.Biome> = []
+        for k in 0..a.width {
+            let x = a.width - 1 - k
+            let c = g.climate(bclimate.cell_direction(a.width, a.height, x, y))
+            let water = a.water[x + a.width * y]
+            let b = if water == bclimate.SEA { bclimate.Biome.Ocean } else { c.biome() }
+            let paint = color(b)
+            if b == .Ocean { paint = blend([92, 160, 180], paint, -c.above_sea_m / 400.0) }
+            if water == bclimate.HOLLOW { paint = blend(paint, [220, 60, 90], 0.6) }
+            let wet = blend([150, 100, 50], [40, 110, 220], c.moisture / 254.0)
+            let warm = if c.warmth_c < 0.0 { blend([250, 250, 250], [40, 80, 200], -c.warmth_c / 40.0) } else { blend([250, 250, 250], [200, 50, 30], c.warmth_c / 30.0) }
+            if b == .Ocean { wet = blend(wet, [20, 30, 50], 0.8) }
+            let all: [[u8; 3]; 3] = [paint, wet, warm]
+            for m in 0..3u64 {
+                for v in all[m] { pixels[m].push(v) }
+                pixels[m].push(255)
+            }
+            found.push(b)
+        }
+        (pixels, found)
+    })
+    let maps: [std.bytes.Bytes; 3] = [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let share: Map<bclimate.Biome, f64> = Map.new()
+    for y in 0..a.height {
+        for m in 0..3u64 { maps[m].push_bytes(parts[y].0[m]) }
+        let size = std.f64.sin(std.f64.PI * (y.to_f64() + 0.5) / a.height.to_f64()) * 0.5 * std.f64.PI / (a.width * a.height).to_f64()
+        for b in parts[y].1 { share.insert(b, (share.lookup(b) ?? 0.0) + 100.0 * size) }
+    }
+    let names = ["biomes", "moisture", "warmth"]
+    for m in 0..3u64 { std.sys.Fs.write("$dir/map-${names[m]}.png", bvoxel.render.png(a.width.to_u32(), a.height.to_u32(), maps[m].view_of()))? }
+    share
+}

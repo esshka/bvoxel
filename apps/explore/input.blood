@@ -5,6 +5,7 @@ priv struct Controls {
     digging: bool = false
     /// Asked once with each press.
     pour: bool = false
+    travel: bool = false
     turn: f64 = 0.0
     tilt: f64 = 0.0
     gear: f64 = 1.0
@@ -58,6 +59,8 @@ priv fn react(mut c: Controls, e: bgpu_window.Event) {
         }
         // 3 is the place of F on macOS.
         .Key { key: .Char('F') | .Other(3), pressed: true } => c.pour = true
+        // 5 is the place of G on macOS.
+        .Key { key: .Char('G') | .Other(5), pressed: true } => c.travel = true
         .Key { key, pressed } => {
             let .Some(a) = action(key) else { return }
             if pressed { let _ = c.held.insert(a) } else { let _ = c.held.remove(a) }

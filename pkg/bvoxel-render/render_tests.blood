@@ -6,12 +6,14 @@ priv fn check_module(move m: bnaga.Module) fails { bnaga.ValidationError } {
 
 test "every shader module validates" {
     check_module(full_vertex())?
-    check_module(sky_fragment())?
-    check_module(terrain_vertex())?
-    check_module(box_vertex())?
-    for side in [Side.Outside, Side.Inside] {
-        check_module(solid_fragment(side, false))?
-        check_module(solid_fragment(side, true))?
+    for living in [false, true] {
+        check_module(sky_fragment(living))?
+        check_module(terrain_vertex(living))?
+        check_module(box_vertex(living))?
+        for side in [Side.Outside, Side.Inside] {
+            check_module(solid_fragment(side, false, living))?
+            check_module(solid_fragment(side, true, living))?
+        }
     }
     check_module(droplet_vertex())?
     check_module(droplet_fragment())?
@@ -157,5 +159,49 @@ test "a picture has the right way up and the nearer surface" {
         // Another size keeps the cubes.
         r.resize(180, 120)
         assert greenish(pixel(r.draw(camera, scene)?, 180, 90, 66))
+    } }
+}
+
+// Level ground on the whole width of a cube, one metre up.
+priv fn floor_mesh(ground_m: f32) -> bvoxel.Mesh {
+    let vertices: Vec<bvoxel.Vertex> = []
+    for p in [[0i32, 0i32], [0, 8192], [8192, 8192], [8192, 0]] {
+        vertices.push(bvoxel.Vertex { at: [p[0], 4096, p[1]], normal: [0.0, 1.0, 0.0], material: 1, ground_m })
+    }
+    bvoxel.Mesh { vertices, indices: [0, 1, 2, 0, 2, 3] }
+}
+
+@tag("gpu")
+test "the sea covers low ground that it can reach, and no hole in dry land" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let d = adapter.request_device(required_features: required())?
+        defer d.close()
+        d.keep_errors()
+        let radius_m: f64 = 6360000.0
+        let n = bvoxel.Node { level: 0, at: bvoxel.Point.new(0, 3180000, 0) }
+        let camera = Camera { eye: [1.0, radius_m + 9.0, 1.0], forward: [0.0, -1.0, 0.0], up: [0.0, 0.0, -1.0], fov_y: 0.15 }
+        let scene = Scene { sun: [0.3, 0.9, 0.2] }
+        // At a pole, so it must be much warmer to have no snow. The height of
+        // the sea, if it can be here, the first ground, and if water shows.
+        for (sea_m, reach, ground_m, wet) in [(6.0f64, 255u8, 1.0f32, true), (-6.0, 255, 1.0, false), (6.0, 0, 1.0, false), (6.0, 255, 20.0, false)] {
+            let faces: Vec<u8> = Vec.with_capacity(2 * bclimate.FACES_WIDTH * bclimate.FACES_HEIGHT)
+            for _ in 0..bclimate.FACES_WIDTH * bclimate.FACES_HEIGHT {
+                faces.push(90)
+                faces.push(reach)
+            }
+            let r = Renderer.open(d, 60, 60, .Rgba8UnormSrgb, .Some(Globe { radius_m, sea_m, warmer_c: 50.0, faces }))?
+            defer r.close()
+            r.put(n, floor_mesh(ground_m))?
+            let c = pixel(r.draw(camera, scene)?, 60, 30, 30)
+            assert wet == (c[2] > c[0] + 10) && (wet || c[0] > c[2] + 10)
+            // A fine picture of the sea around here has the last word.
+            r.put_window(bclimate.Window.around(2, camera.eye), Vec.filled(bclimate.WINDOW * bclimate.WINDOW, 0u8))
+            let dry = pixel(r.draw(camera, scene)?, 60, 30, 30)
+            assert dry[0] > dry[2] + 10
+        }
     } }
 }

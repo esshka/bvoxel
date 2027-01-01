@@ -35,7 +35,8 @@ priv fn palette(mut k: bcompute.Kernel, material: bcompute.F32) -> bcompute.Vec4
 priv const WAVES: f32 = 1024.0
 
 // The palette is read per vertex: an interpolated id would cross the materials between two ids.
-priv fn terrain_vertex() -> bnaga.Module {
+/// With `living` also what covered() needs to know about the ground.
+priv fn terrain_vertex(living: bool) -> bnaga.Module {
     let k = bcompute.Kernel.vertex("terrain")
     let view_ = k.uniform4("view", UNIFORMS)
     let packed = k.attribute4(0)
@@ -61,10 +62,36 @@ priv fn terrain_vertex() -> bnaga.Module {
     let n = k.xyz(normal)
     let grain = k.f(1.0)
     let facing = k.vec4(n, grain)
-    k.finish_vertex(clip, [position, facing, paint])
+    if !living { return k.finish_vertex(clip, [position, facing, paint]) }
+    // The root of the depth, in parts of 64 km. Small depths are exact, and
+    // the triangles of a whole planet can be that far under the ground.
+    let root = k.w(normal)
+    let size = k.abs(root)
+    let under = gain(mut k, k.mul(root, size), DEEPEST_M)
+    let zero = k.f(0.0)
+    let one = k.f(1.0)
+    let first = k.both(k.greater(material, k.f(SOIL - 0.5)), k.greater(k.f(SOIL + 0.5), material))
+    // The corners of large cells say nothing about the first 0.6 m.
+    let cell = gain(mut k, scale, 1024.0)
+    let large = k.greater(cell, k.f(3.0))
+    let soil = k.choose(k.either(large, k.either(first, k.greater(material, k.f(CAP - 0.5)))), one, zero)
+    // The mesh of large cells lies under the ground, because tunnels make the
+    // distance in the rock too short.
+    let slack = bias(mut k, gain(mut k, cell, 0.8), 0.05)
+    // Between the vertices the height goes along the ground. A large triangle
+    // itself is a flat piece that dips under the bend of the planet.
+    let height = over_sea(mut k, view_, k.sub3(world, row3(mut k, view_, EYE)))
+    let ground = k.vec4(k.vec3(soil, under, slack), height)
+    k.finish_vertex(clip, [position, facing, paint, ground])
 }
 
-priv fn box_vertex() -> bnaga.Module {
+// Materials of bplanet that are the first 0.6 m of ground.
+priv const SOIL: f32 = 1.0
+priv const CAP: f32 = 6.0
+priv const DEEPEST_M: f32 = 65536.0
+
+/// The last number of a place tells how far under the first ground it is.
+priv fn box_vertex(living: bool) -> bnaga.Module {
     let k = bcompute.Kernel.vertex("box")
     let view_ = k.uniform4("view", UNIFORMS)
     let place = k.attribute4(0)
@@ -74,7 +101,13 @@ priv fn box_vertex() -> bnaga.Module {
     let clip = project(mut k, view_, world)
     let z = k.w(clip)
     let position = k.vec4(world, z)
-    k.finish_vertex(clip, [position, normal, paint])
+    if !living { return k.finish_vertex(clip, [position, normal, paint]) }
+    let zero = k.f(0.0)
+    let under = k.w(place)
+    let slack = k.f(0.1)
+    let height = over_sea(mut k, view_, k.sub3(world, row3(mut k, view_, EYE)))
+    let ground = k.vec4(k.vec3(zero, under, slack), height)
+    k.finish_vertex(clip, [position, normal, paint, ground])
 }
 
 priv fn hash(mut k: bcompute.Kernel, cell: [bcompute.F32; 3]) -> bcompute.F32 {
@@ -140,6 +173,45 @@ priv fn value_noise(mut k: bcompute.Kernel, p: bcompute.Vec3) -> bcompute.F32 {
         values = halved
     }
     values[0]
+}
+
+// The same octaves as in variation, for the borders between kinds of land. The
+// large ones never fade, or a border would move while the eye comes near.
+priv const ROUGH: [f32; 6] = [0.0, 0.0, 0.4, 0.5, 0.9, 0.9]
+priv const TURNED: [f32; 6] = [0.0, 0.5, 0.5, 0.9, 1.1, 0.0]
+// The same for brightness.
+priv const LIGHT: [f32; 6] = [0.36, 0.0, 0.26, 0.18, 0.16, 0.10]
+priv const TURNED_LIGHT: [f32; 6] = [0.0, 0.44, 0.24, 0.14, 0.0, 0.0]
+
+// Brightness factor around 1, and roughness around 0.
+priv fn living_variation(mut k: bcompute.Kernel, view_: bcompute.Read4, world: bcompute.Vec3, z: bcompute.F32) -> (bcompute.F32, bcompute.F32) {
+    let angle = setting(mut k, view_, CENTRE, 3)
+    let footprint = k.mul(z, angle)
+    let sum = k.f(1.0)
+    let rough = k.f(0.0)
+    for i in 0..OCTAVES.len() {
+        let scale = k.f(1.0 / OCTAVES[i][0])
+        let drift = row3(mut k, view_, DRIFT + i.to_u32())
+        let p = k.madd3(drift, world, scale)
+        let cells = k.mul(footprint, scale)
+        if LIGHT[i] > 0.0 {
+            let signed = bias(mut k, value_noise(mut k, p), -0.5)
+            let visible = saturate(mut k, bias(mut k, gain(mut k, cells, -2.5), 1.25))
+            let shown = k.mul(signed, visible)
+            sum = k.add(sum, gain(mut k, shown, LIGHT[i]))
+            rough = k.add(rough, gain(mut k, shown, ROUGH[i]))
+        }
+        if TURNED[i] == 0.0 { continue }
+        // Three times smaller and turned, so that the cells of the noise do not
+        // show. Whole numbers keep the place where it repeats.
+        let turned = k.vec3(k.dot(p, rgb(mut k, [1.0, 2.0, 2.0])), k.dot(p, rgb(mut k, [2.0, 1.0, -2.0])), k.dot(p, rgb(mut k, [2.0, -2.0, 1.0])))
+        let other = bias(mut k, value_noise(mut k, turned), -0.5)
+        let clear = saturate(mut k, bias(mut k, gain(mut k, cells, -7.5), 1.25))
+        let shown = k.mul(other, clear)
+        sum = k.add(sum, gain(mut k, shown, TURNED_LIGHT[i]))
+        rough = k.add(rough, gain(mut k, shown, TURNED[i]))
+    }
+    (k.clamp(sum, 0.35, 1.7), rough)
 }
 
 // Brightness factor around 1.
@@ -235,9 +307,10 @@ priv fn inside(mut k: bcompute.Kernel, s: Surface) -> bcompute.Vec3 {
 }
 
 /// A cut costs the early depth test, so only pictures with one pay for it.
-priv fn solid_fragment(side: Side, cut_open: bool) -> bnaga.Module {
+priv fn solid_fragment(side: Side, cut_open: bool, living: bool) -> bnaga.Module {
     let k = bcompute.Kernel.fragment(if side == .Outside { "rock" } else { "cut_rock" })
     let view_ = k.uniform4("view", UNIFORMS)
+    let pictures: Option<Sheets> = if living { .Some(sheets(mut k)) } else { .None }
     let place = k.attribute4(0)
     let facing = k.attribute4(1)
     let paint = k.attribute4(2)
@@ -256,6 +329,11 @@ priv fn solid_fragment(side: Side, cut_open: bool) -> bnaga.Module {
     let eye = row3(mut k, view_, EYE)
     let delta = k.sub3(world, eye)
     let up = vertical(mut k, view_, world)
+    if pictures is .Some(s) && side == .Outside {
+        let color = living_color(mut k, view_, s, world, normal, paint, facing, z)
+        let output = k.vec4(color, z)
+        return k.finish_fragment(output)
+    }
     let noise = variation(mut k, view_, world, z)
     let one = k.f(1.0)
     let brightness = lerp(mut k, one, noise, grain)
@@ -275,15 +353,96 @@ priv fn solid_fragment(side: Side, cut_open: bool) -> bnaga.Module {
     k.finish_fragment(output)
 }
 
-priv fn sky_fragment() -> bnaga.Module {
+// The rock with what covers it, and the sea in front of it.
+priv fn living_color(mut k: bcompute.Kernel, view_: bcompute.Read4, s: Sheets, world: bcompute.Vec3, normal: bcompute.Vec3,
+                     paint: bcompute.Vec4, facing: bcompute.Vec4, z: bcompute.F32) -> bcompute.Vec3 {
+    let ground = k.attribute4(3)
+    let eye = row3(mut k, view_, EYE)
+    let delta = k.sub3(world, eye)
+    let up = vertical(mut k, view_, world)
+    let (noise, rough) = living_variation(mut k, view_, world, z)
+    let (soil, under, slack) = (component(mut k, ground, 0), component(mut k, ground, 1), component(mut k, ground, 2))
+    // 1 on the first ground, 0 in a tunnel or where somebody dug.
+    let deeper = k.div(k.sub(under, slack), bias(mut k, gain(mut k, slack, 0.5), 0.1))
+    let first = inverse(mut k, saturate(mut k, deeper))
+    // On the first ground its real height, not the one of the mesh. So no
+    // coast moves with the level of detail.
+    let height = k.add(k.w(ground), k.mul(under, first))
+    let steep = k.dot(normal, up)
+    let bare = k.xyz(paint)
+    let distance = k.sqrt(k.dot(delta, delta))
+    let dir = unit(mut k, delta)
+    let c = crossing_at(mut k, view_, dir)
+    let zero = k.f(0.0)
+    let inside_ = k.sub(distance, c.distance)
+    let incline = larger(mut k, gain(mut k, k.dot(dir, c.up), -1.0), k.f(0.0001))
+    // How far a large triangle can be under the ground it stands for, as a way
+    // along the ray. Land behind the bend of the sea is farther than that.
+    let bend = gain(mut k, k.mul(slack, slack), 5.0e-6)
+    let dip = k.div(k.add(bend, slack), incline)
+    let low = k.greater(zero, height)
+    let before = k.both(c.enters, k.greater(inside_, k.choose(low, gain(mut k, dip, -1.0), dip)))
+    // Through water the climate of the ground does not matter, only where
+    // there is a way for the water.
+    let (wet, coarse) = on_faces(mut k, s, k.choose3(before, c.up, up))
+    let reach = sea_reach(mut k, view_, s, k.choose3(before, c.up, up), coarse)
+    let grown = covered(mut k, view_, Place { up, height, steep, rough, bare, soil, first, wet, reach })
+    // Only boxes have no grain, and they keep their own color.
+    let grain = k.w(facing)
+    let natural = k.greater(grain, k.f(0.5))
+    let base = k.choose3(natural, grown, bare)
+    let brightness = lerp(mut k, k.f(1.0), noise, grain)
+    let albedo = k.scale3(base, brightness)
+    let lit = outside(mut k, view_, Surface { delta, normal, up, albedo, gloss: k.w(paint) })
+
+    // A hole in dry land stays dry, however deep it is. Its column of rock
+    // starts over the sea.
+    let dry_land = k.both(k.greater(k.add(k.w(ground), under), zero), k.greater(under, slack))
+    let hole = k.both(dry_land, low)
+    let open = k.choose(before, k.choose(hole, zero, reach), zero)
+    let deep = larger(mut k, gain(mut k, height, -1.0), zero)
+    let straight = k.div(deep, incline)
+    let path = k.choose(low, smaller(mut k, larger(mut k, inside_, deep), straight), larger(mut k, inside_, zero))
+    let water = sea_color(mut k, view_, c, dir, lit, path, deep)
+    let seen = mix(mut k, lit, water, open)
+    let near = k.choose3(k.greater(open, k.f(0.5)), c.delta, delta)
+    let hazy = hazed(mut k, view_, seen, near)
+    let in_air = rimmed(mut k, view_, Surface { delta, normal, up, albedo, gloss: k.w(paint) }, hazy)
+    let in_water = submerged(mut k, view_, lit, smaller(mut k, distance, c.leaves))
+    k.choose3(k.greater(setting(mut k, view_, SEA, 2), k.f(0.5)), in_water, in_air)
+}
+
+priv fn smaller(mut k: bcompute.Kernel, a: bcompute.F32, b: bcompute.F32) -> bcompute.F32 {
+    let first = k.greater(b, a)
+    k.choose(first, a, b)
+}
+
+/// The sea reaches a little higher over the horizon than its ground does.
+priv fn living_sky(mut k: bcompute.Kernel, view_: bcompute.Read4, s: Sheets, dir: bcompute.Vec3, color: bcompute.Vec3) -> bcompute.Vec3 {
+    let c = crossing_at(mut k, view_, dir)
+    let (_, coarse) = on_faces(mut k, s, c.up)
+    let reach = sea_reach(mut k, view_, s, c.up, coarse)
+    let zero = k.f(0.0)
+    let far = k.f(10000.0)
+    let water = sea_color(mut k, view_, c, dir, k.splat3(zero), far, far)
+    let hazy = hazed(mut k, view_, water, c.delta)
+    let rim = rimmed(mut k, view_, Surface { delta: c.delta, normal: c.up, up: c.up, albedo: water, gloss: zero }, hazy)
+    let in_air = mix(mut k, color, rim, k.choose(c.enters, reach, zero))
+    let in_water = submerged(mut k, view_, color, k.clamp(c.leaves, 0.0, 10000.0))
+    k.choose3(k.greater(setting(mut k, view_, SEA, 2), k.f(0.5)), in_water, in_air)
+}
+
+priv fn sky_fragment(living: bool) -> bnaga.Module {
     let k = bcompute.Kernel.fragment("sky")
     let view_ = k.uniform4("view", UNIFORMS)
+    let pictures: Option<Sheets> = if living { .Some(sheets(mut k)) } else { .None }
     let coords = k.attribute4(0)
     let u = component(mut k, coords, 0)
     let v = component(mut k, coords, 1)
     let ray = view_ray(mut k, view_, u, v)
     let dir = unit(mut k, ray)
     let color = sky(mut k, view_, dir, true)
+    if pictures is .Some(s) { color = living_sky(mut k, view_, s, dir, color) }
     let far = k.f(SKY_DISTANCE)
     let output = k.vec4(color, far)
     k.finish_fragment(output)

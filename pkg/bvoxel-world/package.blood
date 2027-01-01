@@ -4,6 +4,7 @@ Package {
     src: "."
     deps: [
         Dep { name: "bvoxel" }
+        Dep { name: "bclimate" }
         Dep { name: "bplanet", caps: [.Scheduler] }
         Dep { name: "bvoxel_store" }
         Dep { name: "bvoxel_physics", caps: [.Scheduler] }

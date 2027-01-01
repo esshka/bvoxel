@@ -1,0 +1,95 @@
+/// The climate as pictures for the GPU: the six faces of the cube in one, and
+/// windows around the eye in which the sea has its fine shape.
+namespace bclimate
+
+/// Pixels per side of a face, without a border of one pixel that repeats its
+/// neighbours.
+pub const FACE: u64 = 512
+pub const FACES_WIDTH: u64 = 1542
+pub const FACES_HEIGHT: u64 = 1028
+
+/// One row of the faces, three beside each other and two over each other. Two
+/// bytes per pixel: moisture, and where the sea can be.
+pub fn Atlas.face_row(a: Atlas, row: u64) -> Vec<u8> requires row < FACES_HEIGHT {
+    let out: Vec<u8> = Vec.with_capacity(2 * FACES_WIDTH)
+    let side = FACE + 2
+    let n = FACE.to_f64()
+    let v = 2.0 * ((row % side).to_f64() - 0.5) / n - 1.0
+    for x in 0..FACES_WIDTH {
+        let u = 2.0 * ((x % side).to_f64() - 0.5) / n - 1.0
+        let p = Spot { face: (x / side + 3 * (row / side)).to_u32(), u, v }.direction()
+        out.push(a.moisture_at(p).round().to_u8())
+        out.push((255.0 * a.reach_at(p)).round().to_u8())
+    }
+    out
+}
+
+/// Pixels per side of a window.
+pub const WINDOW: u64 = 512
+
+/// A flat picture on the ground around a direction. A direction p is at
+/// dot(p, x) / dot(p, z) and dot(p, y) / dot(p, z), in -1..1.
+@derive(Copy) pub struct Window {
+    pub scale: u32
+    pub x: [f64; 3]
+    pub y: [f64; 3]
+    pub z: [f64; 3]
+}
+
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn scaled(a: [f64; 3], s: f64) -> [f64; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+
+/// Half the width of a window, as a part of the radius.
+pub fn half_width(scale: u32) -> f64 { 512.0 / (TILE.to_f64() * SCALES[scale.to_u64()].to_f64()) }
+
+pub fn Window.around(scale: u32, p: [f64; 3]) -> Window {
+    let z = scaled(p, 1.0 / dot(p, p).sqrt())
+    let side = cross(if z[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }, z)
+    let x = scaled(side, 1.0 / dot(side, side).sqrt())
+    let size = 1.0 / half_width(scale)
+    Window { scale, x: scaled(x, size), y: scaled(cross(z, x), size), z }
+}
+
+/// How far a direction is from the middle. Below 1 it is in the window.
+pub fn Window.offset(w: Window, p: [f64; 3]) -> f64 {
+    let depth = dot(p, w.z)
+    if depth <= 0.0 { return std.f64.INFINITY }
+    std.f64.max(dot(p, w.x).abs(), dot(p, w.y).abs()) / depth
+}
+
+/// The direction of a pixel, in row j from the low end of y.
+pub fn Window.pixel(w: Window, i: u64, j: u64) -> [f64; 3] {
+    let size = half_width(w.scale) * half_width(w.scale)
+    let (u, v) = (((2 * i + 1).to_f64() / WINDOW.to_f64() - 1.0) * size, ((2 * j + 1).to_f64() / WINDOW.to_f64() - 1.0) * size)
+    [w.z[0] + u * w.x[0] + v * w.y[0], w.z[1] + u * w.x[1] + v * w.y[1], w.z[2] + u * w.x[2] + v * w.y[2]]
+}
+
+pub fn Window.tiles(w: Window) -> Vec<Tile> {
+    let out: Set<Tile> = Set.new()
+    for j in 0..33u64 { for i in 0..33u64 {
+        let (t, _) = locate(w.scale, w.pixel(std.num.min(16 * i, WINDOW - 1), std.num.min(16 * j, WINDOW - 1)))
+        let _ = out.insert(t)
+    } }
+    out.items_view().to_vec()
+}
+
+/// One row of the picture: where the sea can be, a byte per pixel.
+pub fn Sea.window_row(s: Sea, w: Window, j: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(WINDOW)
+    let last = Tile { scale: w.scale, face: 9, x: 0, y: 0 }
+    let chart: Option<[u8]> = .None
+    for i in 0..WINDOW {
+        let p = w.pixel(i, j)
+        let (t, at) = locate(w.scale, p)
+        if t != last {
+            last = t
+            chart = if s.charts.get_view(t) is .Some(c) { .Some(c.view_of()) } else { .None }
+        }
+        let water = if chart is .Some(c) { c[at] } else { s.water_at(w.scale, p) }
+        out.push(if water >= SHORE { 255u8 } else { 0u8 })
+    }
+    out
+}

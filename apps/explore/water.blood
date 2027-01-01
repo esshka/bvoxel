@@ -4,6 +4,7 @@ namespace explore
 pub linear struct Basin {
     priv pool: bvoxel.pool.Pool
     priv wet: bool = false
+    priv in_sea: bool = false
     /// Time it still has to live through.
     priv debt_s: f64 = 0.0
 }
@@ -26,12 +27,15 @@ pub fn Basin.close(move b: Basin) needs { bgpu.Gpu, std.Log } {
     pool.close()
 }
 
-/// New water over a place on the rock. The old water goes. False without room.
-pub fn Basin.pour(mut b: Basin, w: bvoxel.world.World, place: [f64; 3], eye: [f64; 3]) -> bool
+/// New water over a place on the rock. The old water goes. False without
+/// room. The sea is only a picture: it neither holds this water nor lifts the
+/// crate.
+pub fn Basin.pour(mut b: Basin, w: bvoxel.world.World, place: [f64; 3], eye: [f64; 3], in_sea: bool) -> bool
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
     let .Some(start) = bvoxel.pool.pour(w.terrain(), place, eye) else { return false }
     b.pool.move_to(w, start)?
     b.wet = true
+    b.in_sea = in_sea
     b.debt_s = 0.0
     true
 }
@@ -52,7 +56,10 @@ pub fn Basin.live(mut b: Basin, dt: f64) needs { bgpu.Gpu, std.Log } fails { bgp
 }
 
 pub fn Basin.props(b: Basin) -> Option<bvoxel.render.Props> fails { bbox3d.WorldError } {
-    if b.wet { .Some(b.pool.props()?) } else { .None }
+    if !b.wet { return .None }
+    let p = b.pool.props()?
+    p.in_sea = b.in_sea
+    .Some(p)
 }
 
 /// Waits for the GPU.

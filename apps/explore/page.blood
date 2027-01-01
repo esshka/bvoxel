@@ -34,14 +34,21 @@ priv layer PageOutput: std.sys.Stdio needs { Page } {
 }
 
 /// Runs until Escape and gives the exit code. With `tour` it flies by itself and prints
-/// the times, like --tour without pictures.
-pub fn run_in_page(tour: bool) -> u8 needs { std.sys.Fs, std.tasks.Tasks, bgpu.Gpu, bgpu_window.System, std.Log, Page } {
-    let s = Settings { dir: "saves/earth", tour: if tour { .Some("") } else { .None } }
+/// the times, like --tour without pictures. `place` counts the places of the
+/// route from 1, and 0 is the usual start.
+pub fn run_in_page(tour: bool, place: u32) -> u8 needs { std.sys.Fs, std.tasks.Tasks, bgpu.Gpu, bgpu_window.System, std.Log, Page } {
+    let s = Settings { dir: DIRECTORY.clone(), tour: if tour { .Some("") } else { .None } }
+    let places = route()
+    if place > 0 && place.to_u64() <= places.len() { s.place = .Some(places[place.to_u64() - 1].name.clone()) }
     provide { std.sys.Env.Empty, PageClock, PageOutput, Workers } {
         try {
             run(s)?
             0
         } catch {
+            Refused { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
             bgpu.Error { kind, message, .. } => {
                 std.sys.Stdio.eprintln("$kind $message")
                 1

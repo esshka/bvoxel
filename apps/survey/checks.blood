@@ -1,0 +1,137 @@
+/// What the sea and the climate of a planet must be like, whoever looks and
+/// in whatever order.
+namespace survey
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+/// Counts what was wrong, so that one run tells everything.
+pub struct Report { wrong: u32 = 0 }
+
+pub fn Report.check(mut r: Report, id: str, ok: bool, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { r.wrong += 1 }
+    say("${if ok { "ok   " } else { "WRONG" }} $id $what")?
+}
+
+priv fn geography(p: bvoxel.world.Profile) -> bvoxel.world.Geography needs { std.tasks.Tasks } {
+    let l = p.living ?? bvoxel.world.Living { sea_m: 0.0 }
+    bvoxel.world.Geography.new(p.planet, l) { tasks => bvoxel.world.measure_all(p.planet, tasks) }
+}
+
+priv fn whole(x: f64) -> i64 { x.round().to_i64() }
+
+priv fn told(g: bvoxel.world.Geography, name: str, p: [f64; 3]) -> str {
+    let (c, at) = (g.climate(p), bvoxel.world.degrees(p))
+    "$name (${at.0}, ${at.1}): ${whole(c.above_sea_m)} m, ${whole(c.warmth_c)} degrees, moisture ${whole(c.moisture)}, ${g.biome(p)}"
+}
+
+// What somebody finds at many places, in one order or the other.
+priv fn visits(move g: bvoxel.world.Geography, places: [[f64; 3]], backwards: bool) -> Vec<(u64, u64, u8)> needs { std.tasks.Tasks } {
+    let out = Vec.filled(places.len(), (0u64, 0u64, 0u8))
+    for k in 0..places.len() {
+        let i = if backwards { places.len() - 1 - k } else { k }
+        let _ = g.finish([places[i][0] * 6400000.0, places[i][1] * 6400000.0, places[i][2] * 6400000.0])
+        let c = g.climate(places[i])
+        out[i] = (c.above_sea_m.to_bits(), c.moisture.to_bits(), g.water(2, places[i]))
+    }
+    out
+}
+
+/// A01: two planets from the same numbers, seen in two orders.
+priv fn check_order(mut r: Report, p: bvoxel.world.Profile) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let places = [x.spot.direction() for x in explore.route()]
+    for i in 0..30u64 {
+        let (a, b) = (0.7 * i.to_f64(), 2.399963 * i.to_f64())
+        places.push([a.sin() * b.cos(), a.cos(), a.sin() * b.sin()])
+    }
+    r.check("A01", visits(move geography(p), places, false) == visits(move geography(p), places, true), "height, moisture and sea are the same at ${places.len()} places in both orders")?
+}
+
+/// A04: three pairs of places that differ in one cause.
+priv fn check_pairs(mut r: Report, g: bvoxel.world.Geography) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let found: Map<str, [f64; 3]> = Map.new()
+    for p in explore.route() {
+        found.insert(p.name.clone(), p.spot.direction())
+        say("      ${told(g, p.name, p.spot.direction())}")?
+    }
+    let (low, high) = (g.climate(found.get("lowland") ?? [1.0, 0.0, 0.0]), g.climate(found.get("peak") ?? [1.0, 0.0, 0.0]))
+    r.check("A04", high.warmth_c < low.warmth_c - 20.0 && high.biome() == .Ice && low.biome() != .Ice, "a peak is colder than the low land at its latitude and has ice")?
+    let (wet, dry) = (g.climate(found.get("wet-side") ?? [1.0, 0.0, 0.0]), g.climate(found.get("dry-side") ?? [1.0, 0.0, 0.0]))
+    r.check("A04", wet.moisture > dry.moisture + 60.0 && (wet.above_sea_m - dry.above_sea_m).abs() < 100.0 && wet.biome() != dry.biome(), "the side of a ridge towards the wind is wetter at the same height")?
+    let (near, far) = (g.climate(found.get("coast") ?? [1.0, 0.0, 0.0]), g.climate(found.get("inland") ?? [1.0, 0.0, 0.0]))
+    r.check("A04", near.moisture > far.moisture + 60.0 && (near.warmth_c - far.warmth_c).abs() < 2.0, "a coast is wetter than the inner land at the same latitude and warmth")?
+}
+
+/// A05: nothing jumps where only the map does.
+priv fn check_borders(mut r: Report, g: bvoxel.world.Geography) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let worst = [0.0f64, 0.0, 0.0]
+    let tiny = 1.0e-7
+    for i in 0..2000u64 {
+        let t = 0.001 * i.to_f64() - 1.0
+        let u = std.f64.sin(7.0 * t)
+        // The date line, the edges between faces of the cube, and the poles.
+        let pairs: [([f64; 3], [f64; 3]); 3] = [([-1.0, 3.0 * t, tiny], [-1.0, 3.0 * t, -tiny]), ([1.0, 1.0 + tiny, u], [1.0, 1.0 - tiny, u]), ([tiny * t, 1.0, tiny * u], [-tiny * u, 1.0, tiny * t])]
+        for k in 0..3u64 {
+            let (a, b) = (g.climate(pairs[k].0), g.climate(pairs[k].1))
+            worst[k] = std.f64.max(worst[k], std.f64.max((a.moisture - b.moisture).abs(), (a.warmth_c - b.warmth_c).abs()))
+        }
+    }
+    r.check("A05", worst[0] < 0.1 && worst[1] < 0.1 && worst[2] < 0.1, "no step of moisture or warmth within 1 m over the date line (${worst[0]}), an edge of the cube (${worst[1]}) and a pole (${worst[2]})")?
+}
+
+/// A06 needs a closed basin beside the sea, and dry low land at the coast.
+/// The nearest ones to a place, from the charts around it.
+priv fn find_near(g: bvoxel.world.Geography, middle: [f64; 3], fits: (f64, u8) -> bool) -> Option<[f64; 3]> {
+    let w = bclimate.Window.around(1, middle)
+    let best: Option<[f64; 3]> = .None
+    let nearest = std.f64.INFINITY
+    for j in 0..256u64 { for i in 0..256u64 {
+        let p = w.pixel(2 * i, 2 * j)
+        let far = w.offset(p)
+        if far < nearest && fits(g.ground_m(p), g.water(1, p)) {
+            nearest = far
+            best = .Some(p)
+        }
+    } }
+    best
+}
+
+/// A07: more sea at a higher level, and a dry start at both.
+priv fn check_levels(mut r: Report, p: bvoxel.world.Profile) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let last = 0.0f64
+    let begin: [f64; 3] = [6340103.4, -768.0, -640000.7]
+    for level in [1200.0f64, 1415.0, 1500.0] {
+        let g = geography(bvoxel.world.living(p.planet, bvoxel.world.Living { sea_m: level }))
+        let share = g.atlas().sea_share()
+        let start = g.dry_place(begin)
+        let _ = g.finish(start.at)
+        r.check("A07", share >= last && g.ground_m(start.at) > 0.0 && !g.is_sea(start.at), "sea at $level m covers ${100.0 * share} %, the usual start is ${whole(g.ground_m(begin))} m over it, the dry one ${whole(start.moved_m / 1000.0)} km away and ${whole(g.ground_m(start.at))} m high")?
+        last = share
+    }
+}
+
+/// A02: another planet has other land and the same laws.
+priv fn check_other(mut r: Report, first: bvoxel.world.Geography, seed: u64, dir: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = bvoxel.world.living(bplanet.Planet { seed }, bvoxel.world.Living { sea_m: 1200.0 })
+    let g = geography(p)
+    let (same, all) = (0u64, 0u64)
+    let (cold_high, high, wet_coast, coast, wet_inner, inner) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let a = g.atlas()
+    for i in 0..a.water.len() {
+        all += 1
+        if (a.water[i] == bclimate.SEA) == (first.atlas().water[i] == bclimate.SEA) { same += 1 }
+        if a.water[i] == bclimate.SHORE {
+            wet_coast += a.moisture[i].to_f64()
+            coast += 1.0
+        } else if a.water[i] == bclimate.LAND {
+            wet_inner += a.moisture[i].to_f64()
+            inner += 1.0
+        }
+    }
+    let covered = a.sea_share()
+    let begin = g.dry_place([6340103.4, -768.0, -640000.7])
+    let _ = g.finish(begin.at)
+    let share = write_maps(g, dir)?
+    say("      seed $seed: sea ${100.0 * covered} %, ${told(g, "start", begin.at)}, ${whole(begin.moved_m / 1000.0)} km from the usual one")?
+    r.check("A02", same * 10 < all * 9 && !g.is_sea(begin.at) && g.ground_m(begin.at) > 0.0, "another seed has other land and a dry start")?
+    r.check("A02", wet_coast / coast > wet_inner / inner + 20.0 && share.len() >= 6, "its coasts are wetter (${whole(wet_coast / coast)}) than its inner land (${whole(wet_inner / inner)}), and it has ${share.len()} biomes")?
+}

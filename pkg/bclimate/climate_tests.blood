@@ -1,0 +1,136 @@
+namespace bclimate
+
+priv fn flat(z: [f64]) -> Vec<f32> { [h.to_f32() for h in z] }
+
+test "the sea goes around the planet but not into a closed basin" {
+    let a = bake(flat([-10.0, 8.0, -1.0, 9.0, -2.0, 6.0, 7.0, 7.0, 8.0, 9.0]), 5, 2, 0.0)
+    assert a.water[0] == SEA && a.water[4] == SEA
+    assert a.water[2] == HOLLOW && a.water[1] == SHORE
+}
+
+test "a higher sea comes over the sill, and never gets smaller" {
+    let z = flat([-10.0, 2.0, -1.0, 9.0, 6.0, 7.0, 7.0, 8.0])
+    assert bake(z, 4, 2, 2.0).water[2] == HOLLOW
+    assert bake(z, 4, 2, 3.0).water[2] == SEA
+    let last = 0.0f64
+    for s in 0..25u32 {
+        let share = bake(z, 4, 2, s.to_f64() - 12.0).sea_share()
+        assert share >= last
+        last = share
+    }
+    assert last == 1.0
+}
+
+test "cold comes with height and latitude, the same in north and south" {
+    assert warmth(0.5, 0.0) == warmth(-0.5, 0.0)
+    assert warmth(0.0, 1000.0) < warmth(0.0, 0.0) && warmth(1.0, 0.0) < warmth(0.0, 0.0)
+    assert warmth(0.3, 100.0, 4.0) > warmth(0.3, 100.0)
+    let at = Climate { warmth_c: 26.0, moisture: 180.0, above_sea_m: 200.0 }
+    assert at.biome() == .Rainforest
+    assert Climate { moisture: 30.0, ..at }.biome() == .Desert
+    assert Climate { warmth_c: 3.0, ..at }.biome() == .Taiga
+    assert Climate { warmth_c: 3.0, above_sea_m: 3500.0, ..at }.biome() == .Alpine
+    assert Climate { warmth_c: -15.0, ..at }.biome() == .Ice
+}
+
+test "the side of a ridge towards the wind is wetter" {
+    // Sea in the west and a ridge in the middle of a land, at 48 degrees.
+    let (w, h) = (360u64, 180u64)
+    let z: Vec<f32> = []
+    for _ in 0..h { for x in 0..w { z.push(if x < 140 || x > 250 { -3000.0 } else if x > 145 && x < 155 { 400.0 * (5.0 - (x.to_f32() - 150.0).abs()) + 50.0 } else { 50.0 }) } }
+    let a = bake(z, w, h, 0.0)
+    let row = 42 * w
+    assert a.moisture[row + 148] > a.moisture[row + 158] + 20
+    assert a.moisture[row + 160] > a.moisture[row + 200]
+}
+
+test "no step of the climate at the date line, at a pole or between faces" {
+    let (w, h) = (64u64, 32u64)
+    let z: Vec<f32> = []
+    for i in 0..w * h { z.push(((i * 7919) % 1000).to_f32() - 400.0) }
+    let a = bake(z, w, h, 0.0)
+    for k in 0..200u64 {
+        let t = 0.03 * k.to_f64() - 3.0
+        for p in [([-1.0f64, t, 1.0e-9], [-1.0f64, t, -1.0e-9]), ([1.0e-9 * t, 1.0, 1.0e-9], [1.0e-9, 1.0, 1.0e-9 * t])] {
+            assert (a.moisture_at(p.0) - a.moisture_at(p.1)).abs() < 0.01
+            // The sea itself is found in finer places, that do not meet at a pole.
+            if p.0[0] == -1.0 { assert (a.reach_at(p.0) - a.reach_at(p.1)).abs() < 0.001 }
+        }
+    }
+}
+
+test "every direction has one place, and its tile gives the direction back" {
+    for i in 0..3000u64 {
+        let p: [f64; 3] = [((i * 7919) % 2001).to_f64() - 1000.0, ((i * 104729) % 2003).to_f64() - 1001.0, ((i * 1299709) % 1999).to_f64() - 999.5]
+        for scale in 0..3u32 {
+            let (t, at) = locate(scale, p)
+            let q = t.points(1.0)[at]
+            let (u, again) = locate(scale, q)
+            assert u == t && again == at
+            let cos = dot(p, q) / dot(p, p).sqrt()
+            assert cos > 1.0 - 4.0 / (SCALES[scale.to_u64()].to_f64() * SCALES[scale.to_u64()].to_f64() * 4096.0)
+        }
+    }
+}
+
+// Land with a bay from the west, a pond beside it, and a far pond, around +X.
+priv fn bay(p: [f64; 3]) -> f32 {
+    let r = dot(p, p).sqrt()
+    let (y, z) = (p[1] / r, p[2] / r)
+    if p[0] < 0.0 || z < -0.02 { return -500.0 }
+    // Four km wide and 130 km long.
+    if y.abs() < 0.0003 && z < 0.0 { return -20.0 }
+    if (y - 0.001).abs() < 0.0002 && (z + 0.01).abs() < 0.0002 { return -20.0 }
+    if (y.abs() < 0.001) && (z - 0.05).abs() < 0.001 { return -20.0 }
+    30.0
+}
+
+priv fn charted(mut s: Sea, tiles: [Tile]) {
+    for t in s.lacks(tiles) { s.learn(t, [bay(p) for p in t.points(1.0)]) }
+    assert s.lacks(tiles).is_empty()
+    loop {
+        let next = s.uncharted(tiles)
+        if next.is_empty() { break }
+        for t in next { s.put(t, s.find(t)) }
+    }
+}
+
+priv fn bay_sea() -> Sea {
+    let z: Vec<f32> = Vec.with_capacity(WIDTH * HEIGHT)
+    for y in 0..HEIGHT { for x in 0..WIDTH { z.push(bay(cell_direction(WIDTH, HEIGHT, x, y))) } }
+    Sea.new(bake(z, WIDTH, HEIGHT, 0.0))
+}
+
+test "the sea fills a narrow bay and leaves the ponds beside it dry" {
+    let (bay_end, near_pond, far_pond): ([f64; 3], [f64; 3], [f64; 3]) = ([1.0, 0.0, -0.001], [1.0, 0.001, -0.01], [1.0, 0.0, 0.05])
+    let s = bay_sea()
+    for p in [bay_end, near_pond, far_pond] { charted(mut s, [locate(2, p).0]) }
+    assert s.water_at(2, bay_end) == SEA && s.water_at(2, near_pond) == HOLLOW && s.water_at(2, far_pond) == HOLLOW
+    assert s.water_at(2, [1.0, 0.0, -0.05]) >= SHORE
+    // The answer is the same in another order, and after all was forgotten.
+    let other = bay_sea()
+    for p in [far_pond, near_pond, bay_end] { charted(mut other, [locate(2, p).0]) }
+    s.keep([])
+    assert s.tiles() == 0
+    charted(mut s, [locate(2, bay_end).0])
+    let (tile, _) = locate(2, bay_end)
+    for p in tile.points(1.0) { assert s.water_at(2, p) == other.water_at(2, p) }
+}
+
+test "a window shows the places around its middle" {
+    let s = bay_sea()
+    let w = Window.around(1, [1.0, 0.0, -0.005])
+    charted(mut s, w.tiles())
+    assert w.offset([1.0, 0.0, -0.005]) < 1.0e-9 && w.offset([1.0, 0.0, 0.05]) > 1.0
+    let wet = 0u64
+    for j in 0..WINDOW {
+        let row = s.window_row(w, j)
+        for i in 0..WINDOW {
+            let p = w.pixel(i, j)
+            assert w.offset(p) < 1.0
+            if row[i] == 255 { wet += 1 }
+            if bay(p) < -400.0 { assert row[i] == 255 }
+        }
+    }
+    assert wet > 1000 && wet < WINDOW * WINDOW / 2
+}

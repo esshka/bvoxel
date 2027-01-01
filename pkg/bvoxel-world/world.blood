@@ -2,6 +2,7 @@
 namespace bvoxel.world
 
 pub linear struct World {
+    priv profile: Profile
     priv store: bvoxel.store.Store
     priv terrain: bplanet.Terrain
     priv revision: u64
@@ -19,18 +20,6 @@ pub linear struct World {
 @derive(Copy, Eq, Show) pub enum Damage {
     Region { x: i64, y: i64, z: i64 }
     Edit { revision: u64 }
-}
-
-// A world only opens with the arithmetic it was saved with.
-priv fn identity(p: bplanet.Planet) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_str("BVW1")
-    b.push_u32_le(bplanet.GENERATOR_VERSION)
-    b.push_u32_le(bvoxel.EDIT_VERSION)
-    b.push_u64_le(p.seed)
-    b.push_u64_le(p.radius_m.to_bits())
-    b.push_u64_le(p.relief_m.to_bits())
-    b.into_vec()
 }
 
 // The rock at the last durable revision, and the regions no checkpoint has yet.
@@ -51,13 +40,15 @@ priv fn replay(planet: bplanet.Planet, loaded: bvoxel.store.Loaded) -> (bplanet.
 }
 
 /// A new world if the directory is empty, otherwise the last durable state.
+/// It must have the same profile, see saved_profile.
 /// One process may open a directory at a time.
-pub fn World.open(dir: str, planet: bplanet.Planet) -> World needs { std.sys.Fs, std.tasks.Tasks }
-    fails { Damage, bvoxel.store.Error, std.sys.IoError } requires planet.valid() {
-    let (store, loaded) = bvoxel.store.open(dir, identity(planet))?
+pub fn World.open(dir: str, profile: Profile) -> World needs { std.sys.Fs, std.tasks.Tasks }
+    fails { Damage, bvoxel.store.Error, std.sys.IoError } {
+    assert profile.valid()
+    let (store, loaded) = bvoxel.store.open(dir, identity(profile))?
     errdefer bvoxel.store.Store.close(move store)
-    let (terrain, dirty) = replay(planet, loaded)?
-    World { store: move store, terrain, revision: loaded.revision + loaded.tail.len(), dirty }
+    let (terrain, dirty) = replay(profile.planet, loaded)?
+    World { profile, store: move store, terrain, revision: loaded.revision + loaded.tail.len(), dirty }
 }
 
 pub fn World.close(move w: World) needs { std.sys.Fs } {
@@ -66,6 +57,7 @@ pub fn World.close(move w: World) needs { std.sys.Fs } {
 }
 
 pub fn World.terrain(w: World) -> view bplanet.Terrain from { w } { w.terrain }
+pub fn World.profile(w: World) -> Profile { w.profile }
 pub fn World.revision(w: World) -> u64 { w.revision }
 
 /// Returns after the dig is on disk, a few milliseconds. On a failure the

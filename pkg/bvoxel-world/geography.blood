@@ -1,0 +1,205 @@
+/// Sea and climate of one planet, from the same heights as its rock. All of
+/// it can be made again, so none of it is saved.
+namespace bvoxel.world
+
+/// Heights that somebody has to measure: a row of the atlas, or a tile of the
+/// sea. Each is independent of the others, for threads or workers.
+@derive(Copy, Eq, Show) pub enum Task { Row(u32), Tile(bclimate.Tile) }
+
+/// Heights of the ground over the radius, without any dig.
+pub fn measure(p: bplanet.Planet, t: Task) -> Vec<f32> {
+    let points: Vec<[f64; 3]> = []
+    match t {
+        .Row(y) => for x in 0..bclimate.WIDTH {
+            let d = bclimate.cell_direction(bclimate.WIDTH, bclimate.HEIGHT, x, y.to_u64())
+            points.push([p.radius_m * d[0], p.radius_m * d[1], p.radius_m * d[2]])
+        }
+        .Tile(tile) => points = tile.points(p.radius_m)
+    }
+    [h.to_f32() for h in p.heights(points)]
+}
+
+pub fn measure_all(p: bplanet.Planet, tasks: [Task]) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(tasks, 1, { t => measure(p, t) })
+}
+
+/// A window for the picture, a byte per pixel. See bclimate.Window.
+pub struct Sheet { pub window: bclimate.Window, pub pixels: Vec<u8> }
+
+// A window on its way, a part in each frame.
+priv struct Work { window: bclimate.Window, tiles: Vec<bclimate.Tile>, pixels: Vec<u8> }
+
+pub struct Geography {
+    priv planet: bplanet.Planet
+    priv living: Living
+    priv sea: bclimate.Sea
+    priv windows: [Option<bclimate.Window>; 3]
+    priv work: Option<Work>
+}
+
+/// `make` gives what measure gives, for each task in order.
+pub fn Geography.new(planet: bplanet.Planet, l: Living, make: ([Task]) -> Vec<Vec<f32>>) -> Geography {
+    let rows: Vec<Task> = []
+    for y in 0..bclimate.HEIGHT { rows.push(.Row(y.to_u32())) }
+    let z: Vec<f32> = Vec.with_capacity(bclimate.WIDTH * bclimate.HEIGHT)
+    for row in make(rows) { z.append_copy(row) }
+    let atlas = bclimate.bake(z, bclimate.WIDTH, bclimate.HEIGHT, l.sea_m)
+    Geography { planet, living: l, sea: bclimate.Sea.new(move atlas), windows: [.None; 3], work: .None }
+}
+
+pub fn Geography.living(g: Geography) -> Living { g.living }
+pub fn Geography.atlas(g: Geography) -> view bclimate.Atlas from { g } { g.sea.atlas }
+
+/// How many tiles with heights are kept. It does not grow with the places
+/// that somebody visits.
+pub fn Geography.tiles(g: Geography) -> u64 { g.sea.tiles() }
+
+/// The faces of the cube as one picture, see bclimate.Atlas.face_row.
+pub fn Geography.faces(g: Geography) -> Vec<u8> needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for y in 0..bclimate.FACES_HEIGHT { rows.push(y) }
+    let atlas: view bclimate.Atlas = g.sea.atlas
+    let out: Vec<u8> = Vec.with_capacity(2 * bclimate.FACES_WIDTH * bclimate.FACES_HEIGHT)
+    for row in std.tasks.par_map_dynamic(rows, 8, { y => atlas.face_row(y) }) { out.append_copy(row) }
+    out
+}
+
+/// Height of the first ground over the sea in the direction of a point, which
+/// can have any length.
+pub fn Geography.ground_m(g: Geography, p: [f64; 3]) -> f64 {
+    // The planet has no heights around its centre.
+    let f = g.planet.radius_m / (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    g.planet.height_m(f * p[0], f * p[1], f * p[2]) - g.living.sea_m
+}
+
+/// Height of a point over the sea.
+pub fn Geography.above_sea_m(g: Geography, p: [f64; 3]) -> f64 {
+    (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - g.planet.radius_m - g.living.sea_m
+}
+
+/// See bclimate.Sea.water_at. For maps and checks.
+pub fn Geography.water(g: Geography, scale: u32, p: [f64; 3]) -> u8 { g.sea.water_at(scale, p) }
+
+/// Whether the sea covers the ground in the direction of a point. Exact to
+/// 50 m in the region that follow has charted, else to a cell of the atlas.
+pub fn Geography.is_sea(g: Geography, p: [f64; 3]) -> bool { g.ground_m(p) < 0.0 && g.sea.water_at(2, p) >= bclimate.SHORE }
+
+/// The climate on the ground in the direction of a point.
+pub fn Geography.climate(g: Geography, p: [f64; 3]) -> bclimate.Climate {
+    let above_sea_m = g.ground_m(p)
+    let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    bclimate.Climate { warmth_c: bclimate.warmth(p[1] / r, above_sea_m, g.living.warmer_c), moisture: g.sea.atlas.moisture_at(p), above_sea_m }
+}
+
+pub fn Geography.biome(g: Geography, p: [f64; 3]) -> bclimate.Biome { if g.is_sea(p) { .Ocean } else { g.climate(p).biome() } }
+
+// A window is of use while the eye is not much higher than it is wide.
+priv fn Geography.wanted(g: Geography, eye: [f64; 3]) -> Option<u32> {
+    let height = g.above_sea_m(eye)
+    for scale in 0..3u32 {
+        if height > 2.0 * bclimate.half_width(scale) * g.planet.radius_m { return .None }
+        let .Some(w) = g.windows[scale.to_u64()] else { return .Some(scale) }
+        if w.offset(eye) > 0.4 { return .Some(scale) }
+    }
+    .None
+}
+
+/// Follow the eye. Returns the heights that somebody has to measure next, at
+/// most `budget` of them, for learn. If there are none, call advance.
+pub fn Geography.wants(mut g: Geography, eye: [f64; 3], budget: u64) -> Vec<Task> {
+    if g.work is .None {
+        let .Some(scale) = g.wanted(eye) else { return [] }
+        let window = bclimate.Window.around(scale, eye)
+        g.work = .Some(Work { window, tiles: window.tiles(), pixels: [] })
+    }
+    let .Some(work) = g.work else { return [] }
+    // Nothing is lacking any more once the pixels began.
+    if !work.pixels.is_empty() { return [] }
+    let lacks = g.sea.lacks(work.tiles)
+    [Task.Tile(t) for t in lacks[0..std.num.min(budget, lacks.len())]]
+}
+
+/// The heights of what wants returned, in the same order.
+pub fn Geography.learn(mut g: Geography, tasks: [Task], move heights: Vec<Vec<f32>>) requires heights.len() == tasks.len() {
+    let i = 0u64
+    for z in move heights {
+        if tasks[i] is .Tile(t) { g.sea.learn(t, move z) }
+        i += 1
+    }
+}
+
+/// One step of the work that needs no more heights, about `budget` tiles of
+/// it. Returns a window when it is complete.
+pub fn Geography.advance(mut g: Geography, budget: u64) -> Option<Sheet> needs { std.tasks.Tasks } {
+    let work = if move g.work is .Some(w) { w } else {
+        g.work = .None
+        return .None
+    }
+    g.work = .None
+    let open = if work.pixels.is_empty() { g.sea.uncharted(work.tiles) } else { [] }
+    if !open.is_empty() {
+        let next = open[0..std.num.min(budget, open.len())]
+        let sea: view bclimate.Sea = g.sea
+        let found = std.tasks.par_map_dynamic(next, 1, { t => sea.find(t) })
+        let i = 0u64
+        for c in move found {
+            g.sea.put(next[i], move c)
+            i += 1
+        }
+        g.work = .Some(move work)
+        return .None
+    }
+    let rows: Vec<u64> = []
+    let first = work.pixels.len() / bclimate.WINDOW
+    for y in first..std.num.min(first + 4 * budget, bclimate.WINDOW) { rows.push(y) }
+    let sea: view bclimate.Sea = g.sea
+    for row in std.tasks.par_map_dynamic(rows, 8, { y => sea.window_row(work.window, y) }) { work.pixels.append_copy(row) }
+    if work.pixels.len() < bclimate.WINDOW * bclimate.WINDOW {
+        g.work = .Some(move work)
+        return .None
+    }
+    g.windows[work.window.scale.to_u64()] = .Some(work.window)
+    let used: Vec<bclimate.Tile> = []
+    for w in g.windows { if w is .Some(window) { for t in window.tiles() { used.push(t) } } }
+    g.sea.keep(used)
+    .Some(Sheet { window: work.window, pixels: move work.pixels })
+}
+
+/// Everything for one eye at once. For pictures and checks.
+pub fn Geography.finish(mut g: Geography, eye: [f64; 3]) -> Vec<Sheet> needs { std.tasks.Tasks } {
+    let out: Vec<Sheet> = []
+    loop {
+        let tasks = g.wants(eye, 256)
+        if g.work is .None { break }
+        if tasks.is_empty() { if g.advance(256) is .Some(s) { out.push(s) } } else { g.learn(tasks, measure_all(g.planet, tasks)) }
+    }
+    out
+}
+
+/// A dry place at the radius of the planet, and how far it is from where
+/// somebody wanted to be.
+@derive(Copy) pub struct Shore { pub at: [f64; 3], pub moved_m: f64 }
+
+/// The nearest good place to start. It is over the sea, not
+/// on a high mountain and not on ice, unless there is nothing else.
+pub fn Geography.dry_place(g: Geography, wanted: [f64; 3]) -> Shore {
+    let length = (wanted[0] * wanted[0] + wanted[1] * wanted[1] + wanted[2] * wanted[2]).sqrt()
+    let z: [f64; 3] = [wanted[0] / length, wanted[1] / length, wanted[2] / length]
+    let w = bclimate.Window.around(0, z)
+    let unit = bclimate.half_width(0)
+    let fallback: Option<Shore> = .None
+    for k in 0..6000u64 {
+        // A spiral from the wanted place to the other side of the planet.
+        let angle = if k == 0 { 0.0f64 } else { 0.0002 * std.f64.exp(0.00161 * k.to_f64()) }
+        if angle > std.f64.PI { break }
+        let turn = 2.399963229728653 * k.to_f64()
+        let (a, b, c) = (std.f64.sin(angle) * turn.cos() * unit, std.f64.sin(angle) * turn.sin() * unit, angle.cos())
+        let p: [f64; 3] = [a * w.x[0] + b * w.y[0] + c * z[0], a * w.x[1] + b * w.y[1] + c * z[1], a * w.x[2] + b * w.y[2] + c * z[2]]
+        let here = g.climate(p)
+        if here.above_sea_m < 3.0 { continue }
+        let s = Shore { at: scaled(p, g.planet.radius_m), moved_m: angle * g.planet.radius_m }
+        if here.above_sea_m < 2500.0 && here.warmth_c > bclimate.TUNDRA_C { return s }
+        if fallback is .None { fallback = .Some(s) }
+    }
+    fallback ?? Shore { at: scaled(z, g.planet.radius_m), moved_m: 0.0 }
+}

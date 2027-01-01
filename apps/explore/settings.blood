@@ -1,0 +1,145 @@
+/// The command line, and which world it means.
+namespace explore
+
+/// The world that a new save directory gets.
+pub const EARTH: bplanet.Planet = bplanet.Planet { seed: 20270101, snowy: false }
+pub const SEA_M: f64 = 1200.0
+priv const DIRECTORY: str = "saves/living"
+
+priv const USAGE: str = """
+usage: explore [SAVE_DIR] [OPTIONS]
+  --place NAME    start at a place of the route, see the key G
+  --tour DIR      fly without hands and write pictures, in a new save directory
+  --rounds N      go to all places N times without hands and print the times
+Only for a new save directory. An old one keeps the world it was made with:
+  --seed N        another planet
+  --sea M         height of the sea over the radius in metres, usually 1200
+  --warmer C      degrees warmer than usual, or colder below 0
+  --no-sea        a planet without sea and climate, as in version 0.1
+"""
+
+/// A tour without a directory takes no pictures.
+priv struct Settings {
+    dir: str
+    tour: Option<str> = .None
+    place: Option<str> = .None
+    rounds: u64 = 0
+    seed: Option<u64> = .None
+    sea_m: Option<f64> = .None
+    warmer_c: Option<f64> = .None
+    no_sea: bool = false
+}
+
+priv fn whole(text: str) -> Option<u64> { try std.num.parse_u64(text) }
+priv fn number(text: str) -> Option<f64> { try std.num.parse_f64(text) }
+
+priv fn settings(args: [str]) -> Option<Settings> {
+    let s = Settings { dir: DIRECTORY.clone() }
+    let named = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--no-sea" {
+            s.no_sea = true
+            continue
+        }
+        if !a.starts_with("-") {
+            if named { return .None }
+            s.dir = a
+            named = true
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i].clone()
+        i += 1
+        match a {
+            "--tour" => s.tour = .Some(value)
+            "--place" => s.place = .Some(value)
+            "--rounds" => s.rounds = whole(value)?
+            "--seed" => s.seed = .Some(whole(value)?)
+            "--sea" => s.sea_m = .Some(number(value)?)
+            "--warmer" => s.warmer_c = .Some(number(value)?)
+            _ => return .None
+        }
+    }
+    .Some(s)
+}
+
+// What the options ask for in a new directory.
+priv fn wanted(s: Settings) -> bvoxel.world.Profile {
+    let planet = bplanet.Planet { seed: s.seed ?? EARTH.seed, ..EARTH }
+    if s.no_sea { return bvoxel.world.Profile { planet: bplanet.Planet { snowy: true, ..planet } } }
+    bvoxel.world.living(planet, bvoxel.world.Living { sea_m: s.sea_m ?? SEA_M, warmer_c: s.warmer_c ?? 0.0 })
+}
+
+// An option that the saved world does not have.
+priv fn conflict(s: Settings, p: bvoxel.world.Profile) -> bool {
+    if s.seed is .Some(n) && n != p.planet.seed { return true }
+    let .Some(l) = p.living else { return s.sea_m.is_some() || s.warmer_c.is_some() }
+    if s.sea_m is .Some(m) && m != l.sea_m { return true }
+    if s.warmer_c is .Some(c) && c != l.warmer_c { return true }
+    s.no_sea
+}
+
+priv fn about(p: bvoxel.world.Profile) -> str {
+    let .Some(l) = p.living else { return "planet ${p.planet.seed} without sea and climate, as in version 0.1" }
+    "planet ${p.planet.seed}, sea at ${l.sea_m} m${if l.warmer_c == 0.0 { "" } else { ", ${l.warmer_c} degrees warmer" }}"
+}
+
+/// A reason not to start, in words for the person.
+priv struct Refused { message: str }
+
+/// The saved world, or the one of the options if nothing is saved there. It
+/// never makes a new world over something that cannot be read.
+priv fn choose_world(s: Settings) -> bvoxel.world.Profile needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let saved = bvoxel.world.saved_profile(s.dir) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        bvoxel.store.Error.IdentityMismatch => fail Refused { message: "${s.dir} was made by another version of bvoxel. Nothing in it was changed. Open it with that version, or start another world: explore NEW_DIRECTORY" }
+        bvoxel.store.Error.Corrupt { file, at } => fail Refused { message: damaged(s.dir, "$file is damaged at byte $at") }
+        e => fail Refused { message: damaged(s.dir, "it cannot be read: $e") }
+    }
+    let p = saved ?? wanted(s)
+    if !p.valid() { fail Refused { message: "This planet cannot have such a sea or climate. Its ground is between ${-p.planet.highest_m().round().to_i64()} and ${p.planet.highest_m().round().to_i64()} m." } }
+    if saved.is_some() && conflict(s, p) {
+        fail Refused { message: "${s.dir} already has another world: ${about(p)}. Nothing in it was changed. Options for a new world need a new directory." }
+    }
+    p
+}
+
+priv fn damaged(dir: str, what: str) -> str {
+    "The world in $dir did not open, $what. Nothing was changed, and no new world was made over it. Copy the whole directory first. Then restore the file from a backup, or start another world: explore NEW_DIRECTORY"
+}
+
+test "options choose a new world but never change an old one" {
+    let .Some(s) = settings(["saves/x", "--seed", "7", "--sea", "-300"]) else { return assert false }
+    assert s.dir == "saves/x"
+    let p = wanted(s)
+    assert p.planet.seed == 7 && p.valid() && !conflict(s, p)
+    let usual = wanted(Settings { dir: "a" })
+    assert conflict(s, usual) && !conflict(Settings { dir: "a" }, p)
+    let old = wanted(Settings { dir: "a", no_sea: true })
+    assert old.living.is_none() && old.planet.snowy && conflict(s, old) && !conflict(Settings { dir: "a" }, old)
+    assert settings(["a", "b"]) is .None && settings(["--seed", "x"]) is .None && settings(["--what", "1"]) is .None
+}
+
+test "a damaged or foreign directory is refused in words and stays as it is" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = Settings { dir: "save" }
+        bvoxel.world.World.open("save", choose_world(s)?)?.close()
+        assert choose_world(s)? == wanted(s)
+        let path = "save/manifest-1.bvs"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[20] = bytes[20] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        let said = try {
+            let _ = choose_world(s)?
+            ""
+        } catch {
+            Refused { message } => message
+            _ => ?
+        }
+        assert said.contains("manifest-1.bvs") && said.contains("Nothing was changed")
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}

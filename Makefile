@@ -3,9 +3,9 @@ ARGS ?=
 APP = build/bvoxel.app/Contents
 SOURCES := $(shell find pkg apps vendor -name '*.blood')
 
-.PHONY: all check test demo flight explore web mac-app bundle icon
+.PHONY: all check test demo flight survey explore web mac-app bundle icon
 
-all: build/explore build/mine build/flight
+all: build/explore build/mine build/flight build/survey
 
 build/%: workspace.blood $(SOURCES)
 	mkdir -p build
@@ -19,12 +19,17 @@ check:
 test:
 	$(BLOOD) test pkg apps --release
 
-# A window on the planet. The holes are kept in saves/earth.
+# A window on the planet. The holes are kept in saves/living.
 explore: build/explore
 	./build/explore $(ARGS)
 
 flight: build/flight
 	./build/flight $(ARGS)
+
+# Checks the sea and the climate, and takes the pictures of the route.
+survey: build/survey
+	mkdir -p out
+	./build/survey out/survey $(ARGS)
 
 # Digs a mine, floods it, saves, opens it again. Pictures go to out/pictures.
 demo: build/mine

@@ -125,6 +125,22 @@ priv fn newest_valid(dir: str, generations: [u64], identity: [u8]) -> (Manifest,
     fail .Corrupt { file: file_name(.Manifest { generation: generations[generations.len() - 1] }), at: 0 }
 }
 
+/// The identity that a directory was made with, or none if nothing was saved
+/// there. Only reads, and fails if all that is left of it is damaged.
+pub fn identity(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return .None }
+    let generations = [generation for f in own_files(dir)? if f is .Manifest { generation }]
+    if generations.is_empty() { return .None }
+    generations.sort()
+    for i in 0..generations.len() {
+        let generation = generations[generations.len() - 1 - i]
+        if decode_manifest(std.sys.Fs.read(path_of(dir, .Manifest { generation }))?) is .Some(m) {
+            if m.generation == generation { return .Some(m.identity.clone()) }
+        }
+    }
+    fail .Corrupt { file: file_name(.Manifest { generation: generations[generations.len() - 1] }), at: 0 }
+}
+
 /// `identity` is the opaque world header. A second open of the same directory while a `Store` is live is not detected.
 pub fn open(dir: str, identity: [u8]) -> (Store, Loaded) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     make_dir(dir)?

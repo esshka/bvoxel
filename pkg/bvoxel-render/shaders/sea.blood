@@ -1,0 +1,162 @@
+/// A calm sea at one height. It has no mesh: where a ray comes from the air
+/// and crosses the height of the sea before it meets rock, there is water, if
+/// the sea can be there.
+namespace bvoxel.render
+
+// Wavelength in metres, and how far the waves tilt the surface.
+priv const SWELL: [[f32; 2]; 3] = [[1.1, 0.07], [6.3, 0.065], [47.0, 0.035]]
+
+/// Where a ray meets the sea.
+@derive(Copy) priv struct Crossing {
+    /// From the air into the water.
+    enters: bcompute.Flag
+    /// Metres along the ray.
+    distance: bcompute.F32
+    /// From the eye to the place.
+    delta: bcompute.Vec3
+    up: bcompute.Vec3
+    /// The way out for an eye in the water.
+    leaves: bcompute.F32
+}
+
+priv fn crossing_at(mut k: bcompute.Kernel, view_: bcompute.Read4, dir: bcompute.Vec3) -> Crossing {
+    let eye = row3(mut k, view_, EYE)
+    let eye_up = vertical(mut k, view_, eye)
+    let height = setting(mut k, view_, SEA, 0)
+    let radius = setting(mut k, view_, SEA, 1)
+    // Of the two solutions of the quadratic equation the one without a
+    // difference of large numbers.
+    let b = k.mul(k.dot(eye_up, dir), radius)
+    let double = gain(mut k, radius, 2.0)
+    let c = k.mul(height, k.sub(double, height))
+    let inside_ = k.sub(k.mul(b, b), c)
+    let zero = k.f(0.0)
+    let root = k.sqrt(k.clamp(inside_, 0.0, 3.0e38))
+    let sum = k.sub(root, b)
+    let down = k.greater(zero, b)
+    let real = k.greater(inside_, zero)
+    let over = k.greater(height, zero)
+    let enters = k.both(k.both(down, real), over)
+    // Every branch is computed, so a ray without a crossing must also have a
+    // number here that gives no infinity later.
+    let distance = k.choose(enters, k.div(c, larger(mut k, sum, k.f(0.001))), zero)
+    let below = gain(mut k, c, -1.0)
+    let leaves = k.div(below, larger(mut k, k.add(root, b), k.f(0.001)))
+    let delta = k.scale3(dir, distance)
+    let up = vertical(mut k, view_, k.add3(eye, delta))
+    Crossing { enters, distance, delta, up, leaves }
+}
+
+// What is left of each color after a way through the water.
+priv fn sea_clear(mut k: bcompute.Kernel, path: bcompute.F32) -> bcompute.Vec3 {
+    let channels: Vec<bcompute.F32> = []
+    for rate in [-0.24f32, -0.036, -0.027] { channels.push(k.exp(gain(mut k, path, rate))) }
+    k.vec3(channels[0], channels[1], channels[2])
+}
+
+priv fn sea_glow(mut k: bcompute.Kernel, view_: bcompute.Read4, up: bcompute.Vec3) -> bcompute.Vec3 {
+    let day = daylight(mut k, view_, up)
+    k.scale3(rgb(mut k, [0.006, 0.050, 0.105]), day)
+}
+
+// How fast value_noise changes along each axis, from one look at its cell.
+priv fn noise_slope(mut k: bcompute.Kernel, p: bcompute.Vec3) -> bcompute.Vec3 {
+    let low: Vec<bcompute.F32> = []
+    let high: Vec<bcompute.F32> = []
+    let blend: Vec<bcompute.F32> = []
+    let rise: Vec<bcompute.F32> = []
+    for axis in 0..3u32 {
+        let x = k.element(p, axis)
+        let cell = k.floor(x)
+        let t = k.sub(x, cell)
+        low.push(wrapped(mut k, cell))
+        high.push(wrapped(mut k, bias(mut k, cell, 1.0)))
+        blend.push(k.mul(k.mul(t, t), bias(mut k, gain(mut k, t, -2.0), 3.0)))
+        rise.push(gain(mut k, k.mul(t, inverse(mut k, t)), 6.0))
+    }
+    let values: Vec<bcompute.F32> = []
+    for corner in 0..8u64 {
+        let x = if corner % 2 == 0 { low[0] } else { high[0] }
+        let y = if corner / 2 % 2 == 0 { low[1] } else { high[1] }
+        let z = if corner / 4 == 0 { low[2] } else { high[2] }
+        values.push(hash(mut k, [x, y, z]))
+    }
+    // Along x first. Then the slope of x only needs the other two blends.
+    let (flat_, dx): (Vec<bcompute.F32>, Vec<bcompute.F32>) = ([], [])
+    for i in 0..4u64 {
+        let step = k.sub(values[2 * i + 1], values[2 * i])
+        flat_.push(k.add(values[2 * i], k.mul(step, blend[0])))
+        dx.push(step)
+    }
+    let near = lerp(mut k, flat_[0], flat_[1], blend[1])
+    let far = lerp(mut k, flat_[2], flat_[3], blend[1])
+    let slope_x = lerp(mut k, lerp(mut k, dx[0], dx[1], blend[1]), lerp(mut k, dx[2], dx[3], blend[1]), blend[2])
+    let slope_y = lerp(mut k, k.sub(flat_[1], flat_[0]), k.sub(flat_[3], flat_[2]), blend[2])
+    let slope_z = k.sub(far, near)
+    k.vec3(k.mul(slope_x, rise[0]), k.mul(slope_y, rise[1]), k.mul(slope_z, rise[2]))
+}
+
+priv fn waves(mut k: bcompute.Kernel, view_: bcompute.Read4, delta: bcompute.Vec3, distance: bcompute.F32, up: bcompute.Vec3) -> bcompute.Vec3 {
+    let eye = row3(mut k, view_, EYE)
+    let at = k.add3(eye, delta)
+    let footprint = k.mul(distance, setting(mut k, view_, CENTRE, 3))
+    let normal = up
+    for i in 0..SWELL.len() {
+        let scale = k.f(1.0 / SWELL[i][0])
+        let drift = row3(mut k, view_, SURF + i.to_u32())
+        let tilt = noise_slope(mut k, k.madd3(drift, at, scale))
+        let cells = k.mul(footprint, scale)
+        let visible = saturate(mut k, bias(mut k, gain(mut k, cells, -2.5), 1.25))
+        normal = k.madd3(normal, tilt, gain(mut k, visible, SWELL[i][1]))
+    }
+    unit(mut k, normal)
+}
+
+/// The surface of the sea from the air, over ground that is already lit.
+/// `path` is the way through the water to the ground, `deep` the height of
+/// the water over it.
+priv fn sea_color(mut k: bcompute.Kernel, view_: bcompute.Read4, c: Crossing, dir: bcompute.Vec3, ground: bcompute.Vec3,
+                  path: bcompute.F32, deep: bcompute.F32) -> bcompute.Vec3 {
+    let normal = waves(mut k, view_, c.delta, c.distance, c.up)
+    // The light came down through the water, too.
+    let clear = sea_clear(mut k, k.add(path, deep))
+    let through = k.mul3(ground, clear)
+    let lost = k.sub3(rgb(mut k, [1.0, 1.0, 1.0]), sea_clear(mut k, path))
+    let body = k.add3(through, k.mul3(sea_glow(mut k, view_, c.up), lost))
+    let facing = k.dot(dir, normal)
+    let edge = saturate(mut k, bias(mut k, facing, 1.0))
+    let two = k.mul(edge, edge)
+    let five = k.mul(k.mul(two, two), edge)
+    // A film of water does not shine.
+    let film = step_up(mut k, deep, 0.0, 0.25)
+    let fresnel = k.mul(bias(mut k, gain(mut k, five, 0.62), 0.022), film)
+    let mirrored = k.madd3(dir, normal, gain(mut k, facing, -2.0))
+    let day = daylight(mut k, view_, c.up)
+    // From space the sea still has the air of its own place over it.
+    let air = k.scale3(rgb(mut k, [0.36, 0.52, 0.78]), day)
+    let space = setting(mut k, view_, SUN, 3)
+    let reflected = mix(mut k, sky(mut k, view_, mirrored, false), air, space)
+    let glossy = mix(mut k, body, reflected, fresnel)
+    let sun = row3(mut k, view_, SUN)
+    let cosine = k.dot(mirrored, sun)
+    // Far away the waves are too small to see, and spread the light.
+    let cells = gain(mut k, k.mul(c.distance, setting(mut k, view_, CENTRE, 3)), 1.0 / 6.0)
+    let sharp = k.exp(gain(mut k, cells, -1.0))
+    let spark = k.add(k.mul(lobe(mut k, cosine, 420.0), sharp), gain(mut k, lobe(mut k, cosine, 28.0), 0.07))
+    let sparkle = k.mul(k.mul(spark, day), film)
+    k.madd3(glossy, rgb(mut k, [2.0, 1.75, 1.4]), sparkle)
+}
+
+/// What an eye in the water sees of something at the end of a path.
+priv fn submerged(mut k: bcompute.Kernel, view_: bcompute.Read4, color: bcompute.Vec3, path: bcompute.F32) -> bcompute.Vec3 {
+    let eye = row3(mut k, view_, EYE)
+    let up = vertical(mut k, view_, eye)
+    let clear = sea_clear(mut k, path)
+    let depth = gain(mut k, setting(mut k, view_, SEA, 0), 0.035)
+    let dim = k.exp(k.clamp(depth, -4.0, 0.0))
+    let glow = gain3(mut k, k.scale3(sea_glow(mut k, view_, up), dim), 1.6)
+    let lost = k.sub3(rgb(mut k, [1.0, 1.0, 1.0]), clear)
+    k.add3(k.mul3(color, clear), k.mul3(glow, lost))
+}
+
+priv fn gain3(mut k: bcompute.Kernel, v: bcompute.Vec3, factor: f32) -> bcompute.Vec3 { k.scale3(v, k.f(factor)) }

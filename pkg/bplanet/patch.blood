@@ -467,3 +467,45 @@ priv fn Patch.measure_slowly(mut p: Patch, mut b: Batch) requires b.count <= BAT
         b.distance[i] = distance
     }
 }
+
+/// Height of the ground over the radius in the direction of each point, the
+/// same bits as from height_m. Points near each other in the list should be
+/// near each other on the planet, and none may be near the centre.
+pub fn Planet.heights(p: Planet, points: [[f64; 3]]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(points.len())
+    let at = 0u64
+    while at < points.len() {
+        let end = std.num.min(at + GROUP, points.len())
+        let (lo, hi) = (points[at], points[at])
+        for i in at..end { for a in 0..3u64 {
+            lo[a] = std.f64.min(lo[a], points[i][a])
+            hi[a] = std.f64.max(hi[a], points[i][a])
+        } }
+        let patch = new_patch(p, lo, hi)
+        let b = new_batch()
+        for i in at..end {
+            for a in 0..3u64 { b.at[a][b.count] = points[i][a] }
+            b.count += 1
+            if b.count < BATCH && i + 1 < end { continue }
+            if patch.central { for k in 0..b.count { out.push(p.height_m(b.at[0][k], b.at[1][k], b.at[2][k])) } } else {
+                fill_lanes(mut b)
+                let radius: [f64; 64] = [0.0; 64]
+                let turn: [[f64; 64]; 3] = [[0.0; 64]; 3]
+                directions(b, mut radius, mut turn)
+                let height: [f64; 64] = [0.0; 64]
+                let weight = p.relief_m
+                for k in 0..CAVES {
+                    add_noise(mut patch, k, turn, b.count, weight, mut height)
+                    weight *= GAIN
+                }
+                for k in 0..b.count { out.push(height[k]) }
+            }
+            b.count = 0
+        }
+        at = end
+    }
+    out
+}
+
+/// Points that share the corners of the noise in heights.
+priv const GROUP: u64 = 256

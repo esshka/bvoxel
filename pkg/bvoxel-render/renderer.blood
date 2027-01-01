@@ -47,6 +47,8 @@ pub linear struct Renderer {
     priv scene_group: bgpu.BindGroup
     priv cubes: Cubes
     priv canvas: Canvas
+    /// Only for a planet with a climate.
+    priv ball: Option<Ball>
 }
 
 @derive(Copy) priv enum Pass { Sky, Terrain(bgpu_types.Face), Box, Droplet, Screen(bgpu_types.TextureFormat) }
@@ -130,16 +132,16 @@ priv fn smoothing(d: bgpu.Device, mut resources: bgpu.Scope, layout: bgpu.Pipeli
 }
 
 priv fn pipelines(d: bgpu.Device, mut resources: bgpu.Scope, scene: bgpu.BindGroupLayout, screen: bgpu.BindGroupLayout,
-                  format: bgpu_types.TextureFormat) -> Pipelines
+                  format: bgpu_types.TextureFormat, living: bool) -> Pipelines
     needs { bgpu.Gpu, std.Log } {
     let a = resources.keep(d.create_pipeline_layout(bind_group_layouts: [.Some(scene)]))
     let b = resources.keep(d.create_pipeline_layout(bind_group_layouts: [.Some(screen)]))
     Pipelines {
-        sky: pipeline(d, mut resources, a, .Sky, full_vertex(), sky_fragment()),
-        terrain: pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(), solid_fragment(.Outside, false)),
-        opened: [pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(), solid_fragment(.Outside, true)),
-                 pipeline(d, mut resources, a, .Terrain(.Front), terrain_vertex(), solid_fragment(.Inside, true))],
-        box: pipeline(d, mut resources, a, .Box, box_vertex(), solid_fragment(.Outside, false)),
+        sky: pipeline(d, mut resources, a, .Sky, full_vertex(), sky_fragment(living)),
+        terrain: pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(living), solid_fragment(.Outside, false, living)),
+        opened: [pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(living), solid_fragment(.Outside, true, living)),
+                 pipeline(d, mut resources, a, .Terrain(.Front), terrain_vertex(living), solid_fragment(.Inside, true, living))],
+        box: pipeline(d, mut resources, a, .Box, box_vertex(living), solid_fragment(.Outside, false, living)),
         droplet: pipeline(d, mut resources, a, .Droplet, droplet_vertex(), droplet_fragment()),
         smooth: [smoothing(d, mut resources, b, .Coarse), smoothing(d, mut resources, b, .Fine)],
         composite: pipeline(d, mut resources, b, .Screen(format), full_vertex(), composite_fragment()),
@@ -168,29 +170,32 @@ priv fn make_canvas(d: bgpu.Device, view_: bgpu.Buffer, nearest: bgpu.Sampler, s
     Canvas { resources: move resources, width, height, targets: t, water_group, half_group }
 }
 
-priv fn build(d: bgpu.Device, move resources: bgpu.Scope, width: u32, height: u32, format: bgpu_types.TextureFormat) -> Renderer
+priv fn build(d: bgpu.Device, move resources: bgpu.Scope, width: u32, height: u32, format: bgpu_types.TextureFormat, globe: Option<view Globe>) -> Renderer
     needs { bgpu.Gpu, std.Log } {
     let view_ = resources.keep(d.create_buffer(size: UNIFORMS.to_u64() * 16,
         usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST))
     let nearest = resources.keep(d.create_sampler())
-    let scene = resources.keep(d.create_bind_group_layout(entries: [uniform_entry()]))
+    let ball: Option<Ball> = if globe is .Some(g) { .Some(open_ball(d, mut resources, g)) } else { .None }
+    let scene = resources.keep(d.create_bind_group_layout(entries: if ball.is_some() { ball_entries() } else { [uniform_entry()] }))
     let screen = resources.keep(d.create_bind_group_layout(entries: screen_entries()))
-    let scene_group = resources.keep(d.create_bind_group(layout: scene, entries: [uniform_binding(view_)]))
-    let all = pipelines(d, mut resources, scene, screen, format)
+    let scene_group = resources.keep(d.create_bind_group(layout: scene, entries: if ball is .Some(b) { ball_bindings(view_, b) } else { [uniform_binding(view_)] }))
+    let all = pipelines(d, mut resources, scene, screen, format, ball.is_some())
     let cubes = open_cubes(d, mut resources)
     let canvas = make_canvas(d, view_, nearest, screen, width, height)
     Renderer { device: d.share(), resources: move resources, format, pipelines: all, view_, nearest, screen, scene_group, cubes: move cubes,
-               canvas: move canvas }
+               canvas: move canvas, ball }
 }
 
 /// The device features that open needs.
 pub fn required() -> bgpu_types.Features { bgpu_types.Features.INDIRECT_FIRST_INSTANCE }
 
-/// `format` is the one of the surface, an 8-bit sRGB format.
-pub fn Renderer.open(d: bgpu.Device, width: u32, height: u32, format: bgpu_types.TextureFormat = .Rgba8UnormSrgb) -> Renderer
+/// `format` is the one of the surface, an 8-bit sRGB format. Without a globe
+/// the planet has no sea, and its color is the one of the rock.
+pub fn Renderer.open(d: bgpu.Device, width: u32, height: u32, format: bgpu_types.TextureFormat = .Rgba8UnormSrgb,
+                         globe: Option<view Globe> = .None) -> Renderer
     needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
     let errors = d.push_error_scope(.Validation)
-    let r = build(d, bgpu.Scope.new(), width, height, format)
+    let r = build(d, bgpu.Scope.new(), width, height, format, globe)
     if errors.pop(d) is .Some(e) {
         r.close()
         fail e
@@ -218,7 +223,7 @@ pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { bgpu.Gp
 
 /// Add a cube, or replace its mesh.
 pub fn Renderer.put(mut r: Renderer, n: bvoxel.Node, m: bvoxel.Mesh) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
-    put_cube(mut r.cubes, r.device, n, m)?
+    put_cube(mut r.cubes, r.device, n, m, if r.ball is .Some(b) { .Some(b.radius_m) } else { .None })?
 }
 
 pub fn Renderer.drop(mut r: Renderer, n: bvoxel.Node) { drop_cube(mut r.cubes, n) }
@@ -288,7 +293,7 @@ pub fn Renderer.show(mut r: Renderer, target: bgpu.TextureView, camera: Camera, 
     let c = r.canvas.targets
     let (w, h) = (r.canvas.width, r.canvas.height)
     let l = lens(camera, w, h)
-    d.write_buffer(r.view_, 0, bgpu.bytes_of(uniforms(l, camera, scene, props, w, h)))
+    d.write_buffer(r.view_, 0, bgpu.bytes_of(uniforms(l, camera, scene, props, r.ball, w, h)))
     let count = choose_cubes(r.cubes, d, l.anchor, view_planes(l.right, l.up, l.forward, l.sx, l.sy))
     let frame = bgpu.Scope.new()
     defer frame.close(d)
@@ -297,7 +302,7 @@ pub fn Renderer.show(mut r: Renderer, target: bgpu.TextureView, camera: Camera, 
     if props is .Some(p) {
         water = p.water
         if !p.boxes.is_empty() {
-            crates = .Some(frame.keep(d.create_buffer_init(contents: bgpu.bytes_of(box_vertices(placed(l.anchor, p))), usage: bgpu_types.BufferUsages.VERTEX)))
+            crates = .Some(frame.keep(d.create_buffer_init(contents: bgpu.bytes_of(box_vertices(placed(l.anchor, p), p.in_sea)), usage: bgpu_types.BufferUsages.VERTEX)))
         }
     }
     let e = d.create_command_encoder()
