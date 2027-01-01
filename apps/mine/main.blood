@@ -45,7 +45,8 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
     d.keep_errors()
     let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?
     defer bvoxel.render.Renderer.close(move r)
-    let v = bvoxel.world.View.new()
+    let start = frame.to_planet(0.0, 9000000.0, 0.0)
+    let v = bvoxel.world.View.new(bplanet.Terrain.new(EARTH), bvoxel.world.Lens { eye: start, height_px: HEIGHT.to_f64(), fov_y: 0.9 })
 
     let before = first_visit(d, mode, mut r, mut v, frame, all, dir, out)?
     second_visit(d, mode, mut r, mut v, frame, all, dir, out, before)?
@@ -61,7 +62,10 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
     say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: true }, [], .None, 0, out)?)?
     say(take(mut r, mut v, w.terrain(), frame, Shot { name: "2-flight", eye: [-900.0, 420.0, 1400.0], target: [0.0, 0.0, 0.0], near: 1.0 }, [], .None, 0, out)?)?
 
-    for i in 0..2u64 { v.invalidate(w.dig(all[i])?) }
+    for i in 0..2u64 {
+        let change = w.dig(all[i])?
+        v.invalidate(w.terrain(), change)
+    }
     check(w.terrain().regions().len() == 8, "the gallery changed 8 regions")?
     let clock = std.time.Timer.start()
     let s = start(d, mode, w, frame)?
@@ -80,7 +84,7 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
     let change = w.dig(all[2])?
     let saved = clock.elapsed_ms()
     s.publish(w, change)?
-    v.invalidate(change)
+    v.invalidate(w.terrain(), change)
     say("live dig: saved and cut in $saved ms, colliders and water field in ${clock.elapsed_ms() - saved} ms")?
     s.run(45)?
     say(take(mut r, mut v, w.terrain(), frame, section("5-breakthrough"), s.boxes()?, .Some(drops), count, out)?)?
@@ -92,7 +96,8 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
     say(take(mut r, mut v, w.terrain(), frame, section("6-flooded"), s.boxes()?, .Some(drops), count, out)?)?
 
     w.checkpoint()?
-    v.invalidate(w.dig(all[3])?)
+    let last = w.dig(all[3])?
+    v.invalidate(w.terrain(), last)
     digest(w.terrain(), all)
 }
 

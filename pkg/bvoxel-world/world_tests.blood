@@ -57,19 +57,23 @@ test "a mine across regions is the same after each way to open it again" {
 priv fn closed(v: View) -> bool {
     let ids: Map<bvoxel.Point, i64> = Map.new()
     let sums: Map<bvoxel.Point, i64> = Map.new()
-    for p in v.pieces() {
-        let .Some(m) = v.meshes.get_view(p) else { return false }
+    let pieces = v.tree.pieces()
+    if pieces.len() != v.shells.len() { return false }
+    for p in pieces {
+        let .Some(shell) = v.shells.get_view(p.node) else { return false }
+        if shell.seams != p.seams { return false }
         let lo = p.node.samples().lo.scale(bvoxel.UNIT.to_i64())
         let own: Vec<i64> = []
-        for q in m.vertices {
+        for q in shell.mesh.vertices {
             let at = lo.add(bvoxel.Point.new(q.at[0].to_i64(), q.at[1].to_i64(), q.at[2].to_i64()).scale(1i64 << p.node.level.to_i64()))
             let next = ids.len().to_i64()
             let slot = ids.ensure(at, next)
             own.push(ids.values_view()[slot])
         }
-        for t in 0..m.indices.len() / 3 {
+        let m = shell.mesh.indices.view_of()
+        for t in 0..m.len() / 3 {
             for e in 0..3u64 {
-                let (a, b) = (own[m.indices[3 * t + e].to_u64()], own[m.indices[3 * t + (e + 1) % 3].to_u64()])
+                let (a, b) = (own[m[3 * t + e].to_u64()], own[m[3 * t + (e + 1) % 3].to_u64()])
                 let slot = sums.ensure(bvoxel.Point.new(std.num.min(a, b), std.num.max(a, b), 0), 0)
                 sums.with_value_mut(slot) { mut s => s += (if a < b { 1i64 } else if a > b { -1i64 } else { 0i64 }) }
             }
@@ -79,32 +83,45 @@ priv fn closed(v: View) -> bool {
     !sums.is_empty()
 }
 
-test "the whole planet stays closed while the camera moves and a shaft opens" {
+// Each mesh is what the rock of today gives, also where the cache was used.
+priv fn current(v: View, t: bplanet.Terrain) -> bool needs { std.tasks.Tasks } {
+    let pieces = v.tree.pieces()
+    let fresh = std.tasks.par_map_dynamic(pieces, 4, { p => build(t, p) })
+    for i in 0..pieces.len() {
+        let .Some(shell) = v.shells.get_view(pieces[i].node) else { return false }
+        if shell.mesh.indices != fresh[i].indices || shell.mesh.vertices.len() != fresh[i].vertices.len() { return false }
+        for k in 0..fresh[i].vertices.len() { if shell.mesh.vertices[k].at != fresh[i].vertices[k].at { return false } }
+    }
+    true
+}
+
+test "the whole planet stays closed in every frame of a flight with digs" {
     provide { std.tasks.PoolTasks } {
         let planet = bplanet.Planet { seed: 5, radius_m: 60.0, relief_m: 5.0 }
         let t = bplanet.Terrain.new(planet)
-        let v = View.new()
         let lens = Lens { eye: [68.0, 3.0, 2.0], height_px: 500.0, fov_y: 1.0, full_m: 7.0 }
-        assert v.update(t, lens) > 100
-        let levels: Set<u32> = Set.new()
-        for p in v.pieces() { let _ = levels.insert(p.node.level) }
-        assert levels.len() >= 4
-        assert closed(v)
-        assert v.update(t, lens) == 0
-
-        let d = bvoxel.Dig { from: bvoxel.Point.new(70000, 2000, 1000), to: bvoxel.Point.new(48000, -3000, 4000), radius: 1900 }
-        let _ = t.dig(d)
-        v.invalidate(Change { revision: 1, box: d.reach() })
-        let rebuilt = v.update(t, lens)
-        assert rebuilt > 0 && rebuilt < v.pieces().len()
-        assert closed(v)
-        // The cache holds what a view from scratch would build.
-        let fresh = View.new()
-        for eye in [[68.0f64, 3.0, 2.0], [0.0, -400.0, 100.0], [66.0, 4.0, 0.0]] {
-            let _ = v.update(t, Lens { eye, ..lens })
+        let v = View.new(t, lens)
+        let waited = false
+        // A small budget, so most frames end with work left.
+        for i in 0..36u32 {
+            let a = 0.09 * i.to_f64()
+            let far = if i < 30 { 68.0 + 0.4 * i.to_f64() } else { 300.0f64 }
+            let eye: [f64; 3] = [far * a.cos(), far * a.sin(), 2.0]
+            if i % 9 == 4 {
+                let p = bvoxel.Point.new((66000.0 * a.cos()).to_i64(), (66000.0 * a.sin()).to_i64(), 1000)
+                let d = bvoxel.Dig { from: p, to: bvoxel.Point.new(p.x / 2, p.y / 2, -2000), radius: 1900 }
+                let _ = t.dig(d)
+                v.invalidate(t, Change { revision: 1, box: d.reach() })
+            }
+            if v.update(t, Lens { eye, ..lens }, 40).waiting > 0 { waited = true }
             assert closed(v)
         }
-        let _ = fresh.update(t, Lens { eye: [66.0, 4.0, 0.0], ..lens })
-        assert closed(fresh)
+        assert waited && current(v, t)
+        let _ = v.finish(t, lens)
+        assert closed(v) && current(v, t)
+        assert v.update(t, lens, 1000000).built == 0
+        let levels: Set<u32> = Set.new()
+        for p in v.tree.pieces() { let _ = levels.insert(p.node.level) }
+        assert levels.len() >= 4
     }
 }

@@ -31,7 +31,7 @@ priv fn take(mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View, t: bplanet
     let camera = bvoxel.render.Camera { eye: shot.eye, target: shot.target, up: shot.up, near: shot.near }
     let clock = std.time.Timer.start()
     let eye = f.to_planet(shot.eye[0].to_f64(), shot.eye[1].to_f64(), shot.eye[2].to_f64())
-    let built = v.update(t, bvoxel.world.Lens { eye, height_px: HEIGHT.to_f64(), fov_y: camera.fov_y.to_f64() })
+    let built = v.finish(t, bvoxel.world.Lens { eye, height_px: HEIGHT.to_f64(), fov_y: camera.fov_y.to_f64() })
     let ms = clock.elapsed_ms()
     let (vertices, all) = v.triangles(f)
     let indices = if shot.cut is .Some(z) { cut_away(vertices, all, z) } else { all }
@@ -47,5 +47,5 @@ priv fn take(mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View, t: bplanet
     }
     let image = r.draw(camera, scene, boxes, drops)?
     std.sys.Fs.write(std.path.join(dir, "${shot.name}.png"), bvoxel.render.png(WIDTH, HEIGHT, image))?
-    "${shot.name}: ${v.pieces().len()} cubes, $built built in $ms ms, ${indices.len() / 3} triangles"
+    "${shot.name}: ${v.cubes()} cubes, $built built in $ms ms, ${indices.len() / 3} triangles"
 }

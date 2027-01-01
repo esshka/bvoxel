@@ -70,10 +70,18 @@ pub fn Terrain.brick(t: Terrain, brick: bvoxel.Point) -> Vec<u32> {
     out
 }
 
-/// Limits of the surface test for one cube of the view.
-pub fn Terrain.has_surface(t: Terrain, n: bvoxel.Node) -> bool {
+// Smooth ground between two lattice points is off by about this much of a
+// cell. An edit can hide a hole as wide as the cell.
+priv const SMOOTH: f64 = 0.15
+// Far caves are out of sight, but their mesh must still close.
+priv const BURIED: f64 = 0.01
+
+/// For the choice of detail in the view.
+pub fn Terrain.judge(t: Terrain, n: bvoxel.Node) -> bvoxel.Verdict {
     let box = n.samples()
-    t.planet.bounds(box).surface() || t.edited(box)
+    if t.edited(box) { return bvoxel.Verdict { surface: true, error_m: n.cell_m() } }
+    let s = t.planet.survey(box)
+    bvoxel.Verdict { surface: s.bounds.surface(), error_m: n.cell_m() * (if s.buried { BURIED } else { SMOOTH }) }
 }
 
 /// Apply one dig to all regions it crosses. Returns the regions it changed.

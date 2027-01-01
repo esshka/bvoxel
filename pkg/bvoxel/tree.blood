@@ -1,0 +1,253 @@
+/// The cubes to draw, kept from frame to frame. Every cube knows how far the
+/// eye must travel before its choice can change, so a frame only looks at the
+/// ones that are due.
+namespace bvoxel
+
+/// Where the eye is, and how it sees. `zoom` is the size in pixels of 1 m at
+/// 1 m. Cubes nearer than full_m always get full detail.
+@derive(Copy) pub struct Eye {
+    pub at: [f64; 3]
+    pub zoom: f64
+    pub full_m: f64
+}
+
+/// What the rock says about a cube. `surface` must be true whenever the cube,
+/// with its faces, can hold a surface. A wrong false makes a hole.
+@derive(Copy) pub struct Verdict {
+    pub surface: bool
+    pub error_m: f64
+}
+
+// Split above 2 pixels of error, merge below 1. The gap is the hysteresis.
+priv const SPLIT_PX: f64 = 2.0
+priv const MERGE_PX: f64 = 1.0
+// A choice may come late by this part of its distance.
+priv const SLACK: f64 = 0.01
+
+@derive(Copy, Eq) priv enum State { Leaf, Split, Empty }
+
+@derive(Copy) priv struct Cell {
+    state: State
+    error_m: f64
+    /// The travel at which to look again. Other entries of the queue are stale.
+    due: u64 = 0
+    queued: bool = false
+}
+
+@derive(Copy, Eq, Ord) priv struct Entry { rank: u64, node: Node }
+
+pub struct Tree {
+    priv cells: Map<Node, Cell>
+    priv roots: Vec<Node>
+    priv eye: Eye
+    /// Length of the path of the eye, in micrometres.
+    priv travel: u64 = 0
+    priv watch: std.BinaryHeap<Entry>
+    priv ready: std.BinaryHeap<Entry>
+    priv touched: Set<Node>
+}
+
+pub fn Tree.new(roots: [Node], eye: Eye, judge: (Node) -> Verdict) -> Tree {
+    let t = Tree { cells: Map.new(), roots: roots.to_vec(), eye, watch: std.BinaryHeap.new(), ready: std.BinaryHeap.new(), touched: Set.new() }
+    for n in roots { t.add(n, judge(n)) }
+    t
+}
+
+priv fn Tree.state(t: Tree, n: Node) -> Option<State> {
+    let .Some(c) = t.cells.get_view(n) else { return .None }
+    .Some(c.state)
+}
+
+priv fn Tree.set(mut t: Tree, n: Node, c: Cell) { t.cells.insert(n, c) }
+
+priv fn Tree.add(mut t: Tree, n: Node, v: Verdict) {
+    t.set(n, Cell { state: if v.surface { .Leaf } else { .Empty }, error_m: v.error_m })
+    if v.surface {
+        let _ = t.touched.insert(n)
+        t.arm(n)
+    }
+}
+
+priv fn split_m(c: Cell, e: Eye) -> f64 { std.f64.max(e.full_m, c.error_m * e.zoom / SPLIT_PX) }
+priv fn merge_m(c: Cell, e: Eye) -> f64 { std.f64.max(1.25 * e.full_m, c.error_m * e.zoom / MERGE_PX) }
+
+/// How far past its limit a cube is, as a ratio. Above 1 it must change.
+priv fn pressure(c: Cell, n: Node, e: Eye) -> f64 {
+    let d = std.f64.max(n.distance_m(e.at), 0.001)
+    match c.state {
+        .Leaf => if n.level == 0 { 0.0 } else { split_m(c, e) / d }
+        .Split => d / merge_m(c, e)
+        .Empty => 0.0
+    }
+}
+
+// Queue a cube for a change now, or for the travel that could bring one.
+priv fn Tree.arm(mut t: Tree, n: Node) {
+    let .Some(c) = t.cells.lookup(n) else { return }
+    if c.queued || c.state is .Empty || (c.state is .Leaf && n.level == 0) { return }
+    let p = pressure(c, n, t.eye)
+    if p > 1.0 {
+        t.set(n, Cell { queued: true, ..c })
+        t.ready.push(Entry { rank: (1024.0 * std.f64.min(p, 1.0e12)).to_u64(), node: n })
+        return
+    }
+    let limit = if c.state is .Leaf { split_m(c, t.eye) } else { merge_m(c, t.eye) }
+    let margin = std.f64.max((n.distance_m(t.eye.at) - limit).abs(), SLACK * limit)
+    let due = t.travel + (margin * 1000000.0).to_u64()
+    t.set(n, Cell { due, ..c })
+    t.watch.push(Entry { rank: std.u64.MAX - due, node: n })
+}
+
+// The leaf which covers the place of n, if that is coarser than n.
+priv fn Tree.coarser(t: Tree, n: Node) -> Option<Node> {
+    let a = n
+    let top = t.roots[0].level
+    while a.level < top {
+        if t.cells.contains(a) { break }
+        a = a.parent()
+    }
+    if a.level > n.level && t.state(a) is .Some(.Leaf) { .Some(a) } else { .None }
+}
+
+// Whether the neighbour across a face has cubes two levels finer there.
+priv fn Tree.much_finer(t: Tree, n: Node, face: u32) -> bool {
+    let m = n.neighbour(face)
+    if !(t.state(m) is .Some(.Split)) { return false }
+    for i in 0..8u32 {
+        // The children at the face that looks back at n.
+        if (i >> (face / 2)) & 1 == face % 2 { continue }
+        if t.state(m.child(i)) is .Some(.Split) { return true }
+    }
+    false
+}
+
+priv fn Tree.touch_sides(mut t: Tree, n: Node) {
+    for face in 0..FACES {
+        let m = n.neighbour(face)
+        if t.state(m) is .Some(.Leaf) { let _ = t.touched.insert(m) }
+    }
+}
+
+// Faces of neighbours may differ by one level only, so coarser ones go first.
+priv fn Tree.split(mut t: Tree, n: Node, judge: (Node) -> Verdict) {
+    for face in 0..FACES {
+        while t.coarser(n.neighbour(face)) is .Some(a) { t.split(a, judge) }
+    }
+    let .Some(c) = t.cells.lookup(n) else { return }
+    t.set(n, Cell { state: .Split, queued: false, ..c })
+    let _ = t.touched.insert(n)
+    t.touch_sides(n)
+    for i in 0..8u32 { t.add(n.child(i), judge(n.child(i))) }
+    t.arm(n)
+}
+
+// False if a child is split, or if a neighbour is too fine for it. Then the
+// merge that removes the obstacle arms this cube again.
+priv fn Tree.merge(mut t: Tree, n: Node) -> bool {
+    for i in 0..8u32 { if t.state(n.child(i)) is .Some(.Split) { return false } }
+    for face in 0..FACES { if t.much_finer(n, face) { return false } }
+    let .Some(c) = t.cells.lookup(n) else { return false }
+    for i in 0..8u32 {
+        let _ = t.cells.remove(n.child(i))
+        let _ = t.touched.insert(n.child(i))
+    }
+    t.set(n, Cell { state: .Leaf, queued: false, ..c })
+    let _ = t.touched.insert(n)
+    t.touch_sides(n)
+    t.arm(n)
+    let up = n.parent()
+    t.arm(up)
+    for face in 0..FACES { t.arm(up.neighbour(face)) }
+    true
+}
+
+/// Follow the eye. Stops early after about `budget` changed cubes, with the
+/// most visible changes done first. The set is complete and balanced after
+/// every call.
+pub fn Tree.follow(mut t: Tree, eye: Eye, budget: u64, judge: (Node) -> Verdict) {
+    let d: [f64; 3] = [eye.at[0] - t.eye.at[0], eye.at[1] - t.eye.at[1], eye.at[2] - t.eye.at[2]]
+    t.travel += ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * 1000000.0).ceil().to_u64()
+    let same = eye.zoom == t.eye.zoom && eye.full_m == t.eye.full_m
+    t.eye = eye
+    if !same { for n in t.cells.keys() { t.arm(n) } }
+    loop {
+        let .Some(top) = t.watch.peek_cloned() else { break }
+        let due = std.u64.MAX - top.rank
+        if due > t.travel { break }
+        let _ = t.watch.pop()
+        if t.cells.lookup(top.node) is .Some(c) { if c.due == due { t.arm(top.node) } }
+    }
+    while t.touched.len() < budget {
+        let .Some(top) = t.ready.pop() else { break }
+        let n = top.node
+        let .Some(c) = t.cells.lookup(n) else { continue }
+        if !c.queued { continue }
+        t.set(n, Cell { queued: false, ..c })
+        if pressure(c, n, t.eye) <= 1.0 { t.arm(n) } else if c.state is .Leaf { t.split(n, judge) } else { let _ = t.merge(n) }
+    }
+}
+
+/// How many cubes wait for a change because of the budget.
+pub fn Tree.waiting(t: Tree) -> u64 { t.ready.len() }
+
+/// Judge again every cube that touches the box, after an edit. Returns the
+/// cubes to draw whose rock changed.
+pub fn Tree.edited(mut t: Tree, box: Box, judge: (Node) -> Verdict) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let open = t.roots.clone()
+    while !open.is_empty() {
+        let n = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        if !n.samples().grow(1i64 << n.level.to_i64()).touches(box) { continue }
+        let .Some(c) = t.cells.lookup(n) else { continue }
+        if c.state is .Split { for i in 0..8u32 { open.push(n.child(i)) } }
+        let v = judge(n)
+        let state = if c.state is .Empty && v.surface { State.Leaf } else { c.state }
+        t.set(n, Cell { state, error_m: v.error_m, ..c })
+        if state is .Leaf {
+            let _ = t.touched.insert(n)
+            out.push(n)
+        }
+        if c.state is .Empty && state is .Leaf { t.settle(n, judge) }
+        t.arm(n)
+    }
+    out
+}
+
+// An edit can put a surface into an empty cube beside much finer or coarser ones.
+priv fn Tree.settle(mut t: Tree, n: Node, judge: (Node) -> Verdict) {
+    if !(t.state(n) is .Some(.Leaf)) { return }
+    for face in 0..FACES {
+        while t.coarser(n.neighbour(face).parent()) is .Some(a) { t.split(a, judge) }
+    }
+    let fine = false
+    for face in 0..FACES { if t.much_finer(n, face) { fine = true } }
+    if fine {
+        t.split(n, judge)
+        for i in 0..8u32 { t.settle(n.child(i), judge) }
+    }
+}
+
+priv fn Tree.piece(t: Tree, n: Node) -> Piece {
+    let seams = 0u32
+    for face in 0..FACES { if t.state(n.neighbour(face)) is .Some(.Split) { seams |= 1u32 << face } }
+    Piece { node: n, seams: seams.to_u8() }
+}
+
+/// What changed since the last call: cubes to draw with their seams, and
+/// cubes that are gone.
+pub fn Tree.take_changes(mut t: Tree) -> (Vec<Piece>, Vec<Node>) {
+    let drawn: Vec<Piece> = []
+    let gone: Vec<Node> = []
+    for n in t.touched.items_view() {
+        if t.state(n) is .Some(.Leaf) { drawn.push(t.piece(n)) } else { gone.push(n) }
+    }
+    t.touched.clear()
+    (drawn, gone)
+}
+
+pub fn Tree.pieces(t: Tree) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for n in t.cells.keys_view() { if t.state(n) is .Some(.Leaf) { out.push(t.piece(n)) } }
+    out
+}

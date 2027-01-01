@@ -102,13 +102,12 @@ pub fn Planet.material(p: Planet, s: bvoxel.Point, slack_m: f64 = 0.0) -> u16 {
 
 // Limits of the distance to the ground alone, in metres, from the value in the
 // middle and the steepest slope.
-priv fn Planet.ground_limits(p: Planet, x: f64, y: f64, z: f64, reach: f64) -> (f64, f64) {
-    let r = (x * x + y * y + z * z).sqrt()
+priv fn Planet.ground_limits(p: Planet, r: f64, ground: f64, reach: f64) -> (f64, f64) {
     let least = r - reach
     let highest = p.highest_m()
     let low = least - p.radius_m - highest
     let high = r + reach - p.radius_m + highest
-    if least <= 0.5 * p.radius_m || low >= CAVE_WIDTH || high <= -CAVE_DEPTH - CAVE_WIDTH { return (low, high) }
+    if least <= 0.5 * p.radius_m { return (low, high) }
     // A move of reach turns the direction by at most 2 * reach / least.
     let turn = 2.0 * reach / least
     let change = 0.0f64
@@ -119,33 +118,31 @@ priv fn Planet.ground_limits(p: Planet, x: f64, y: f64, z: f64, reach: f64) -> (
         weight *= GAIN
         scale *= 2.0
     }
-    let middle = r - p.radius_m - p.height_m(x, y, z)
-    (std.f64.max(low, middle - reach - change), std.f64.min(high, middle + reach + change))
+    (std.f64.max(low, ground - reach - change), std.f64.min(high, ground + reach + change))
 }
 
-priv fn middle(box: bvoxel.Box) -> (f64, f64, f64, f64) {
+/// What can be known about a box without all its samples.
+@derive(Copy) pub struct Survey {
+    /// Limits for every sample, the faces included. Never from the corners,
+    /// which cannot see a cave between them.
+    pub bounds: bvoxel.Bounds
+    /// Under the ground, judged from the middle. Good to choose detail only.
+    pub buried: bool
+}
+
+pub fn Planet.survey(p: Planet, box: bvoxel.Box) -> Survey {
     let (ax, ay, az) = metres(box.lo)
     let (bx, by, bz) = metres(box.hi)
     let (x, y, z) = (0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
-    (x, y, z, ((bx - x) * (bx - x) + (by - y) * (by - y) + (bz - z) * (bz - z)).sqrt())
-}
-
-/// Whether the box is under the ground, judged from its middle. Good enough to
-/// choose detail. Proofs about samples need bounds.
-pub fn Planet.buries(p: Planet, box: bvoxel.Box) -> bool {
-    let (x, y, z, reach) = middle(box)
-    (x * x + y * y + z * z).sqrt() - p.radius_m - p.height_m(x, y, z) < -1.2 * reach
-}
-
-/// Limits for every sample of the box, its faces included. Never from the
-/// corners, which cannot see a cave between them.
-pub fn Planet.bounds(p: Planet, box: bvoxel.Box) -> bvoxel.Bounds {
-    let (x, y, z, reach) = middle(box)
-    let (low, high) = p.ground_limits(x, y, z, reach)
+    let reach = ((bx - x) * (bx - x) + (by - y) * (by - y) + (bz - z) * (bz - z)).sqrt()
+    let r = (x * x + y * y + z * z).sqrt()
+    let ground = r - p.radius_m - p.height_m(x, y, z)
+    let (low, high) = p.ground_limits(r, ground, reach)
     let cave = CAVE_WIDTH
     if high > -CAVE_DEPTH - CAVE_WIDTH && low < CAVE_WIDTH {
         cave = std.f64.min(cave, p.cave_m(x, y, z) + CAVE_STEEP * 1.415 * SLOPE * reach / CAVE_SCALE)
     }
     // One quantum for the rounding.
-    bvoxel.Bounds { lo: quanta(low) - 1, hi: quanta(hollow(high, cave)) + 1 }
+    let bounds = bvoxel.Bounds { lo: quanta(low) - 1, hi: quanta(hollow(high, cave)) + 1 }
+    Survey { bounds, buried: ground < -1.2 * reach }
 }

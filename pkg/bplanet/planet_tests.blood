@@ -13,7 +13,7 @@ test "bounds hold for every sample of cubes at all depths and levels" {
             let level = (mix(5, i) % 9).to_u32()
             let at = bvoxel.Point.new((x * f).to_i64(), (y * f).to_i64(), (z * f).to_i64()).div_floor(8i64 << level.to_i64())
             let box = bvoxel.Node { level, at }.samples()
-            let b = p.bounds(box)
+            let b = p.survey(box).bounds
             if !b.surface() { useful += 1 }
             let side = 8i64 << level.to_i64()
             for k in 0..40u64 {

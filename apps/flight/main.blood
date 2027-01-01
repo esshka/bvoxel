@@ -1,0 +1,57 @@
+/// Times View.update, without a GPU, along four fixed camera paths at 60 FPS.
+namespace flight
+
+priv const FRAMES: u32 = 240
+priv const BUDGET: u64 = 96
+
+priv fn eye(path: u32, i: u32) -> [f64; 3] {
+    let t = i.to_f64() / 60.0
+    match path {
+        0 => [0.0, 1.8, 0.0]
+        1 => [5.0 * t, 1.8, 0.0]
+        2 => [300.0 * t, 250.0, 0.0]
+        // Falls from 4,000 km to 2 m, always by the same part of the height.
+        _ => [0.0, 2.0 + 4000000.0 * std.f64.exp(-15.0 * t / 4.0), 0.0]
+    }
+}
+
+priv fn ms(all: [u64], part: u64) -> f64 { (all[(all.len() - 1) * part / 100] / 1000).to_f64() / 1000.0 }
+
+priv fn fly(t: bplanet.Terrain, f: bvoxel.physics.Frame, path: u32, name: str)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let v = bvoxel.world.View.new(t, look(f, path, 0))
+    let clock = std.time.Timer.start()
+    let loaded = v.finish(t, look(f, path, 0))
+    let load = clock.elapsed_ms()
+    let times: Vec<u64> = []
+    let built = 0u64
+    let most = 0u64
+    for i in 1..FRAMES {
+        clock = std.time.Timer.start()
+        let p = v.update(t, look(f, path, i), BUDGET)
+        times.push(clock.elapsed_ns())
+        built += p.built
+        most = std.num.max(most, p.waiting)
+    }
+    times.sort()
+    let late = v.finish(t, look(f, path, FRAMES - 1))
+    std.sys.Stdio.write_out("$name: load $loaded in $load ms, frame p50 ${ms(times, 50)} p95 ${ms(times, 95)} p99 ${ms(times, 99)} max ${ms(times, 100)} ms, $built built, queue at most $most, $late late at the end, ${v.cubes()} cubes\n")?
+}
+
+priv fn look(f: bvoxel.physics.Frame, path: u32, i: u32) -> bvoxel.world.Lens {
+    let at = eye(path, i)
+    bvoxel.world.Lens { eye: f.to_planet(at[0], at[1], at[2]), height_px: 1080.0, fov_y: 0.9 }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let planet = bplanet.Planet { seed: 20270101 }
+        let t = bplanet.Terrain.new(planet)
+        let (x, y, z) = (6340103.4f64, -768.0f64, -640000.7f64)
+        let r = (x * x + y * y + z * z).sqrt()
+        let up = (planet.radius_m + planet.height_m(x, y, z)) / r
+        let f = bvoxel.physics.Frame.at([x * up, y * up, z * up])
+        let names = ["stand", "walk 5 m/s", "fly 300 m/s", "fall from orbit"]
+        for path in 0..4u32 { fly(t, f, path, names[path.to_u64()])? }
+    }
+}

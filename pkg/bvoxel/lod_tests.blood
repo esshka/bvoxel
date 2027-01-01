@@ -14,43 +14,64 @@ priv fn shell(n: Node) -> bool {
     least.sqrt() <= 160.0 && most.sqrt() >= 160.0
 }
 
-priv fn near(n: Node, size: i64) -> bool {
-    n.level > 0 && n.samples().touches(Box { lo: Point.new(158, 0, 0), hi: Point.new(158, 0, 0) }.grow(size << n.level.to_i64()))
-}
+priv fn judge(n: Node) -> Verdict { Verdict { surface: shell(n), error_m: 0.15 * n.cell_m() } }
 
-test "faces differ by one level at most and every surface cube is covered once" {
-    let pieces = cut(roots(64.0), { n => near(n, 1) }, shell)
+priv fn eye(x: f64, y: f64) -> Eye { Eye { at: [x, y, 1.0], zoom: 400.0, full_m: 3.0 } }
+
+priv fn balanced(t: Tree) -> bool {
     let drawn: Set<Node> = Set.new()
-    let levels: Set<u32> = Set.new()
-    for p in pieces {
-        drawn.insert(p.node)
-        levels.insert(p.node.level)
-    }
-    assert levels.contains(0) && levels.len() >= 4
-    for p in pieces {
+    for p in t.pieces() { let _ = drawn.insert(p.node) }
+    for p in t.pieces() {
         let up = p.node.parent()
         while up.level <= 8 {
-            assert !drawn.contains(up)
+            if drawn.contains(up) { return false }
             up = up.parent()
         }
         for face in 0..FACES {
             let other = p.node.neighbour(face).parent().parent()
             while other.level <= 8 {
-                assert !drawn.contains(other)
+                if drawn.contains(other) { return false }
                 other = other.parent()
             }
-            let finer = false
-            for i in 0..8u32 {
-                if p.node.level > 0 && drawn.contains(p.node.neighbour(face).child(i)) { finer = true }
-            }
-            if finer { assert (p.seams.to_u32() >> face) & 1 == 1 }
         }
     }
+    true
 }
 
-test "the planet cube of the Earth has 23 levels and a stable refinement" {
+// Nobody is off by more than the slack, except where the balance needs it.
+priv fn settled(t: Tree, e: Eye) -> bool {
+    for p in t.pieces() {
+        if p.node.level > 0 && p.node.distance_m(e.at) * 1.03 < std.f64.max(e.full_m, 0.15 * p.node.cell_m() * e.zoom / 2.0) { return false }
+    }
+    true
+}
+
+test "a moving eye keeps the cubes balanced and ends with the right detail" {
+    let t = Tree.new(roots(64.0), eye(41.0, 0.0), judge)
+    for i in 0..120u32 {
+        let a = 0.05 * i.to_f64()
+        let far = if i % 40 < 30 { 41.0f64 } else { 41.0 + 20.0 * (i % 40 - 29).to_f64() }
+        let e = eye(far * a.cos(), far * a.sin())
+        t.follow(e, if i % 3 == 0 { 15 } else { 100000 }, judge)
+        assert balanced(t)
+        if t.waiting() == 0 { assert settled(t, e) }
+        let _ = t.take_changes()
+    }
+    let home = eye(41.0, 0.0)
+    t.follow(home, 1000000, judge)
+    assert t.waiting() == 0 && settled(t, home)
+    // After the flight no more cubes are left than a new tree has, but for the
+    // hysteresis.
+    let fresh = Tree.new(roots(64.0), home, judge)
+    fresh.follow(home, 1000000, judge)
+    assert t.pieces().len() < 3 * fresh.pieces().len()
+    let _ = t.take_changes()
+    t.follow(home, 1000000, judge)
+    let (drawn, gone) = t.take_changes()
+    assert drawn.is_empty() && gone.is_empty()
+}
+
+test "the planet cube of the Earth has 23 levels" {
     let all = roots(6371000.0 + 9000.0)
     assert all.len() == 8 && all[0].level == 22
-    assert !refines(1.5, false) && refines(1.5, true) && refines(2.5, false) && !refines(0.5, true)
-    assert (error_px(1.0, 100.0, 1000.0, 1.5707963) - 5.0).abs() < 0.001
 }

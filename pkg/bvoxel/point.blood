@@ -1,7 +1,7 @@
 /// A lattice sample, or a brick or region by its index. Never metres.
 namespace bvoxel
 
-@derive(Copy, Eq, Hash, Show) pub struct Point { pub x: i64, pub y: i64, pub z: i64 }
+@derive(Copy, Eq, Hash, Ord, Show) pub struct Point { pub x: i64, pub y: i64, pub z: i64 }
 
 pub fn Point.new(x: i64, y: i64, z: i64) -> Point { Point { x, y, z } }
 pub fn Point.add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
