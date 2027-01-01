@@ -4,7 +4,7 @@ namespace explore
 priv const EARTH: bplanet.Planet = bplanet.Planet { seed: 20270101 }
 priv const FOV: f32 = 1.05
 /// Meshes per frame while the first picture loads.
-priv const LOADING: u64 = 1024
+priv const LOADING: u64 = 2048
 priv const DIG_EVERY_S: f64 = 0.12
 priv const REACH_M: f64 = 60.0
 
@@ -87,8 +87,8 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     defer surface.close()
     let adapter = instance.request_adapter(compatible_surface: .Some(surface), power_preference: .HighPerformance)?
     defer adapter.close()
-    let mode = mpm.gpu.preferred(adapter)
-    let d = adapter.request_device(required_features: mpm.gpu.required(mode).union(bvoxel.render.required()))?
+    let mode = mpm_gpu.preferred(adapter)
+    let d = adapter.request_device(required_features: mpm_gpu.required(mode).union(bvoxel.render.required()))?
     defer d.close()
     d.keep_errors()
     let (width, height) = window.size()

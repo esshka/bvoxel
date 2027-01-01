@@ -43,28 +43,65 @@ pub fn Dig.bricks(d: Dig) -> Vec<Point> {
     d.reach().cells(8).filter { b => span(d, b.scale(size).add(Point.new(size / 2, size / 2, size / 2))) < limit }
 }
 
+/// The depth of four samples beside each other in the capsule, radius minus
+/// span. The lanes do the operations of span in its order, because the last
+/// bit of a distance is part of the world format.
+priv struct Row {
+    x: [f64; 8]
+    y: [f64; 8]
+    z: [f64; 8]
+    along: [f64; 3]
+    length2: f64
+    radius: f64
+}
+
+priv fn Row.new(d: Dig, first: Point) -> Row {
+    let along = d.to.add(d.from.scale(-1))
+    let (ax, ay, az) = (along.x.to_f64(), along.y.to_f64(), along.z.to_f64())
+    let out = Row { x: [0.0; 8], y: [0.0; 8], z: [0.0; 8], along: [ax, ay, az], length2: ax * ax + ay * ay + az * az, radius: d.radius.to_f64() }
+    for i in 0..8u64 {
+        let q = first.add(Point.new(i.to_i64(), i.to_i64(), i.to_i64()).scale(CELL_QUANTA)).add(d.from.scale(-1))
+        out.x[i] = q.x.to_f64()
+        out.y[i] = q.y.to_f64()
+        out.z[i] = q.z.to_f64()
+    }
+    out
+}
+
+@inline priv fn Row.depths(r: Row, i: u64, j: u64, k: u64) -> simd<f64, 4> {
+    let x = std.simd.f64x4.load_slice(r.x, i)
+    let y = std.simd.f64x4.splat(r.y[j])
+    let z = std.simd.f64x4.splat(r.z[k])
+    let (ax, ay, az) = (std.simd.f64x4.splat(r.along[0]), std.simd.f64x4.splat(r.along[1]), std.simd.f64x4.splat(r.along[2]))
+    let t = if r.length2 > 0.0 { std.simd.f64x4.clamp((x * ax + y * ay + z * az) / std.simd.f64x4.splat(r.length2), 0.0, 1.0) } else { std.simd.f64x4.splat(0.0) }
+    let (dx, dy, dz) = (x - t * ax, y - t * ay, z - t * az)
+    std.simd.f64x4.splat(r.radius) - std.simd.f64x4.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
 /// CSG difference max(old, radius - distance) on the 512 samples of a brick.
 /// Returns .None if nothing changes, and one word if the whole brick is air.
 pub fn Dig.carve(d: Dig, brick: Point, base: [u32]) -> Option<Vec<u32>> requires base.len() == 512 {
-    let first = brick.scale(8 * CELL_QUANTA)
     let v = base.to_vec()
     let changed = false
-    let air = true
-    for i in 0..512u64 {
-        let p = first.add(Point.new((i % 8).to_i64(), ((i / 8) % 8).to_i64(), (i / 64).to_i64()).scale(CELL_QUANTA))
-        let depth = d.radius.to_f64() - span(d, p)
-        if depth > -BAND.to_f64() {
-            let q = std.f64.min(depth, 32767.0).round_ties_even().to_i32()
-            if q > distance_q(v[i]) {
-                v[i] = word(q, if q >= 0 { 0u16 } else { material(v[i]) })
+    let row = Row.new(d, brick.scale(8 * CELL_QUANTA))
+    let band = std.simd.f64x4.splat(-BAND.to_f64())
+    for i in 0..128u64 {
+        let depth = row.depths(4 * (i % 2), i / 2 % 8, i / 16)
+        if !(depth > band).any() { continue }
+        let deep: [f64; 4] = std.simd.f64x4.to_array(depth)
+        for k in 0..4u64 {
+            if deep[k] <= -BAND.to_f64() { continue }
+            let at = 4 * i + k
+            let q = std.f64.min(deep[k], 32767.0).round_ties_even().to_i32()
+            if q > distance_q(v[at]) {
+                v[at] = word(q, if q >= 0 { 0u16 } else { material(v[at]) })
                 changed = true
             }
         }
-        if v[i] != AIR { air = false }
     }
     if !changed { return .None }
-    if air { return .Some([AIR]) }
-    .Some(v)
+    for w in v { if w != AIR { return .Some(v) } }
+    .Some([AIR])
 }
 
 pub const DIG_BYTES: u64 = 52

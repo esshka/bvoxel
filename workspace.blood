@@ -1,4 +1,7 @@
 Workspace {
     toolchain: "0.0.30"
-    members: ["pkg/*", "apps/*", "vendor/*"]
+    members: [
+        "pkg/*", "apps/*", "vendor/bphysics/pkg/*", "vendor/bphysics/vendor/bbox3d"
+        "vendor/bphysics/vendor/bcompute/pkg/*", "vendor/bphysics/vendor/bcompute/vendor/*"
+    ]
 }

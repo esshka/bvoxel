@@ -38,20 +38,17 @@ pub fn Site.open(t: bplanet.Terrain, frame: bvoxel.Frame, water: bphysics.Water)
     s
 }
 
+priv const LAYERS: i64 = 11
+
 priv fn read(t: bplanet.Terrain, box: bvoxel.Box) -> Vec<i32> needs { std.tasks.Tasks } {
-    let planes: Vec<i64> = []
-    for z in box.lo.z..=box.hi.z { planes.push(z) }
-    let edited = t.edited(box)
-    let parts = std.tasks.par_map_dynamic(planes, 2, { z =>
-        let out: Vec<i32> = []
-        let probe = bplanet.Probe.new()
-        for y in box.lo.y..=box.hi.y {
-            for x in box.lo.x..=box.hi.x {
-                let p = bvoxel.Point.new(x, y, z)
-                out.push(if edited { t.sample(mut probe, p) } else { t.planet().sample(mut probe, p) })
-            }
-        }
-        out
+    let slabs: Vec<i64> = []
+    let z = box.lo.z
+    while z <= box.hi.z {
+        slabs.push(z)
+        z += LAYERS
+    }
+    let parts = std.tasks.par_map_dynamic(slabs, 1, { z =>
+        t.read(bvoxel.Box { lo: bvoxel.Point { z, ..box.lo }, hi: bvoxel.Point { z: std.num.min(z + LAYERS - 1, box.hi.z), ..box.hi } })
     })
     let all: Vec<i32> = []
     for p in parts { all.append_copy(p) }

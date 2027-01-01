@@ -48,3 +48,38 @@ test "a journal record of a dig round trips and bad ones are refused" {
     assert Dig.decode(d.encode()[0..51]) is .None
     assert Dig.decode(Dig { radius: 0, ..d }.encode()) is .None
 }
+
+// The format of version 1, one sample after another.
+priv fn plain(d: Dig, brick: Point, base: [u32]) -> Vec<u32> {
+    let out = base.to_vec()
+    for i in 0..512u64 {
+        let p = brick.scale(8).add(Point.new((i % 8).to_i64(), ((i / 8) % 8).to_i64(), (i / 64).to_i64())).scale(CELL_QUANTA)
+        let depth = d.radius.to_f64() - span(d, p)
+        if depth <= -BAND.to_f64() { continue }
+        let q = std.f64.min(depth, 32767.0).round_ties_even().to_i32()
+        if q > distance_q(out[i]) { out[i] = word(q, if q >= 0 { 0u16 } else { material(out[i]) }) }
+    }
+    out
+}
+
+test "four samples at a time are dug as in the first version" {
+    assert EDIT_VERSION == 1
+    let base: Vec<u32> = []
+    for i in 0..512i32 { base.push(word(i * 37 % 4000 - 3000, (i % 7).to_u16())) }
+    let dug = 0u32
+    for i in 0..400i64 {
+        let at = Point.new(6340103 * 1024 + 977 * i, -768 * 1024 - 1311 * i, 640000 * 1024 + 523 * i)
+        let way = Point.new(i * 7919 % 6001 - 3000, i * 104729 % 6001 - 3000, i * 1299709 % 6001 - 3000)
+        let d = Dig { from: at, to: if i % 5 == 0 { at } else { at.add(way) }, radius: 400 + (i * 31 % 3000).to_u32() }
+        let brick = at.add(way.scale(i % 3)).div_floor(8 * CELL_QUANTA)
+        let right = plain(d, brick, base)
+        match d.carve(brick, base) {
+            .Some(v) => {
+                dug += 1
+                if v.len() == 1 { for w in right { assert w == v[0] } } else { assert v == right }
+            }
+            .None => assert right == base
+        }
+    }
+    assert dug > 200
+}

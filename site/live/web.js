@@ -1,5 +1,4 @@
 // The other half of `web.blood`: canvases for `bgpu_window`. Give `windows(host)` to `run` of `bgpu.js`, with the functions of your own.
-// Local addition of bvoxel: `bgpu_window_hold`, see vendor/README.md.
 
 const KEYS = ['Escape', 'Enter', ' ', 'Tab', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Shift', 'Control', 'Alt']
 

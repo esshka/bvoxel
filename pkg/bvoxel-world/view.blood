@@ -28,7 +28,8 @@ pub struct View {
 /// Call update before the first use.
 pub fn View.new(t: bplanet.Terrain, lens: Lens) -> View {
     let roots = bvoxel.roots(t.planet().radius_m + t.planet().highest_m())
-    View { tree: bvoxel.Tree.new(roots, lens.eye_of(), { n => t.judge(n) }), shells: Map.new(), changed: Set.new() }
+    let probe = bplanet.Probe.new()
+    View { tree: bvoxel.Tree.new(roots, lens.eye_of(), { n => t.judge_near(mut probe, n) }), shells: Map.new(), changed: Set.new() }
 }
 
 pub fn View.cubes(v: View) -> u64 { v.shells.len() }
@@ -38,38 +39,35 @@ pub fn is_edited(t: bplanet.Terrain, n: bvoxel.Node) -> bool { t.edited(n.sample
 
 /// The mesh that the view shows for a piece.
 pub fn build(t: bplanet.Terrain, p: bvoxel.Piece) -> bvoxel.Mesh {
-    let box = p.node.samples()
-    let stride = 1i64 << p.node.level.to_i64()
-    let edited = is_edited(t, p.node)
-    let slack = if p.node.level == 0 { 0.0f64 } else { 1.74 * p.node.cell_m() }
-    let (near, deep) = (bplanet.Probe.new(), bplanet.Probe.new())
-    bvoxel.mesh(8, p.seams, { x, y, z =>
-        let s = half_cell(box.lo, stride, x, y, z)
-        if edited { t.sample(mut near, s) } else { t.planet().sample(mut near, s) }
-    }) { x, y, z => t.material(mut deep, half_cell(box.lo, stride, x, y, z), slack) }
+    let c = t.cube(p.node, p.seams)
+    bvoxel.surface(8, p.seams, c.grids()) { grid, at => c.material(grid, at) }
 }
 
-priv fn half_cell(lo: bvoxel.Point, stride: i64, x: i32, y: i32, z: i32) -> bvoxel.Point {
-    lo.add(bvoxel.Point.new(x.to_i64() * stride / 2, y.to_i64() * stride / 2, z.to_i64() * stride / 2))
+/// The meshes of some pieces, in order. A frame has few of them, and then one
+/// slow mesh at the end of a longer share would hold it up.
+pub fn build_all(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(pieces, if pieces.len() < 512 { 1 } else { 4 }, { p => build(t, p) })
 }
 
 /// Call it for every change, before the next update. That update builds all
 /// changed rock, on every level up to the whole planet, whatever the budget.
 pub fn View.invalidate(mut v: View, t: bplanet.Terrain, c: Change) {
-    for n in v.tree.edited(c.box, { n => t.judge(n) }) { let _ = v.shells.remove(n) }
+    let probe = bplanet.Probe.new()
+    for n in v.tree.edited(c.box, { n => t.judge_near(mut probe, n) }) { let _ = v.shells.remove(n) }
 }
 
 /// Follow the camera and build about `budget` meshes at most, the most visible
 /// first. The surface is complete and closed after every call. Far detail can
 /// come some frames later.
 pub fn View.update(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64) -> Progress needs { std.tasks.Tasks } {
-    v.update_by(t, lens, budget) { pieces => std.tasks.par_map_dynamic(pieces, 4, { p => build(t, p) }) }
+    v.update_by(t, lens, budget) { pieces => build_all(t, pieces) }
 }
 
 /// The same with the meshes from somewhere else, such as the workers of a web
 /// page. `make` gives what build gives, for each piece in order.
 pub fn View.update_by(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64, make: ([bvoxel.Piece]) -> Vec<bvoxel.Mesh>) -> Progress {
-    v.tree.follow(lens.eye_of(), budget, { n => t.judge(n) })
+    let probe = bplanet.Probe.new()
+    v.tree.follow(lens.eye_of(), budget, { n => t.judge_near(mut probe, n) })
     let (drawn, gone) = v.tree.take_changes()
     for n in gone {
         let _ = v.shells.remove(n)
@@ -78,19 +76,20 @@ pub fn View.update_by(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64, 
     let missing = drawn.filter { p => if v.shells.get_view(p.node) is .Some(s) { s.seams != p.seams } else { true } }
     let built = make(missing)
     assert built.len() == missing.len()
-    for p in missing { let _ = v.changed.insert(p.node) }
-    for i in 0..missing.len() { v.shells.insert(missing[i].node, Shell { seams: missing[i].seams, mesh: built[i].clone() }) }
+    let i = 0u64
+    for m in move built {
+        let p = missing[i]
+        let _ = v.changed.insert(p.node)
+        v.shells.insert(p.node, Shell { seams: p.seams, mesh: move m })
+        i += 1
+    }
     Progress { built: missing.len(), waiting: v.tree.waiting() }
 }
 
-/// Update until nothing waits. For loading screens and pictures.
+/// Update until nothing waits. For loading screens and pictures. The detail
+/// is settled first, so no mesh is built that a finer one replaces.
 pub fn View.finish(mut v: View, t: bplanet.Terrain, lens: Lens) -> u64 needs { std.tasks.Tasks } {
-    let built = 0u64
-    loop {
-        let p = v.update(t, lens, 4096)
-        built += p.built
-        if p.waiting == 0 { return built }
-    }
+    v.update(t, lens, std.u64.MAX).built
 }
 
 /// The cubes that were built, replaced or removed since the last call. Ask

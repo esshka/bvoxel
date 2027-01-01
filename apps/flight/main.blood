@@ -1,4 +1,5 @@
-/// Times View.update, without a GPU, along four fixed camera paths at 60 FPS.
+/// Times View.update, without a GPU, along four fixed camera paths at 60 FPS,
+/// and after digs beside the camera.
 namespace flight
 
 priv const FRAMES: u32 = 240
@@ -38,12 +39,36 @@ priv fn fly(t: bplanet.Terrain, f: bvoxel.Frame, path: u32, name: str)
     std.sys.Stdio.write_out("$name: load $loaded in $load ms, frame p50 ${ms(times, 50)} p95 ${ms(times, 95)} p99 ${ms(times, 99)} max ${ms(times, 100)} ms, $built built, queue at most $most, $late late at the end, ${v.cubes()} cubes\n")?
 }
 
+// Twelve holes around a place on the ground, without the journal.
+priv fn mine(planet: bplanet.Planet, f: bvoxel.Frame) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = bplanet.Terrain.new(planet)
+    let v = bvoxel.world.View.new(t, look(f, 0, 0))
+    let _ = v.finish(t, look(f, 0, 0))
+    let cuts: Vec<u64> = []
+    let views: Vec<u64> = []
+    let built = 0u64
+    for i in 0..12u64 {
+        let a = 0.5 * i.to_f64()
+        let d = bvoxel.Dig { from: f.quanta(2.0 * a.cos(), 0.0, 2.0 * a.sin()), to: f.quanta(3.0 * a.cos(), -2.0 - a, 3.0 * a.sin()), radius: 1800 }
+        let clock = std.time.Timer.start()
+        let _ = t.dig(d)
+        cuts.push(clock.elapsed_ns())
+        clock = std.time.Timer.start()
+        v.invalidate(t, bvoxel.world.Change { revision: i + 1, box: d.reach() })
+        built += v.update(t, look(f, 0, 0), BUDGET).built
+        views.push(clock.elapsed_ns())
+    }
+    cuts.sort()
+    views.sort()
+    std.sys.Stdio.write_out("dig: rock p50 ${ms(cuts, 50)} max ${ms(cuts, 100)} ms, view p50 ${ms(views, 50)} max ${ms(views, 100)} ms, $built built\n")?
+}
+
 priv fn look(f: bvoxel.Frame, path: u32, i: u32) -> bvoxel.world.Lens {
     let at = eye(path, i)
     bvoxel.world.Lens { eye: f.to_planet(at[0], at[1], at[2]), height_px: 1080.0, fov_y: 0.9 }
 }
 
-/// Arguments: numbers of paths, 0 to 3. None means all.
+/// Arguments: numbers of paths, 0 to 3, and 4 for the digs. None means all.
 pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
         let planet = bplanet.Planet { seed: 20270101 }
@@ -55,5 +80,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sy
         let names = ["stand", "walk 5 m/s", "fly 300 m/s", "fall from orbit"]
         let only = std.os.args()
         for path in 0..4u32 { if only.is_empty() || only.contains("$path") { fly(t, f, path, names[path.to_u64()])? } }
+        if only.is_empty() || only.contains("4") { mine(planet, f)? }
     }
 }

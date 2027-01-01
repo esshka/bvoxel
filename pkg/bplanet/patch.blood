@@ -1,0 +1,469 @@
+/// Many points of a small box at once. Each lane does the operations of
+/// Planet.sample in the same order, so the results have the same bits. What
+/// it saves is the corners of the noise, which near points share, and the
+/// work on one point at a time.
+namespace bplanet
+
+/// Points in one batch. Lanes come in fours.
+priv const BATCH: u64 = 64
+
+priv const LANES: u64 = 4
+// The octaves of the height, then the two noises of the caves and the one of
+// the veins.
+priv const CAVES: u64 = 17
+priv const VEIN: u64 = 19
+// A bit for each octave.
+priv const ALL: u64 = 131071
+priv const ALL_POINTS: u64 = 18446744073709551615
+// With more cells than this in the box it is cheaper to hash for each point.
+priv const TABLE: f64 = 350.0
+
+/// Values at the corners of one noise cell. Each even one is at the low end
+/// of x, and the odd one after it is the way to the high end.
+@derive(Copy) priv struct Rows { v: [f64; 8] = [0.0; 8] }
+
+/// The cells of one noise which the box can touch.
+@derive(Copy) priv struct Cells {
+    salt: u64 = 0
+    scale: f64 = 1.0
+    /// Lowest cell and number of cells per axis, as whole f64.
+    lo: [f64; 3] = [0.0; 3]
+    size: [f64; 3] = [0.0; 3]
+    /// Where the rows begin in Patch.rows.
+    first: u64 = 0
+    state: CellState = .Unknown
+}
+
+@derive(Copy, Eq) priv enum CellState { Unknown, Table, Hashed }
+
+/// Points in metres from the centre, and what the planet is there.
+priv struct Batch {
+    count: u64
+    at: [[f64; 64]; 3]
+    /// Distance in quanta, as from Planet.sample.
+    distance: [i32; 64]
+    /// Height of the ground over the radius in that direction.
+    height: [f64; 64]
+    /// The part of the height that is known before, and what is left of it.
+    base: [f64; 64]
+    octaves: u64
+    /// How wrong the base can be, and the points where that could change the
+    /// distance.
+    error_m: f64
+    doubts: u64
+}
+
+priv fn new_batch() -> Batch { Batch { count: 0, at: [[0.0; 64]; 3], distance: [0; 64], height: [0.0; 64], base: [0.0; 64], octaves: ALL, error_m: 0.0, doubts: 0 } }
+
+/// What the points of one box share. Every point must be in the box.
+priv struct Patch {
+    planet: Planet
+    cells: [Cells; 20]
+    rows: Vec<Rows>
+    corners: Vec<f64>
+    /// Limits of twice the direction, and of the metres, in the box.
+    turn: [[f64; 2]; 3]
+    box: [[f64; 2]; 3]
+    /// From the centre to the nearest point of the box.
+    near_m: f64
+    /// Too near the centre to speak of a direction.
+    central: bool
+    /// See cave_top.
+    cave_top: Option<f64>
+}
+
+priv fn new_patch(planet: Planet, lo: [f64; 3], hi: [f64; 3]) -> Patch {
+    let near: [f64; 3] = [0.0; 3]
+    let far: [f64; 3] = [0.0; 3]
+    let least = 0.0f64
+    let box: [[f64; 2]; 3] = [[0.0; 2]; 3]
+    for a in 0..3u64 {
+        box[a] = [lo[a], hi[a]]
+        let d = std.f64.max(std.f64.max(lo[a], -hi[a]), 0.0)
+        let e = std.f64.max(lo[a].abs(), hi[a].abs())
+        near[a] = d * d
+        far[a] = e * e
+        least += near[a]
+    }
+    let central = least < 4.0
+    let turn: [[f64; 2]; 3] = [[-2.0, 2.0]; 3]
+    if !central {
+        for a in 0..3u64 {
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3)
+            let (close, wide) = (near[b] + near[c], far[b] + far[c])
+            // The pad is much wider than the rounding of a direction.
+            turn[a] = [twice_cosine(lo[a], if lo[a] >= 0.0 { wide } else { close }) - 1.0e-13,
+                       twice_cosine(hi[a], if hi[a] >= 0.0 { close } else { wide }) + 1.0e-13]
+        }
+    }
+    Patch { planet, cells: [Cells {}; 20], rows: [], corners: [], turn, box, near_m: least.sqrt(), central, cave_top: .None }
+}
+
+// Nothing in the box is farther than this from the rock around its tunnel.
+priv fn cave_top(mut p: Patch) -> f64 {
+    if p.cave_top is .Some(m) { return m }
+    let near: [Corners; 2] = [Corners {}; 2]
+    let top = near_caves(p.planet, mut near, [p.box[0][0], p.box[1][0], p.box[2][0]], [p.box[0][1], p.box[1][1], p.box[2][1]])
+    p.cave_top = .Some(top)
+    top
+}
+
+priv fn twice_cosine(x: f64, rest: f64) -> f64 { 2.0 * x / std.f64.max((x * x + rest).sqrt(), 1.0e-3) }
+
+/// The corner values of a cell.
+@inline priv fn rows_at(salt: u64, ix: i64, iy: i64, iz: i64) -> Rows {
+    let out = Rows {}
+    for k in 0..2i64 {
+        let plane = mix(salt, (iz + k).cast_unsigned())
+        for j in 0..2i64 {
+            let row = mix(plane, (iy + j).cast_unsigned())
+            let at = (2 * j + 4 * k).to_u64()
+            let low = corner(row, ix)
+            out.v[at] = low
+            out.v[at + 1] = corner(row, ix + 1) - low
+        }
+    }
+    out
+}
+
+// Finds the cells of a noise, and hashes their corners if they are few.
+@inline(never) priv fn Patch.load(mut p: Patch, field: u64) {
+    let c = Cells { salt: mix(p.planet.seed, if field < CAVES { field } else if field == VEIN { 201 } else { 101 + field - CAVES }) }
+    if field < CAVES { c.scale = (1u64 << field).to_f64() }
+    let by = if field == VEIN { VEIN_SCALE } else { CAVE_SCALE }
+    let total = 1.0f64
+    for a in 0..3u64 {
+        let (lo, hi) = if field < CAVES { (p.turn[a][0] * c.scale, p.turn[a][1] * c.scale) } else { (p.box[a][0] / by, p.box[a][1] / by) }
+        c.lo[a] = lo.floor()
+        c.size[a] = hi.floor() - c.lo[a] + 1.0
+        total *= c.size[a]
+    }
+    c.state = .Hashed
+    if total <= TABLE {
+        c.state = .Table
+        c.first = p.rows.len()
+        let (ix, iy, iz) = (c.lo[0].to_i64(), c.lo[1].to_i64(), c.lo[2].to_i64())
+        if total == 1.0 { p.rows.push(rows_at(c.salt, ix, iy, iz)) } else {
+            p.fill(c.salt, [ix, iy, iz], [c.size[0].to_u64(), c.size[1].to_u64(), c.size[2].to_u64()])
+        }
+    }
+    p.cells[field] = c
+}
+
+priv fn Patch.fill(mut p: Patch, salt: u64, lo: [i64; 3], size: [u64; 3]) {
+    let (w, h) = (size[0] + 1, size[1] + 1)
+    p.corners.clear()
+    p.corners.reserve(w * h * (size[2] + 1))
+    p.rows.reserve(size[0] * size[1] * size[2])
+    for k in 0..=size[2] {
+        let plane = mix(salt, (lo[2] + k.to_i64()).cast_unsigned())
+        for j in 0..h {
+            let row = mix(plane, (lo[1] + j.to_i64()).cast_unsigned())
+            for i in 0..w { p.corners.push(corner(row, lo[0] + i.to_i64())) }
+        }
+    }
+    for k in 0..size[2] {
+        for j in 0..size[1] {
+            let at = w * (j + h * k)
+            let (a, b) = (p.corners[at..at + w], p.corners[at + w..at + 2 * w])
+            let (c, d) = (p.corners[at + w * h..at + w * h + w], p.corners[at + w * h + w..at + w * h + 2 * w])
+            for i in 0..size[0] {
+                p.rows.push(Rows { v: [a[i], a[i + 1] - a[i], b[i], b[i + 1] - b[i], c[i], c[i + 1] - c[i], d[i], d[i + 1] - d[i]] })
+            }
+        }
+    }
+}
+
+@inline priv fn floor4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let a: [f64; 4] = std.simd.f64x4.to_array(x)
+    std.simd.f64x4.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor()])
+}
+
+// 1.5 * 2^52. The sum with a whole number has it in its low bits.
+priv const WHOLE: f64 = 6755399441055744.0
+
+/// The nearest whole numbers of numbers below 2^51 as integers, negative ones
+/// in two's complement.
+@inline priv fn whole4(x: simd<f64, 4>) -> [u64; 4] {
+    let base = std.simd.f64x4.splat(WHOLE)
+    std.simd.u64x4.to_array(std.simd.u64x4.wrapping_sub(std.simd.f64x4.to_bits(x + base), std.simd.f64x4.to_bits(base)))
+}
+
+@inline priv fn ease4(t: simd<f64, 4>) -> simd<f64, 4> {
+    t * t * t * (t * (t * std.simd.f64x4.splat(6.0) - std.simd.f64x4.splat(15.0)) + std.simd.f64x4.splat(10.0))
+}
+
+/// The rows of four cells, one cell per lane.
+@derive(Copy) priv struct Rows4 { v: [simd<f64, 4>; 8] }
+
+@inline priv fn same4(r: Rows) -> Rows4 {
+    let out = Rows4 { v: [std.simd.f64x4.splat(0.0); 8] }
+    for i in 0..8u64 { out.v[i] = std.simd.f64x4.splat(r.v[i]) }
+    out
+}
+
+@inline priv fn join4(a: Rows, b: Rows, c: Rows, d: Rows) -> Rows4 {
+    let out = Rows4 { v: [std.simd.f64x4.splat(0.0); 8] }
+    for i in 0..8u64 { out.v[i] = std.simd.f64x4.from_array([a.v[i], b.v[i], c.v[i], d.v[i]]) }
+    out
+}
+
+/// The value of corner from four hashes. 52 bits after the point of a number
+/// in 1..2, twice that and minus 3 are exact, as the steps of corner are.
+@inline priv fn corner4(h: [u64; 4]) -> simd<f64, 4> {
+    let m = (std.simd.u64x4.from_array(h) >> std.simd.u64x4.splat(12)) | std.simd.u64x4.splat(0x3FF0000000000000)
+    let x = std.simd.f64x4.from_bits(m)
+    x + x - std.simd.f64x4.splat(3.0)
+}
+
+// Four multipliers of one core are as fast as the lanes, which have none for
+// 64 bits.
+@overflow(wrap) @inline priv fn hash4(salt: u64, ix: [u64; 4], iy: [u64; 4], iz: [u64; 4]) -> Rows4 {
+    let low: [[u64; 4]; 4] = [[0; 4]; 4]
+    let high: [[u64; 4]; 4] = [[0; 4]; 4]
+    for k in 0..4u64 {
+        let (x, y, z) = (ix[k], iy[k], iz[k])
+        let (near, far) = (mix(salt, z), mix(salt, z + 1))
+        let rows = [mix(near, y), mix(near, y + 1), mix(far, y), mix(far, y + 1)]
+        for e in 0..4u64 {
+            low[e][k] = mix(rows[e], x)
+            high[e][k] = mix(rows[e], x + 1)
+        }
+    }
+    let out = Rows4 { v: [std.simd.f64x4.splat(0.0); 8] }
+    for e in 0..4u64 {
+        let first = corner4(low[e])
+        out.v[2 * e] = first
+        out.v[2 * e + 1] = corner4(high[e]) - first
+    }
+    out
+}
+
+// The same operations as in noise.
+@inline priv fn blend4(n: Rows4, u: simd<f64, 4>, v: simd<f64, 4>, w: simd<f64, 4>) -> simd<f64, 4> {
+    let s0 = n.v[0] + u * n.v[1]
+    let s1 = n.v[2] + u * n.v[3]
+    let s2 = n.v[4] + u * n.v[5]
+    let s3 = n.v[6] + u * n.v[7]
+    let p = s0 + v * (s1 - s0)
+    let q = s2 + v * (s3 - s2)
+    p + w * (q - p)
+}
+
+// Adds weight * noise to the sums of the first `count` points, rounded up to
+// whole lanes.
+priv fn add_noise(mut p: Patch, field: u64, at: [[f64; 64]; 3], count: u64, weight: f64, mut sum: [f64; 64]) requires count <= BATCH {
+    if p.cells[field].state is .Unknown { p.load(field) }
+    let c = p.cells[field]
+    if c.state is .Hashed { add_hashed(c, at, count, weight, mut sum) } else {
+        if c.size[0] * c.size[1] * c.size[2] == 1.0 { add_one(c, p.rows[c.first], at, count, weight, mut sum) } else {
+            add_table(c, p.rows, at, count, weight, mut sum)
+        }
+    }
+}
+
+priv fn is_one_cell(mut p: Patch, field: u64) -> bool {
+    if p.cells[field].state is .Unknown { p.load(field) }
+    let size = p.cells[field].size
+    size[0] * size[1] * size[2] == 1.0
+}
+
+// All points are in one cell.
+@inline(never) priv fn add_one(c: Cells, rows: Rows, at: [[f64; 64]; 3], count: u64, weight: f64, mut sum: [f64; 64]) requires count <= BATCH {
+    let scale = std.simd.f64x4.splat(c.scale)
+    let lo_x = std.simd.f64x4.splat(c.lo[0])
+    let lo_y = std.simd.f64x4.splat(c.lo[1])
+    let lo_z = std.simd.f64x4.splat(c.lo[2])
+    let by = std.simd.f64x4.splat(weight)
+    let n = same4(rows)
+    let i = 0u64
+    while i < count {
+        let u = ease4(std.simd.f64x4.load_slice(at[0], i) * scale - lo_x)
+        let v = ease4(std.simd.f64x4.load_slice(at[1], i) * scale - lo_y)
+        let w = ease4(std.simd.f64x4.load_slice(at[2], i) * scale - lo_z)
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(sum, i) + by * blend4(n, u, v, w), mut sum, i)
+        i += LANES
+    }
+}
+
+@inline(never) priv fn add_table(c: Cells, rows: [Rows], at: [[f64; 64]; 3], count: u64, weight: f64, mut sum: [f64; 64]) requires count <= BATCH {
+    let scale = std.simd.f64x4.splat(c.scale)
+    let lo_x = std.simd.f64x4.splat(c.lo[0])
+    let lo_y = std.simd.f64x4.splat(c.lo[1])
+    let lo_z = std.simd.f64x4.splat(c.lo[2])
+    let wide = std.simd.f64x4.splat(c.size[0])
+    let high = std.simd.f64x4.splat(c.size[1])
+    let by = std.simd.f64x4.splat(weight)
+    let last = std.u64.MAX
+    let n = same4(Rows {})
+    let i = 0u64
+    while i < count {
+        let x = std.simd.f64x4.load_slice(at[0], i) * scale
+        let y = std.simd.f64x4.load_slice(at[1], i) * scale
+        let z = std.simd.f64x4.load_slice(at[2], i) * scale
+        let (fx, fy, fz) = (floor4(x), floor4(y), floor4(z))
+        let cell = whole4((fx - lo_x) + wide * ((fy - lo_y) + high * (fz - lo_z)))
+        let (a, b, d, e) = (cell[0], cell[1], cell[2], cell[3])
+        if a != last || b != last || d != last || e != last {
+            if a == b && a == d && a == e {
+                n = same4(rows[c.first + a])
+                last = a
+            } else {
+                n = join4(rows[c.first + a], rows[c.first + b], rows[c.first + d], rows[c.first + e])
+                last = std.u64.MAX
+            }
+        }
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(sum, i) + by * blend4(n, ease4(x - fx), ease4(y - fy), ease4(z - fz)), mut sum, i)
+        i += LANES
+    }
+}
+
+@inline(never) priv fn add_hashed(c: Cells, at: [[f64; 64]; 3], count: u64, weight: f64, mut sum: [f64; 64]) requires count <= BATCH {
+    let scale = std.simd.f64x4.splat(c.scale)
+    let by = std.simd.f64x4.splat(weight)
+    let i = 0u64
+    while i < count {
+        let x = std.simd.f64x4.load_slice(at[0], i) * scale
+        let y = std.simd.f64x4.load_slice(at[1], i) * scale
+        let z = std.simd.f64x4.load_slice(at[2], i) * scale
+        let (fx, fy, fz) = (floor4(x), floor4(y), floor4(z))
+        let n = hash4(c.salt, whole4(fx), whole4(fy), whole4(fz))
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(sum, i) + by * blend4(n, ease4(x - fx), ease4(y - fy), ease4(z - fz)), mut sum, i)
+        i += LANES
+    }
+}
+
+/// Distance and height at every point of the batch.
+priv fn measure(mut p: Patch, mut b: Batch) requires b.count <= BATCH {
+    b.doubts = 0
+    if b.count == 0 { return }
+    if p.central { return p.measure_slowly(mut b) }
+    fill_lanes(mut b)
+    let radius: [f64; 64] = [0.0; 64]
+    let turn: [[f64; 64]; 3] = [[0.0; 64]; 3]
+    directions(b, mut radius, mut turn)
+    let height = b.base
+    let weight = p.planet.relief_m
+    for k in 0..CAVES {
+        if (b.octaves >> k) & 1 == 1 { add_noise(mut p, k, turn, b.count, weight, mut height) }
+        weight *= GAIN
+    }
+    let ground: [f64; 64] = [0.0; 64]
+    let base = std.simd.f64x4.splat(p.planet.radius_m)
+    let (roof, floor) = (std.simd.f64x4.splat(CAVE_WIDTH), std.simd.f64x4.splat(-CAVE_DEPTH - CAVE_WIDTH))
+    let lowest = std.f64.INFINITY
+    // The distance has a step there.
+    let at_floor = 0u64
+    let wrong = std.simd.f64x4.splat(b.error_m)
+    let i = 0u64
+    while i < b.count {
+        let g = std.simd.f64x4.load_slice(radius, i) - base - std.simd.f64x4.load_slice(height, i)
+        std.simd.f64x4.store_slice(g, mut ground, i)
+        at_floor |= ((g > floor - wrong) & (g < floor + wrong)).bitmask().to_u64() << i
+        lowest = std.f64.min(lowest, std.simd.f64x4.reduce_min(std.simd.f64x4.select(g > floor, g, roof)))
+        i += LANES
+    }
+    // A tunnel only counts where it is farther from its rock than the ground.
+    if lowest < CAVE_WIDTH && lowest <= cave_top(mut p) + 0.001 {
+        let cave: [f64; 64] = [0.0; 64]
+        tunnels(mut p, b, mut cave)
+        i = 0
+        while i < b.count {
+            let g = std.simd.f64x4.load_slice(ground, i)
+            // hollow in lanes.
+            let open = std.simd.f64x4.max(g, std.simd.f64x4.min(std.simd.f64x4.load_slice(cave, i), g + std.simd.f64x4.splat(CAVE_DEPTH)))
+            std.simd.f64x4.store_slice(std.simd.f64x4.select((g < roof) & (g > floor), open, g), mut ground, i)
+            i += LANES
+        }
+    }
+    // quanta in lanes. The sum in whole4 rounds ties to even.
+    let (whole, far) = (std.simd.f64x4.splat(WHOLE), std.simd.f64x4.splat(0.5 - 1024.0 * b.error_m))
+    i = 0
+    while i < b.count {
+        let g = std.simd.f64x4.load_slice(ground, i)
+        let m = std.simd.f64x4.clamp(g * std.simd.f64x4.splat(1024.0), -FAR.to_f64(), FAR.to_f64())
+        let q = whole4(m)
+        for k in 0..4u64 { b.distance[i + k] = q[k].cast_signed().to_i32() }
+        // Too near to the middle of two quanta.
+        let off = m - (m + whole - whole)
+        b.doubts |= ((off > far) | (off < -far)).bitmask().to_u64() << i
+        i += LANES
+    }
+    // Lanes without a point have no doubts.
+    b.doubts = if b.error_m == 0.0 { 0 } else { (b.doubts | at_floor) & (ALL_POINTS >> (BATCH - b.count)) }
+    b.height = height
+}
+
+// A lane without a point repeats the last one.
+priv fn fill_lanes(mut b: Batch) requires b.count >= 1 && b.count <= BATCH {
+    for i in b.count..(b.count + LANES - 1) / LANES * LANES {
+        for a in 0..3u64 { b.at[a][i] = b.at[a][b.count - 1] }
+    }
+}
+
+priv fn directions(b: Batch, mut radius: [f64; 64], mut turn: [[f64; 64]; 3]) requires b.count <= BATCH {
+    let two = std.simd.f64x4.splat(2.0)
+    let i = 0u64
+    while i < b.count {
+        let x = std.simd.f64x4.load_slice(b.at[0], i)
+        let y = std.simd.f64x4.load_slice(b.at[1], i)
+        let z = std.simd.f64x4.load_slice(b.at[2], i)
+        let r = std.simd.f64x4.sqrt(x * x + y * y + z * z)
+        let f = two / r
+        std.simd.f64x4.store_slice(r, mut radius, i)
+        std.simd.f64x4.store_slice(x * f, mut turn[0], i)
+        std.simd.f64x4.store_slice(y * f, mut turn[1], i)
+        std.simd.f64x4.store_slice(z * f, mut turn[2], i)
+        i += LANES
+    }
+}
+
+// The distance to the nearest tunnel, as in Planet.cave_near.
+priv fn tunnels(mut p: Patch, b: Batch, mut out: [f64; 64]) requires b.count <= BATCH {
+    let scaled: [[f64; 64]; 3] = [[0.0; 64]; 3]
+    shrink(b, CAVE_SCALE, mut scaled)
+    let first: [f64; 64] = [0.0; 64]
+    let second: [f64; 64] = [0.0; 64]
+    add_noise(mut p, CAVES, scaled, b.count, 1.0, mut first)
+    add_noise(mut p, CAVES + 1, scaled, b.count, 1.0, mut second)
+    let i = 0u64
+    while i < b.count {
+        let u = std.simd.f64x4.load_slice(first, i)
+        let v = std.simd.f64x4.load_slice(second, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.splat(CAVE_WIDTH) - std.simd.f64x4.splat(CAVE_STEEP) * std.simd.f64x4.sqrt(u * u + v * v), mut out, i)
+        i += LANES
+    }
+}
+
+priv fn shrink(b: Batch, by: f64, mut out: [[f64; 64]; 3]) requires b.count <= BATCH {
+    for a in 0..3u64 {
+        let i = 0u64
+        while i < b.count {
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b.at[a], i) / std.simd.f64x4.splat(by), mut out[a], i)
+            i += LANES
+        }
+    }
+}
+
+/// Whether a vein goes through each point.
+priv fn veins(mut p: Patch, mut b: Batch) -> u64 requires b.count <= BATCH {
+    if b.count == 0 { return 0 }
+    fill_lanes(mut b)
+    let scaled: [[f64; 64]; 3] = [[0.0; 64]; 3]
+    shrink(b, VEIN_SCALE, mut scaled)
+    let noise: [f64; 64] = [0.0; 64]
+    add_noise(mut p, VEIN, scaled, b.count, 1.0, mut noise)
+    let out = 0u64
+    for i in 0..b.count { if noise[i] > VEIN_WIDTH { out |= 1u64 << i } }
+    out
+}
+
+priv fn Patch.measure_slowly(mut p: Patch, mut b: Batch) requires b.count <= BATCH {
+    let probe = Probe.new()
+    for i in 0..b.count {
+        let (x, y, z) = (b.at[0][i], b.at[1][i], b.at[2][i])
+        let (height, distance) = height_and_sample(p.planet, mut probe, x, y, z)
+        b.height[i] = height
+        b.distance[i] = distance
+    }
+}

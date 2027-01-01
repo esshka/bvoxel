@@ -1,0 +1,105 @@
+namespace bplanet
+
+priv fn half_cell(lo: bvoxel.Point, stride: i64, x: i32, y: i32, z: i32) -> bvoxel.Point {
+    lo.add(bvoxel.Point.new(x.to_i64() * stride / 2, y.to_i64() * stride / 2, z.to_i64() * stride / 2))
+}
+
+// The mesh with every sample from the generator or the edits, one by one.
+priv fn plain(t: Terrain, n: bvoxel.Node, seams: u8) -> bvoxel.Mesh {
+    let lo = n.samples().lo
+    let stride = 1i64 << n.level.to_i64()
+    let slack = if n.level == 0 { 0.0f64 } else { 1.74 * n.cell_m() }
+    let (near, deep) = (Probe.new(), Probe.new())
+    bvoxel.mesh(8, seams, { x, y, z => t.sample(mut near, half_cell(lo, stride, x, y, z)) }) { x, y, z =>
+        t.material(mut deep, half_cell(lo, stride, x, y, z), slack)
+    }
+}
+
+priv fn sooner(t: Terrain, n: bvoxel.Node, seams: u8) -> bvoxel.Mesh {
+    let c = t.cube(n, seams)
+    bvoxel.surface(8, seams, c.grids()) { grid, at => c.material(grid, at) }
+}
+
+priv fn same(a: bvoxel.Mesh, b: bvoxel.Mesh) -> bool {
+    if a.indices != b.indices || a.vertices.len() != b.vertices.len() { return false }
+    for i in 0..a.vertices.len() {
+        let (v, w) = (a.vertices[i], b.vertices[i])
+        if v.at != w.at || v.material != w.material { return false }
+        for k in 0..3u64 { if v.normal[k].to_bits() != w.normal[k].to_bits() { return false } }
+    }
+    true
+}
+
+// Counts cubes with a surface, and stops at the first wrong one.
+priv fn all_same(t: Terrain, salt: u64, count: u64, levels: u64) -> u64 needs { std.tasks.Tasks } {
+    let numbers: Vec<u64> = []
+    for i in 0..count { numbers.push(i) }
+    let found = std.tasks.par_map_dynamic(numbers, 16, { i =>
+        let level = mix(salt, i) % levels
+        let s = place(t.planet(), salt * 100000 + i, 1i64 << level.to_i64())
+        let n = bvoxel.Node { level: level.to_u32(), at: s.div_floor(8i64 << level.to_i64()) }
+        // Seams of level 0 would read between the samples.
+        let seams = if level == 0 || i % 3 == 0 { 0u8 } else { (mix(salt + 1, i) % 64).to_u8() }
+        let right = plain(t, n, seams)
+        assert same(sooner(t, n, seams), right)
+        if right.indices.is_empty() { 0u64 } else { 1u64 }
+    })
+    let sum = 0u64
+    for f in found { sum += f }
+    sum
+}
+
+test "a cube found out as far as needed gives the same mesh as all its samples" {
+    provide { std.tasks.PoolTasks } {
+        assert all_same(Terrain.new(Planet { seed: 20270101 }), 1, 6000, 21) > 1500
+        assert all_same(Terrain.new(Planet { seed: 7, radius_m: 300.0, relief_m: 20.0 }), 2, 2000, 9) > 300
+        assert all_same(Terrain.new(Planet { seed: 8, radius_m: 60.0, relief_m: 5.0 }), 3, 2000, 7) > 300
+    }
+}
+
+test "edits are in the cubes of all levels" {
+    provide { std.tasks.PoolTasks } {
+        let planet = Planet { seed: 7, radius_m: 300.0, relief_m: 20.0 }
+        let t = Terrain.new(planet)
+        for i in 0..60u64 {
+            let s = place(planet, 400000 + i, 1).scale(256)
+            let _ = t.dig(bvoxel.Dig { from: s, to: s.add(bvoxel.Point.new(pick(8, i, 9000), pick(9, i, 9000), pick(10, i, 9000))), radius: 1500 })
+        }
+        assert all_same(t, 4, 3000, 8) > 500
+    }
+}
+
+test "boxes and bricks have the samples that come one by one" {
+    provide { std.tasks.PoolTasks } {
+        for planet in [Planet { seed: 20270101 }, Planet { seed: 7, radius_m: 300.0, relief_m: 20.0 }] {
+            let t = Terrain.new(planet)
+            let probe = Probe.new()
+            let edited = 0u64
+            for i in 0..60u64 {
+                let lo = place(planet, 700000 + i, 1)
+                if i % 3 != 0 {
+                    let s = lo.scale(256)
+                    let _ = t.dig(bvoxel.Dig { from: s, to: s.add(bvoxel.Point.new(pick(8, i, 5000), pick(9, i, 5000), pick(10, i, 5000))), radius: 1100 })
+                }
+                let box = bvoxel.Box { lo, hi: lo.add(bvoxel.Point.new((mix(1, i) % 30).to_i64(), (mix(2, i) % 30).to_i64(), (mix(3, i) % 15).to_i64())) }
+                let all = t.read(box)
+                let k = 0u64
+                for s in box.cells(1) {
+                    assert all[k] == t.sample(mut probe, s)
+                    k += 1
+                }
+                assert k == all.len()
+                if t.edited(box) { edited += 1 }
+                let brick = lo.div_floor(8)
+                let words = t.brick(brick)
+                let j = 0u64
+                for s in (bvoxel.Box { lo: brick.scale(8), hi: brick.scale(8).add(bvoxel.Point.new(7, 7, 7)) }).cells(1) {
+                    let q = std.num.clamp(t.sample(mut probe, s), -32768, 32767)
+                    assert words[j] == bvoxel.word(q, if q < 0 { t.material(mut probe, s) } else { 0u16 })
+                    j += 1
+                }
+            }
+            assert edited > 20
+        }
+    }
+}

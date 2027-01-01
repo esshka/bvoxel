@@ -59,7 +59,7 @@ priv fn volume(m: Mesh) -> f64 {
 }
 
 test "one level is closed and faces the air" {
-    let m = mesh(64, 0, { x, y, z => lump((x / 2).to_i64(), (y / 2).to_i64(), (z / 2).to_i64()) }) { _x, _y, _z => 3 }
+    let m = mesh(63, 0, { x, y, z => lump((x / 2).to_i64(), (y / 2).to_i64(), (z / 2).to_i64()) }) { _x, _y, _z => 3 }
     assert m.indices.len() > 30000
     // Positive only if triangles turn left seen from the air.
     let v = volume(m)

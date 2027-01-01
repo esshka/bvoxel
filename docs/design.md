@@ -21,6 +21,17 @@ A sample is the signed distance to the surface at a point of a 0.25 m lattice, i
 
 A test checks that the whole surface is closed in every frame of a flight with digs.
 
+## Speed
+
+Nearly all the time of a view goes into the generator. A mesh of 8³ cells with a ring for the slopes has 1,331 samples, each with 17 octaves. What a sample is must never change, or saved worlds and seams would break. So [a cube](../pkg/bplanet/cube.blood) gets the same bits with less work.
+
+- **Most samples only need a side.** A polynomial through 64 points guesses the distance, with a proven limit for its error. Where the guess is farther from zero than that, the sample is rock or air and nothing more is asked. The same goes for [tunnels](../pkg/bplanet/bores.blood). About 300 samples near the surface remain, the ends of crossed edges and their neighbours.
+- **[64 samples at a time](../pkg/bplanet/patch.blood), four in a register.** Each lane does the operations of the plain generator in its order. Near samples share the corners of the noise.
+- **Smooth octaves come from a polynomial too.** It is wrong by some micrometres at most, and a distance is rounded to a millimetre. Only a sample within that error of the next quantum, less than one in a hundred, needs all octaves.
+- **The choice of detail asks for less.** [Eight parts of a cube](../pkg/bplanet/family.blood) share the limits of each octave, and a part only computes the ones that can still change its answer. Cubes that are not due [wait in buckets](../pkg/bvoxel/agenda.blood) by the way the eye must go, without any order.
+
+Tests compare cubes of all levels, with seams and digs, to the ones from single samples, bit by bit. The plain generator stays as the definition.
+
 ## Picture
 
 [The renderer](../pkg/bvoxel-render) keeps the cubes on the GPU and draws them with one indirect call. Vertices are relative to a lattice point near the eye, where f32 is exact. Water particles become a smoothed depth image with refraction, as in bphysics.
@@ -33,7 +44,7 @@ Tests cut the power at every step of an append, a checkpoint and the first open.
 
 ## Bodies and water
 
-[Site](../pkg/bvoxel-physics/site.blood) copies the L0 samples around one fluid domain. Colliders and water read that copy, so they cannot disagree about the rock. Colliders are triangle meshes of 8 m. The water reads a signed distance field in which every brick owns a fixed slot, so a dig rewrites samples while the solver runs. Some vendored files have [local additions](../vendor/README.md#bvoxel-workspace) for this.
+[Site](../pkg/bvoxel-physics/site.blood) copies the L0 samples around one fluid domain. Colliders and water read that copy, so they cannot disagree about the rock. Colliders are triangle meshes of 8 m. The water reads a signed distance field in which every brick owns a fixed slot, so a dig rewrites samples while the solver runs. The [live fields](https://github.com/esshka/bcompute/blob/v0.2.0/docs/integration.md#layout-and-invariants) of bcompute are made for this.
 
 [A pool](../pkg/bvoxel-pool/pool.blood) is one such domain with water and a crate. The number of drops is part of the fluid shaders, so it is always the same and unused drops wait outside the water. Drops that reach a side or the bottom go there too.
 

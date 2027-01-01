@@ -29,7 +29,7 @@ priv const SLACK: f64 = 0.01
 @derive(Copy) priv struct Cell {
     state: State
     error_m: f64
-    /// The travel at which to look again. Other entries of the queue are stale.
+    /// The travel at which to look again. Other entries of the agenda are stale.
     due: u64 = 0
     queued: bool = false
 }
@@ -42,13 +42,13 @@ pub struct Tree {
     priv eye: Eye
     /// Length of the path of the eye, in micrometres.
     priv travel: u64 = 0
-    priv watch: std.BinaryHeap<Entry>
+    priv agenda: Agenda
     priv ready: std.BinaryHeap<Entry>
     priv touched: Set<Node>
 }
 
 pub fn Tree.new(roots: [Node], eye: Eye, judge: (Node) -> Verdict) -> Tree {
-    let t = Tree { cells: Map.new(), roots: roots.to_vec(), eye, watch: std.BinaryHeap.new(), ready: std.BinaryHeap.new(), touched: Set.new() }
+    let t = Tree { cells: Map.new(), roots: roots.to_vec(), eye, agenda: new_agenda(), ready: std.BinaryHeap.new(), touched: Set.new() }
     for n in roots { t.add(n, judge(n)) }
     t
 }
@@ -71,9 +71,10 @@ priv fn Tree.add(mut t: Tree, n: Node, v: Verdict) {
 priv fn split_m(c: Cell, e: Eye) -> f64 { std.f64.max(e.full_m, c.error_m * e.zoom / SPLIT_PX) }
 priv fn merge_m(c: Cell, e: Eye) -> f64 { std.f64.max(1.25 * e.full_m, c.error_m * e.zoom / MERGE_PX) }
 
-/// How far past its limit a cube is, as a ratio. Above 1 it must change.
-priv fn pressure(c: Cell, n: Node, e: Eye) -> f64 {
-    let d = std.f64.max(n.distance_m(e.at), 0.001)
+/// How far past its limit a cube is at a distance, as a ratio. Above 1 it must
+/// change.
+priv fn pressure(c: Cell, n: Node, e: Eye, distance_m: f64) -> f64 {
+    let d = std.f64.max(distance_m, 0.001)
     match c.state {
         .Leaf => if n.level == 0 { 0.0 } else { split_m(c, e) / d }
         .Split => d / merge_m(c, e)
@@ -82,20 +83,25 @@ priv fn pressure(c: Cell, n: Node, e: Eye) -> f64 {
 }
 
 // Queue a cube for a change now, or for the travel that could bring one.
-priv fn Tree.arm(mut t: Tree, n: Node) {
-    let .Some(c) = t.cells.lookup(n) else { return }
+priv fn Tree.arm(mut t: Tree, n: Node) { if t.cells.index_of_opt(n) is .Some(i) { t.arm_at(i, n) } }
+
+// The same with the place of the cube in the map.
+priv fn Tree.arm_at(mut t: Tree, i: u64, n: Node) {
+    let c = t.cells.values_view()[i]
     if c.queued || c.state is .Empty || (c.state is .Leaf && n.level == 0) { return }
-    let p = pressure(c, n, t.eye)
+    let d = n.distance_m(t.eye.at)
+    let p = pressure(c, n, t.eye, d)
     if p > 1.0 {
-        t.set(n, Cell { queued: true, ..c })
+        t.cells.with_value_mut(i) { mut v => v.queued = true }
         t.ready.push(Entry { rank: (1024.0 * std.f64.min(p, 1.0e12)).to_u64(), node: n })
         return
     }
     let limit = if c.state is .Leaf { split_m(c, t.eye) } else { merge_m(c, t.eye) }
-    let margin = std.f64.max((n.distance_m(t.eye.at) - limit).abs(), SLACK * limit)
-    let due = t.travel + (margin * 1000000.0).to_u64()
-    t.set(n, Cell { due, ..c })
-    t.watch.push(Entry { rank: std.u64.MAX - due, node: n })
+    let margin = std.f64.max((d - limit).abs(), SLACK * limit)
+    // At least one step later, so that no entry is due at once.
+    let due = t.travel + std.num.max((margin * 1000000.0).to_u64(), 1)
+    t.cells.with_value_mut(i) { mut v => v.due = due }
+    note(mut t.agenda, Appointment { due, node: n })
 }
 
 // The leaf which covers the place of n, if that is coarser than n.
@@ -170,12 +176,8 @@ pub fn Tree.follow(mut t: Tree, eye: Eye, budget: u64, judge: (Node) -> Verdict)
     let same = eye.zoom == t.eye.zoom && eye.full_m == t.eye.full_m
     t.eye = eye
     if !same { for n in t.cells.keys() { t.arm(n) } }
-    loop {
-        let .Some(top) = t.watch.peek_cloned() else { break }
-        let due = std.u64.MAX - top.rank
-        if due > t.travel { break }
-        let _ = t.watch.pop()
-        if t.cells.lookup(top.node) is .Some(c) { if c.due == due { t.arm(top.node) } }
+    for e in take_due(mut t.agenda, t.travel) {
+        if t.cells.index_of_opt(e.node) is .Some(i) { if t.cells.values_view()[i].due == e.due { t.arm_at(i, e.node) } }
     }
     while t.touched.len() < budget {
         let .Some(top) = t.ready.pop() else { break }
@@ -183,7 +185,7 @@ pub fn Tree.follow(mut t: Tree, eye: Eye, budget: u64, judge: (Node) -> Verdict)
         let .Some(c) = t.cells.lookup(n) else { continue }
         if !c.queued { continue }
         t.set(n, Cell { queued: false, ..c })
-        if pressure(c, n, t.eye) <= 1.0 { t.arm(n) } else if c.state is .Leaf { t.split(n, judge) } else { let _ = t.merge(n) }
+        if pressure(c, n, t.eye, n.distance_m(t.eye.at)) <= 1.0 { t.arm(n) } else if c.state is .Leaf { t.split(n, judge) } else { let _ = t.merge(n) }
     }
 }
 

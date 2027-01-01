@@ -1,0 +1,3 @@
+[submodule "vendor/bphysics"]
+	path = vendor/bphysics
+	url = https://github.com/esshka/bphysics

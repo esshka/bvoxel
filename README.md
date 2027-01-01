@@ -31,9 +31,11 @@ Each dig is on disk before it is visible. You can open a shaft under running wat
 
 Try the [live planet](https://esshka.github.io/bvoxel/live/) without installing anything. It is the same program compiled to WebAssembly and needs WebGPU in Chrome or Edge 137, Firefox 153, Safari 27 or newer. Its holes last until you leave the page.
 
-To run it natively, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. Dependencies are [vendored](vendor/README.md). Run from the repository root.
+To run it natively, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. [bphysics](https://github.com/esshka/bphysics) and [bcompute](https://github.com/esshka/bcompute) are [Git submodules](vendor/README.md), and nothing builds without them. In an existing clone, run `git submodule update --init --recursive`.
 
 ```sh
+git clone --recurse-submodules https://github.com/esshka/bvoxel
+cd bvoxel
 make explore
 ```
 
@@ -53,18 +55,18 @@ On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Lib
 
 ## Performance
 
-**Apple M1 Max · Earth at 1080p · at most 96 meshes per frame · 240 frames**
+**Ryzen 9 9950X · Earth at 1080p · at most 96 meshes per frame · 240 frames**
 
 | Camera path | p50 | p99 | Worst of 3 runs |
 |---|---:|---:|---:|
-| Stand on the ground | 0.0 ms | 0.0 ms | 0.0 ms |
-| Walk, 5 m/s | 1.1 ms | 2.7 ms | 7.2 ms |
-| Fly, 300 m/s at 250 m | 3.3 ms | 5.1 ms | 12.3 ms |
-| Fall from 4,000 km in 4 s | 3.9 ms | 5.8 ms | 15.1 ms |
+| Stand on the ground | 0.00 ms | 0.00 ms | 0.00 ms |
+| Walk, 5 m/s | 0.04 ms | 0.16 ms | 0.27 ms |
+| Fly, 300 m/s at 250 m | 0.23 ms | 0.38 ms | 0.47 ms |
+| Fall from 4,000 km in 4 s | 0.29 ms | 0.71 ms | 0.90 ms |
 
-This is the CPU time of `View.update` only, without drawing and physics. After a fast move, far detail comes some frames late.
+The 40,158 meshes around a place on the ground take 78 ms, or 0.9 s on one thread. This is the CPU time of `View.update` only, without drawing and physics. After a fast move, far detail comes some frames late.
 
-A dig that changes the rock under 107,229 water particles took 6 ms to save and cut and 14 ms for colliders and water field together with the upload, in a single run on a busy computer. See [all measurements and their limits](docs/benchmarks.md).
+A dig that changes the rock under 107,229 water particles took 6 ms to save and cut and 14 ms for colliders and water field together with the upload, in a single run on a busy Apple M1 Max. See [all measurements and their limits](docs/benchmarks.md).
 
 ## Run experiments
 
@@ -101,7 +103,7 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 | [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
 | [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) | Window, checked demo with water, timing of the view |
 | [explore-web](apps/explore-web) | Entry point of the window as a WebAssembly module for the live page |
-| [vendor](vendor/README.md) | The vendor directory of bphysics plus its two packages, with local additions |
+| [vendor](vendor/README.md) | bphysics v0.2.0 as a submodule, with bcompute, bgpu and bbox3d inside |
 | [site](site) | Static GitHub Pages landing and the live page |
 
 ## Verification and limits

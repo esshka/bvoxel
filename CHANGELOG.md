@@ -22,8 +22,22 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 - `bvoxel_world`: `View.update_by` takes the meshes from a function of the caller,
   `build` makes one, and `is_edited` tells whether it needs the digs.
 
+- `bvoxel`: `Grid`, `surface` and `seam_faces` make a mesh from samples of which
+  only the ones near the surface are known. `bplanet`: `Terrain.cube` finds those,
+  `Terrain.read` gives all samples of a box, and `Terrain.judge_near` keeps what
+  neighbours share. `bvoxel_world`: `build_all`.
+
 ### Changed
 
+- The view is 5 to 19 times faster with many threads, and its first load 10 to 14
+  times. On one thread it is 7 to 18 times. Meshes, saves and the generator are
+  the same to the last bit. See [the measurements](docs/benchmarks.md).
+- `View.finish` settles the detail before it builds, so it returns fewer meshes.
+- `bvoxel.mesh` takes at most 63 cells per side and 31 with seams, not 64.
+- bphysics 0.2.0 is a Git submodule in `vendor/bphysics`, with bcompute 0.2.0
+  inside. An existing clone needs `git submodule update --init --recursive`. The
+  namespaces `bcompute.gpu`, `mpm.gpu` and `bphysics.gpu` are now `bcompute_gpu`,
+  `mpm_gpu` and `bphysics_gpu`, also in the API of `bvoxel_gpu`.
 - `make` puts programs into `build/`. `out/` only has what they write.
 
 ## [0.1.0] - 2027-01-01

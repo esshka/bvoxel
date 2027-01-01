@@ -97,13 +97,13 @@ view_.invalidate(world.terrain(), change)</code></pre>
     </div>
     <div>
       <table>
-        <caption>View update, Apple M1 Max</caption>
+        <caption>View update, Ryzen 9 9950X</caption>
         <thead><tr><th scope="col">CPU ms / frame</th><th scope="col">p50</th><th scope="col">p99</th><th scope="col">Worst</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Stand</th><td>0.0</td><td>0.0</td><td>0.0</td></tr>
-          <tr><th scope="row">Walk, 5 m/s</th><td>1.1</td><td>2.7</td><td>7.2</td></tr>
-          <tr><th scope="row">Fly, 300 m/s</th><td>3.3</td><td>5.1</td><td>12.3</td></tr>
-          <tr><th scope="row">Fall, 4,000 km</th><td>3.9</td><td>5.8</td><td>15.1</td></tr>
+          <tr><th scope="row">Stand</th><td>0.00</td><td>0.00</td><td>0.00</td></tr>
+          <tr><th scope="row">Walk, 5 m/s</th><td>0.04</td><td>0.16</td><td>0.27</td></tr>
+          <tr><th scope="row">Fly, 300 m/s</th><td>0.23</td><td>0.38</td><td>0.47</td></tr>
+          <tr><th scope="row">Fall, 4,000 km</th><td>0.29</td><td>0.71</td><td>0.90</td></tr>
         </tbody>
       </table>
       <p class="note">Earth at 1080p, 240 frames per path. Worst frame of three runs. Drawing and physics are not included.</p>
@@ -113,7 +113,7 @@ view_.invalidate(world.terrain(), change)</code></pre>
     <div>
       <p class="tag">QUICK START</p>
       <h2>Dig your own hole</h2>
-      <p>Get the <a href="../README.md">source</a> and install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30">Blood 0.0.30</a>, Clang and Make. Dependencies ship with the workspace. Run from the repository root.</p>
+      <p>Get the <a href="../README.md">source</a> and install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30">Blood 0.0.30</a>, Clang and Make. Clone with <code>--recurse-submodules</code>, which brings bphysics and bcompute. Run from the repository root.</p>
       <p>Fly with <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, <kbd>Space</kbd> and <kbd>C</kbd>. Hold the left button to dig and press <kbd>F</kbd> to pour water.</p>
       <a href="../README.md#quick-start">All controls ↗</a>
     </div>

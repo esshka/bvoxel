@@ -1,0 +1,117 @@
+/// A quick look at the eight parts of a cube, one after another. What a noise
+/// can be in the whole cube also holds for a part, so most parts need little
+/// of their own.
+namespace bplanet
+
+// Wider than this in cells of the finest octave, a cube says too little.
+priv const FAMILY_CELLS: f64 = 64.0
+
+/// The limits of every octave in a cube, times its weight.
+@derive(Copy) priv struct Family {
+    /// No node has this level.
+    parent: bvoxel.Node = bvoxel.Node { level: 4294967295, at: bvoxel.Point { x: 0, y: 0, z: 0 } }
+    helps: bool = false
+    lo: [f64; 17] = [0.0; 17]
+    hi: [f64; 17] = [0.0; 17]
+    /// The octaves, widest limits first.
+    order: [u64; 17] = [0; 17]
+}
+
+priv fn family_of(p: Planet, mut probe: Probe, parent: bvoxel.Node) -> Family {
+    let out = Family { parent }
+    let box = parent.samples()
+    let (ax, ay, az) = metres(box.lo)
+    let (bx, by, bz) = metres(box.hi)
+    let lo: [f64; 3] = [ax, ay, az]
+    let hi: [f64; 3] = [bx, by, bz]
+    let (near, _) = radial_range(lo, hi)
+    if near <= 0.5 * p.radius_m || (bx - ax) * 131072.0 > FAMILY_CELLS * near { return out }
+    out.helps = true
+    let c = cone(lo, hi, near)
+    let weight = p.relief_m
+    for k in 0..CAVES {
+        let (a, b) = noise_limits(mut probe.octaves[k], mix(p.seed, k), c)
+        c.lo = c.lo + c.lo
+        c.hi = c.hi + c.hi
+        // A little for the rounding of the cones.
+        out.lo[k] = weight * a - 1.0e-7
+        out.hi[k] = weight * b + 1.0e-7
+        weight *= GAIN
+        let width = out.hi[k] - out.lo[k]
+        let i = k
+        while i > 0 {
+            let other = out.order[i - 1]
+            if out.hi[other] - out.lo[other] >= width { break }
+            out.order[i] = other
+            i -= 1
+        }
+        out.order[i] = k
+    }
+    out
+}
+
+/// The same answers as glance at the samples of a cube.
+priv fn glance_at(p: Planet, mut probe: Probe, n: bvoxel.Node) -> Glance {
+    let parent = n.parent()
+    if probe.family.parent != parent { probe.family = family_of(p, mut probe, parent) }
+    let box = n.samples()
+    if !probe.family.helps { return glance(p, mut probe, box) }
+    let (ax, ay, az) = metres(box.lo)
+    let (bx, by, bz) = metres(box.hi)
+    let lo: [f64; 3] = [ax, ay, az]
+    let hi: [f64; 3] = [bx, by, bz]
+    let (near, far) = radial_range(lo, hi)
+    let (low, high) = (near - p.radius_m, far - p.radius_m)
+    let (from, to, order) = (probe.family.lo, probe.family.hi, probe.family.order)
+    // Limits for the least height of the survey, and for the most.
+    let least: [f64; 2] = [0.0; 2]
+    for k in 0..CAVES {
+        least[0] += from[k]
+        least[1] += to[k]
+    }
+    let most = least
+    let c = cone(lo, hi, near)
+    let cave: Option<f64> = .None
+    for i in 0..CAVES {
+        // Above the ground, or too deep for caves.
+        if low - most[1] > 0.01 { return Glance { surface: false, buried: false } }
+        if high - least[0] < -CAVE_DEPTH - 0.01 { return Glance { surface: false, buried: true } }
+        if low - most[0] < -0.00001 && high - least[1] > 0.00001 { return Glance { surface: true, buried: false } }
+        if high - least[0] < -0.01 {
+            let limit = if cave is .Some(m) { m } else { near_caves(p, mut probe.caves, lo, hi) }
+            cave = .Some(limit)
+            if limit < -0.01 { return Glance { surface: false, buried: true } }
+            if limit >= 0.0 && high - least[1] > -CAVE_DEPTH + 0.01 { return Glance { surface: true, buried: true } }
+        }
+        // The limits of the part itself in place of the widest ones.
+        let k = order[i]
+        let scale = std.simd.f64x4.splat((1u64 << k).to_f64())
+        let (a, b) = noise_limits(mut probe.octaves[k], mix(p.seed, k), Span { lo: c.lo * scale, hi: c.hi * scale })
+        let weight = p.relief_m * POWERS[k]
+        least[0] += weight * a - from[k]
+        least[1] += weight * a - to[k]
+        most[0] += weight * b - from[k]
+        most[1] += weight * b - to[k]
+    }
+    glance(p, mut probe, box)
+}
+
+// cave_limit but for rounding.
+priv fn near_caves(p: Planet, mut corners: [Corners; 2], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let box = span_of([lo[0] / CAVE_SCALE, lo[1] / CAVE_SCALE, lo[2] / CAVE_SCALE], [hi[0] / CAVE_SCALE, hi[1] / CAVE_SCALE, hi[2] / CAVE_SCALE])
+    let sum = 0.0f64
+    for k in 0..2u64 {
+        let (a, b) = noise_limits(mut corners[k], mix(p.seed, 101 + k), box)
+        let least = std.f64.max(std.f64.max(a, -b), 0.0)
+        sum += least * least
+    }
+    CAVE_WIDTH - CAVE_STEEP * sum.sqrt()
+}
+
+// GAIN to the power of each octave.
+priv fn powers() -> [f64; 17] {
+    let out: [f64; 17] = [1.0; 17]
+    for k in 1..17u64 { out[k] = out[k - 1] * GAIN }
+    out
+}
+priv const POWERS: [f64; 17] = powers()

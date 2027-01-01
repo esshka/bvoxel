@@ -2,7 +2,17 @@
 namespace bvoxel
 
 /// 8^3 cells of 0.25 * 2^level m. `at` counts such cubes from the centre.
-@derive(Copy, Eq, Hash, Ord, Show) pub struct Node { pub level: u32, pub at: Point }
+@derive(Copy, Eq, Ord, Show) pub struct Node { pub level: u32, pub at: Point }
+
+// The tree asks for about a thousand cubes in a frame. Here no product waits
+// for the one before, and the map mixes the bits again.
+impl std.Hash for Node {
+    @overflow(wrap)
+    fn hash(n: Node) -> u64 {
+        n.at.x.cast_unsigned() * 0x9E3779B97F4A7C15 + n.at.y.cast_unsigned() * 0xC2B2AE3D27D4EB4F +
+            n.at.z.cast_unsigned() * 0x165667B19E3779F9 + n.level.to_u64() * 0xD6E8FEB86659FD93
+    }
+}
 
 pub fn Node.child(n: Node, i: u32) -> Node {
     Node { level: n.level - 1, at: n.at.scale(2).add(Point.new((i & 1).to_i64(), ((i >> 1) & 1).to_i64(), (i >> 2).to_i64())) }

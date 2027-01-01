@@ -29,14 +29,8 @@ priv const COARSE: [u64; 4] = [0, 2, 6, 8]
 priv struct Builder {
     n: u32
     seams: u8
-    values: Vec<i32>
     slots: Vec<u32>
     mesh: Mesh
-}
-
-priv fn Builder.value(b: Builder, x: u32, y: u32, z: u32) -> i32 {
-    let s = b.n + 3
-    b.values[(x + 1 + s * (y + 1 + s * (z + 1))).to_u64()]
 }
 
 /// Where the surface crosses an edge, in 1/256 of it from the low end.
@@ -78,61 +72,68 @@ priv fn blend_normal(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [x / length, y / length, z / length]
 }
 
-priv fn Builder.gradient(b: Builder, x: u32, y: u32, z: u32) -> [f32; 3] {
-    let s = (b.n + 3).to_u64()
-    let i = (x + 1).to_u64() + s * ((y + 1).to_u64() + s * (z + 1).to_u64())
-    let v = b.values.view_of()
-    [(v[i + 1] - v[i - 1]).to_f32(), (v[i + s] - v[i - s]).to_f32(), (v[i + s * s] - v[i - s * s]).to_f32()]
+priv fn slope(g: Grid, at: u64, steps: [u64; 3]) -> [f32; 3] {
+    let v = g.values.view_of()
+    [(v[at + steps[0]] - v[at - steps[0]]).to_f32(), (v[at + steps[1]] - v[at - steps[1]]).to_f32(), (v[at + steps[2]] - v[at - steps[2]]).to_f32()]
 }
 
 /// The vertex on the edge from lattice point (x, y, z) along an axis.
-priv fn Builder.edge(mut b: Builder, x: u32, y: u32, z: u32, axis: u32,
-                     rock: (i32, i32, i32) -> u16) -> u32 {
+priv fn Builder.edge(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, axis: u32, rock: (u64, u64) -> u16) -> u32 {
     let s = b.n + 1
     let slot = (axis + 3 * (x + s * (y + s * z))).to_u64()
     if b.slots[slot] != NONE { return b.slots[slot] }
-    let hx = x + (if axis == 0 { 1u32 } else { 0u32 })
-    let hy = y + (if axis == 1 { 1u32 } else { 0u32 })
-    let hz = z + (if axis == 2 { 1u32 } else { 0u32 })
-    let low = b.value(x, y, z)
-    let t = crossing(low, b.value(hx, hy, hz))
+    let steps: [u64; 3] = [1, g.w, g.w * g.h]
+    let i = (x + 1).to_u64() + g.w * ((y + 1).to_u64() + g.h * (z + 1).to_u64())
+    let j = i + steps[axis.to_u64()]
+    let low = g.values[i]
+    let t = crossing(low, g.values[j])
     let at: [i32; 3] = [x.to_i32() * UNIT, y.to_i32() * UNIT, z.to_i32() * UNIT]
     at[axis.to_u64()] += 4 * t
-    let normal = blend_normal(b.gradient(x, y, z), b.gradient(hx, hy, hz), t.to_f32() / 256.0)
-    let material = if low < 0 { rock(2 * x.to_i32(), 2 * y.to_i32(), 2 * z.to_i32()) } else {
-        rock(2 * hx.to_i32(), 2 * hy.to_i32(), 2 * hz.to_i32())
-    }
+    let normal = blend_normal(slope(g, i, steps), slope(g, j, steps), t.to_f32() / 256.0)
+    let material = rock(0, if low < 0 { i } else { j })
     let id = b.mesh.vertices.len().to_u32()
     b.mesh.vertices.push(Vertex { at: inset(at, b.n, b.seams), normal, material })
     b.slots[slot] = id
     id
 }
 
+@inline priv fn same(a: [i32; 3], b: [i32; 3]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] }
+
 priv fn Builder.triangle(mut b: Builder, i: u32, j: u32, k: u32, flip: bool) {
     let p = b.mesh.vertices[i.to_u64()].at
     let q = b.mesh.vertices[j.to_u64()].at
     let r = b.mesh.vertices[k.to_u64()].at
-    if p == q || q == r || p == r { return }
+    if same(p, q) || same(q, r) || same(p, r) { return }
     b.mesh.indices.push(i)
     b.mesh.indices.push(if flip { k } else { j })
     b.mesh.indices.push(if flip { j } else { k })
 }
 
-priv fn Builder.cell(mut b: Builder, x: u32, y: u32, z: u32, rock: (i32, i32, i32) -> u16) {
-    let code = 0u32
-    for c in 0..8u32 {
-        if b.value(x + (c & 1), y + ((c >> 1) & 1), z + (c >> 2)) < 0 { code |= 1u32 << c }
+// The cells of one row, between four rows of samples.
+priv fn Builder.cells(mut b: Builder, g: Grid, y: u32, z: u32, rock: (u64, u64) -> u16) {
+    let at = (y + 1).to_u64() + g.h * (z + 1).to_u64()
+    let rows: [u64; 4] = [g.rock[at], g.rock[at + 1], g.rock[at + g.h], g.rock[at + g.h + 1]]
+    let some = rows[0] | rows[1] | rows[2] | rows[3]
+    let all = rows[0] & rows[1] & rows[2] & rows[3]
+    let open = (some | (some >> 1)) & ~(all & (all >> 1)) & low_bits(b.n.to_u64())
+    while open != 0 {
+        let x = std.u64.trailing_zeros(open)
+        open &= open - 1
+        let code = ((rows[0] >> x) & 3) | (((rows[1] >> x) & 3) << 2) | (((rows[2] >> x) & 3) << 4) | (((rows[3] >> x) & 3) << 6)
+        b.cell(g, x.to_u32(), y, z, code, rock)
     }
-    if code == 0 || code == 255 { return }
-    let data = 16 * CELL_CLASS[code.to_u64()].to_u64()
+}
+
+priv fn Builder.cell(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, code: u64, rock: (u64, u64) -> u16) {
+    let data = 16 * CELL_CLASS[code].to_u64()
     let counts = CELL_DATA[data].to_u64()
     let ids: [u32; 12] = [0; 12]
     for i in 0..counts / 16 {
-        let pair = CELL_EDGES[12 * code.to_u64() + i].to_u32()
+        let pair = CELL_EDGES[12 * code + i].to_u32()
         let c = pair / 16
         // The two corners differ in one bit, the axis of the edge.
         let axis = ((pair % 16) ^ c) / 2
-        ids[i] = b.edge(x + (c & 1), y + ((c >> 1) & 1), z + (c >> 2), axis, rock)
+        ids[i] = b.edge(g, x + (c & 1), y + ((c >> 1) & 1), z + (c >> 2), axis, rock)
     }
     for t in 0..counts % 16 {
         let d = data + 1 + 3 * t
@@ -140,53 +141,61 @@ priv fn Builder.cell(mut b: Builder, x: u32, y: u32, z: u32, rock: (i32, i32, i3
     }
 }
 
-/// A face of the cube with its own 2D coordinates, in half cells.
-@derive(Copy) priv struct Face { axis: u64, high: bool, depth: i32 }
+/// A face of the cube. Its grid has u along the next axis, v along the one
+/// after that, and the depth along `axis`, all in half cells from -1.
+@derive(Copy) pub struct Face { pub axis: u64, pub high: bool }
 
-priv fn Face.at(f: Face, u: i32, v: i32) -> [i32; 3] {
-    let p: [i32; 3] = [f.depth; 3]
+/// The faces with seams, in the order of their grids.
+pub fn seam_faces(seams: u8) -> Vec<Face> {
+    let out: Vec<Face> = []
+    for i in 0..FACES { if (seams.to_u32() >> i) & 1 == 1 { out.push(Face { axis: (i / 2).to_u64(), high: i % 2 == 1 }) } }
+    out
+}
+
+/// Half cells from the low corner of a cube of n^3 cells.
+pub fn Face.place(f: Face, n: u32, u: i32, v: i32, w: i32) -> [i32; 3] {
+    let p: [i32; 3] = [0; 3]
+    p[f.axis] = (if f.high { 2 * n.to_i32() } else { 0 }) + w
     p[(f.axis + 1) % 3] = u
     p[(f.axis + 2) % 3] = v
     p
 }
 
-priv fn slope(p: [i32; 3], value: (i32, i32, i32) -> i32) -> [f32; 3] {
-    [(value(p[0] + 1, p[1], p[2]) - value(p[0] - 1, p[1], p[2])).to_f32(),
-     (value(p[0], p[1] + 1, p[2]) - value(p[0], p[1] - 1, p[2])).to_f32(),
-     (value(p[0], p[1], p[2] + 1) - value(p[0], p[1], p[2] - 1)).to_f32()]
-}
+/// A face while its seam is made, and the steps to the next sample of its
+/// grid along the three axes of the cube.
+@derive(Copy) priv struct Sheet { face: Face, id: u64, steps: [u64; 3] }
 
-priv fn Builder.fine_edge(mut b: Builder, p: [i32; 3], q: [i32; 3], low: i32, high: i32,
-                          value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) -> u32 {
+priv fn Builder.fine_edge(mut b: Builder, g: Grid, s: Sheet, i: u64, j: u64, rock: (u64, u64) -> u16) -> u32 {
+    let (low, high) = (g.values[i], g.values[j])
     let t = crossing(low, high)
+    let p = s.face.place(b.n, (i % g.w).to_i32() - 1, (i / g.w % g.h).to_i32() - 1, 0)
+    let q = s.face.place(b.n, (j % g.w).to_i32() - 1, (j / g.w % g.h).to_i32() - 1, 0)
     let at: [i32; 3] = [0; 3]
     for a in 0..3u64 { at[a] = p[a] * (UNIT / 2) + (q[a] - p[a]) * 2 * t }
-    let normal = blend_normal(slope(p, value), slope(q, value), t.to_f32() / 256.0)
-    let material = if low < 0 { rock(p[0], p[1], p[2]) } else { rock(q[0], q[1], q[2]) }
+    let normal = blend_normal(slope(g, i, s.steps), slope(g, j, s.steps), t.to_f32() / 256.0)
+    let material = rock(s.id, if low < 0 { i } else { j })
     b.mesh.vertices.push(Vertex { at, normal, material })
     b.mesh.vertices.len().to_u32() - 1
 }
 
-priv fn Builder.seam(mut b: Builder, f: Face, value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) {
-    let n = b.n.to_i32()
-    let side = (2 * n + 1).to_u64()
-    let samples: Vec<i32> = Vec.with_capacity(side * side)
-    for v in 0..=2 * n {
-        for u in 0..=2 * n {
-            let p = f.at(u, v)
-            samples.push(value(p[0], p[1], p[2]))
-        }
-    }
-    let slots = Vec.filled(2 * side * side, NONE)
+priv fn Builder.seam(mut b: Builder, grids: [Grid], f: Face, id: u64, rock: (u64, u64) -> u16) {
+    let g: view Grid = grids[id]
+    let sheet = Sheet { face: f, id, steps: [0; 3] }
+    sheet.steps[f.axis] = g.w * g.h
+    sheet.steps[(f.axis + 1) % 3] = 1
+    sheet.steps[(f.axis + 2) % 3] = g.w
+    let slots = Vec.filled(2 * g.w * g.h, NONE)
     for j in 0..b.n.to_u64() {
+        let rows: [u64; 3] = [g.rock[2 * j + 1 + g.h], g.rock[2 * j + 2 + g.h], g.rock[2 * j + 3 + g.h]]
         for i in 0..b.n.to_u64() {
-            let first = 2 * i + side * 2 * j
             let code = 0u64
             for c in 0..9u64 {
                 let k = SEAM_ORDER[c]
-                if samples[first + k % 3 + side * (k / 3)] < 0 { code |= 1u64 << c }
+                code |= ((rows[k / 3] >> (2 * i + k % 3)) & 1) << c
             }
             if code == 0 || code == 511 { continue }
+            // The sample of the low corner in the middle layer.
+            let first = 2 * i + 1 + g.w * (2 * j + 1 + g.h)
             let class = SEAM_CLASS[code].to_u64()
             let data = 37 * (class & 127)
             let counts = SEAM_DATA[data].to_u64()
@@ -197,19 +206,15 @@ priv fn Builder.seam(mut b: Builder, f: Face, value: (i32, i32, i32) -> i32, roc
                 let c = pair % 16
                 if a >= 9 {
                     let from = COARSE[a - 9]
-                    let p = f.at((2 * i + from % 3).to_i32(), (2 * j + from / 3).to_i32())
+                    let p = f.place(b.n, (2 * i + from % 3).to_i32(), (2 * j + from / 3).to_i32(), 0)
                     let along = if COARSE[c - 9] - from == 2 { (f.axis + 1) % 3 } else { (f.axis + 2) % 3 }
-                    ids[e] = b.edge((p[0] / 2).to_u32(), (p[1] / 2).to_u32(), (p[2] / 2).to_u32(), along.to_u32(), rock)
+                    ids[e] = b.edge(grids[0], (p[0] / 2).to_u32(), (p[1] / 2).to_u32(), (p[2] / 2).to_u32(), along.to_u32(), rock)
                     continue
                 }
-                let low = first + a % 3 + side * (a / 3)
-                let high = first + c % 3 + side * (c / 3)
-                let slot = 2 * low + (if c - a == 1 { 0u64 } else { 1u64 })
-                if slots[slot] == NONE {
-                    let p = f.at((low % side).to_i32(), (low / side).to_i32())
-                    let q = f.at((high % side).to_i32(), (high / side).to_i32())
-                    slots[slot] = b.fine_edge(p, q, samples[low], samples[high], value, rock)
-                }
+                let low = first + a % 3 + g.w * (a / 3)
+                let high = first + c % 3 + g.w * (c / 3)
+                let slot = 2 * (low - g.w * g.h) + (if c - a == 1 { 0u64 } else { 1u64 })
+                if slots[slot] == NONE { slots[slot] = b.fine_edge(g, sheet, low, high, rock) }
                 ids[e] = slots[slot]
             }
             let flip = (class >= 128) != f.high
@@ -221,29 +226,65 @@ priv fn Builder.seam(mut b: Builder, f: Face, value: (i32, i32, i32) -> i32, roc
     }
 }
 
-/// Surface of n^3 cells. Both callbacks take HALF cells from the low corner.
-/// Odd coordinates are only read on seam faces, at most one step outside.
-/// value is the signed distance in quanta, negative in the rock.
-pub fn mesh(n: u32, seams: u8, value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) -> Mesh
-    requires n >= 1 && n <= 64 {
-    let values: Vec<i32> = Vec.with_capacity(((n + 3) * (n + 3) * (n + 3)).to_u64())
-    let last = n.to_i32() + 1
-    for z in -1..=last {
-        for y in -1..=last {
-            for x in -1..=last { values.push(value(2 * x, 2 * y, 2 * z)) }
-        }
-    }
+/// Samples per side of the grid of a cube, and of the grid of a face.
+pub fn cube_side(n: u32) -> u64 { (n + 3).to_u64() }
+pub fn face_side(n: u32) -> u64 { (2 * n + 3).to_u64() }
+
+/// Surface of n^3 cells. The first grid has the corners of the cells from -1
+/// to n + 1. Then comes one for each face with a seam, in half cells, three
+/// layers deep. `rock` gives the material of a sample in the rock, from the
+/// number of the grid and the place in its values.
+pub fn surface(n: u32, seams: u8, grids: [Grid], rock: (u64, u64) -> u16) -> Mesh
+    requires n >= 1 && n <= (if seams == 0 { 63u32 } else { 31u32 }) && grids.len() >= 1 && grids[0].w == cube_side(n) {
+    if seams == 0 && !grids[0].crossed() { return Mesh {} }
     let points = ((n + 1) * (n + 1) * (n + 1)).to_u64()
-    let b = Builder { n, seams, values: move values, slots: Vec.filled(3 * points, NONE), mesh: Mesh {} }
-    for z in 0..n {
-        for y in 0..n {
-            for x in 0..n { b.cell(x, y, z, rock) }
+    let b = Builder { n, seams, slots: Vec.filled(3 * points, NONE), mesh: Mesh {} }
+    for z in 0..n { for y in 0..n { b.cells(grids[0], y, z, rock) } }
+    if seams != 0 {
+        let id = 1u64
+        for f in seam_faces(seams) {
+            b.seam(grids, f, id, rock)
+            id += 1
         }
-    }
-    for i in 0..FACES {
-        if (seams.to_u32() >> i) & 1 == 0 { continue }
-        let high = i % 2 == 1
-        b.seam(Face { axis: (i / 2).to_u64(), high, depth: if high { 2 * n.to_i32() } else { 0 } }, value, rock)
     }
     move b.mesh
+}
+
+/// The same with every sample asked from `value`, the signed distance in
+/// quanta, negative in the rock. Both callbacks take HALF cells from the low
+/// corner. Odd coordinates are only read on seam faces, at most one step outside.
+pub fn mesh(n: u32, seams: u8, value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) -> Mesh
+    requires n >= 1 && n <= (if seams == 0 { 63u32 } else { 31u32 }) {
+    meet(n, seams, sampled(n, seams, value), rock)
+}
+
+priv fn sampled(n: u32, seams: u8, value: (i32, i32, i32) -> i32) -> Vec<Grid> {
+    let side = cube_side(n)
+    let cube = Grid.new(side, side, side)
+    fill_grid(mut cube) { x, y, z => value(2 * x, 2 * y, 2 * z) }
+    let grids: Vec<Grid> = []
+    grids.push(move cube)
+    for f in seam_faces(seams) {
+        let sheet = Grid.new(face_side(n), face_side(n), 3)
+        fill_grid(mut sheet) { u, v, w =>
+            let p = f.place(n, u, v, w)
+            value(p[0], p[1], p[2])
+        }
+        grids.push(move sheet)
+    }
+    grids
+}
+
+// The place of a sample in half cells, from its grid and its index there.
+priv fn meet(n: u32, seams: u8, grids: [Grid], rock: (i32, i32, i32) -> u16) -> Mesh
+    requires n >= 1 && n <= (if seams == 0 { 63u32 } else { 31u32 }) && grids.len() >= 1 {
+    let faces = seam_faces(seams)
+    surface(n, seams, grids) { id, at =>
+        let w = if id == 0 { cube_side(n) } else { face_side(n) }
+        let (u, v, d) = ((at % w).to_i32() - 1, (at / w % w).to_i32() - 1, (at / w / w).to_i32() - 1)
+        if id == 0 { rock(2 * u, 2 * v, 2 * d) } else {
+            let p = faces[id - 1].place(n, u, v, d)
+            rock(p[0], p[1], p[2])
+        }
+    }
 }
