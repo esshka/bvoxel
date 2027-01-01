@@ -2,3 +2,4 @@ vendor/** linguist-vendored -whitespace
 *.blood text eol=lf
 pkg/bvoxel/tables.blood linguist-generated
 pkg/bvoxel/seam_tables.blood linguist-generated
+site/** linguist-documentation

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="case" x1="0" y1="0" x2=".3" y2="1">
+  <stop stop-color="#2d4355"/><stop offset="1" stop-color="#0b1725"/>
+ </linearGradient>
+ <linearGradient id="grass" x1="0" y1="0" x2=".5" y2="1">
+  <stop stop-color="#b4e36a"/><stop offset="1" stop-color="#4f8f34"/>
+ </linearGradient>
+ <linearGradient id="rock" x1="0" y1="0" x2=".4" y2="1">
+  <stop stop-color="#7c685c"/><stop offset="1" stop-color="#3a2f2d"/>
+ </linearGradient>
+ <linearGradient id="water" x1="0" y1="0" x2=".3" y2="1">
+  <stop stop-color="#65f7f1"/><stop offset="1" stop-color="#0093ce"/>
+ </linearGradient>
+ <clipPath id="planet"><circle cx="512" cy="508" r="318"/></clipPath>
+</defs>
+<rect x="80" y="88" width="864" height="864" rx="202" fill="#001123" opacity=".24"/>
+<rect x="80" y="76" width="864" height="864" rx="202" fill="url(#case)" stroke="#436076" stroke-width="5"/>
+<circle cx="512" cy="508" r="352" fill="#6fc7ff" opacity=".2"/>
+<circle cx="512" cy="508" r="318" fill="url(#grass)"/>
+<circle cx="512" cy="508" r="272" fill="#d58a3f"/>
+<circle cx="512" cy="508" r="236" fill="url(#rock)"/>
+<g clip-path="url(#planet)" fill="none" stroke-linecap="round">
+ <path d="M512 300V560" stroke="#0b1725" stroke-width="92"/>
+ <path d="M430 596L606 636" stroke="#0b1725" stroke-width="164"/>
+ <circle cx="512" cy="200" r="142" fill="#15283a"/>
+ <path d="M512 330V560" stroke="url(#water)" stroke-width="56"/>
+ <path d="M512 320V570" stroke="#35cfe6" stroke-width="56"/>
+ <path d="M358 612A82 82 0 0 0 412 676L588 716A82 82 0 0 0 684 652Z" fill="url(#water)" stroke="none"/>
+</g>
+<rect x="556" y="588" width="76" height="76" rx="8" fill="#ffb648" transform="rotate(13 594 626)"/>
+</svg>

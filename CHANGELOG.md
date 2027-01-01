@@ -11,6 +11,16 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ## [Unreleased]
 
+### Added
+
+- A landing page for GitHub Pages, and guides for integration, design and
+  measurements in `docs/`.
+- `make mac-app` and `make bundle`: `explore` as an application for macOS.
+
+### Changed
+
+- `make` puts programs into `build/`. `out/` only has what they write.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added

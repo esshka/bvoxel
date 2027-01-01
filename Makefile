@@ -1,12 +1,15 @@
 BLOOD ?= blood
+ARGS ?=
+APP = build/bvoxel.app/Contents
+SOURCES := $(shell find pkg apps vendor -name '*.blood')
 
-.PHONY: all check test demo flight explore
+.PHONY: all check test demo flight explore mac-app bundle icon
 
-all: out/mine
+all: build/explore build/mine build/flight
 
-out/mine: workspace.blood $(shell find pkg apps vendor -name '*.blood')
-	mkdir -p out
-	$(BLOOD) build mine.main -o $@
+build/%: workspace.blood $(SOURCES)
+	mkdir -p build
+	$(BLOOD) build --release $*.main -o $@
 
 check:
 	$(BLOOD) check
@@ -17,22 +20,38 @@ test:
 	$(BLOOD) test pkg apps --release
 	$(BLOOD) test vendor/mpm-gpu/live_tests.blood --release
 
-out/flight: workspace.blood $(shell find pkg apps vendor -name '*.blood')
-	mkdir -p out
-	$(BLOOD) build flight.main -o $@
-
-out/explore: workspace.blood $(shell find pkg apps vendor -name '*.blood')
-	mkdir -p out
-	$(BLOOD) build explore.main -o $@
-
 # A window on the planet. The holes are kept in saves/earth.
-explore: out/explore
-	./out/explore
+explore: build/explore
+	./build/explore $(ARGS)
 
-flight: out/flight
-	./out/flight
+flight: build/flight
+	./build/flight $(ARGS)
 
 # Digs a mine, floods it, saves, opens it again. Pictures go to out/pictures.
-demo: out/mine
+demo: build/mine
 	rm -rf out/save
-	./out/mine out/save out/pictures
+	mkdir -p out
+	./build/mine out/save out/pictures
+
+# The app starts in /, so its launcher names a save directory.
+mac-app: build/explore
+	mkdir -p $(APP)/MacOS $(APP)/Resources
+	cp apps/explore/macos/Info.plist $(APP)/Info.plist
+	cp apps/explore/macos/AppIcon.icns $(APP)/Resources/AppIcon.icns
+	cp pkg/bvoxel/TRANSVOXEL-LICENSE $(APP)/Resources/Transvoxel-LICENSE
+	cp vendor/LICENSE $(APP)/Resources/bgpu-LICENSE
+	cp vendor/THIRD-PARTY-NOTICES.md $(APP)/Resources/bgpu-NOTICES.md
+	cp vendor/bbox3d/LICENSE $(APP)/Resources/bbox3d-LICENSE
+	cp vendor/bbox3d/THIRD-PARTY-NOTICES.md $(APP)/Resources/bbox3d-NOTICES.md
+	cp build/explore $(APP)/MacOS/explore
+	install -m 755 apps/explore/macos/launch.sh $(APP)/MacOS/bvoxel
+	codesign --force --sign - --timestamp=none $(APP)/MacOS/explore
+	codesign --force --sign - --timestamp=none build/bvoxel.app
+	codesign --verify --strict build/bvoxel.app
+
+bundle: mac-app
+	mkdir -p out
+	ditto -c -k --keepParent build/bvoxel.app out/bvoxel-macos-arm64.zip
+
+icon:
+	sh tools/icon.sh
