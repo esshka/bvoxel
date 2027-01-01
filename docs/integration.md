@@ -39,7 +39,24 @@ if !tasks.is_empty() { g.learn(tasks, bvoxel.world.measure_all(planet, tasks)) }
 else if g.advance(12) is .Some(s) { renderer.put_window(s.window, s.pixels) }
 ```
 
-`Geography.climate`, `biome` and `is_sea` answer for any direction and need no GPU. `is_sea` is exact to 50 m in the region that the eye has reached, and to 26 km elsewhere. Call `finish` before you ask about another place. `Scene.in_sea` comes from `Geography.in_sea`, and `Scene.time_s` moves the waves. A profile without `living` has no geography, and a renderer without a globe draws as in version 0.1.
+`Geography.climate`, `biome` and `is_sea` answer for any direction and need no GPU. `is_sea` is exact to 50 m in the region that the eye has reached, and to 26 km elsewhere. Call `finish` before you ask about another place. `Scene.in_sea` comes from `Geography.in_sea`, and `Scene.time_s` moves the waves. For the sea in tunnels and pits keep a `Flood`:
+
+```blood
+let flood = bvoxel.world.Flood.new(world.terrain(), l)
+
+// After each dig
+flood.publish(world.terrain(), l, change)
+
+// Each frame, before View.take_changes
+if flood.advance(world.terrain(), g, 48) is .Some(box) { view_.touch(box) }
+
+// For each changed cube
+renderer.put(n, mesh, flood.shore(g, n, mesh))?
+```
+
+`Flood.holds` tells whether a point is in this water, for `Scene.in_sea` and `Props.in_sea`.
+
+A profile without `living` has no geography, and a renderer without a globe draws as in version 0.1.
 
 ## One dig in a running game
 

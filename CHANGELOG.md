@@ -26,6 +26,16 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   sea you begin at the next good land. A save that does not open is explained in
   words and never changed.
 - `survey`: checks the sea and the climate, and takes the pictures of the route.
+  `--look` can show the digs of a saved world.
+- The sea fills what somebody dug below its height, if there is a way for it.
+  `bvoxel_world`: `Flood`, `View.touch` and `Geography.spot`. `bvoxel_render`: a
+  fourth argument for `Renderer.put`, and `Scene.flash`.
+- `agent`: the game as a server of the Model Context Protocol, with one world that
+  stays open. Look, play, dig, pour, probe, slice, rewind and verify. It shares
+  `Game` with `explore`. `tools/agent.mjs` starts it, and again after each build.
+  It needs the packages `mcp` and `mcp.stdio` of Blood, see `package.lock`.
+- `explore`: a photo with the key **P** or F12. The file has the world and the
+  camera as a comment. `bvoxel_render.png` takes such a comment.
 - `bplanet`: `Planet.heights` for many points at once, `Planet.height_near`, and
   `Planet.snowy`. `bvoxel_store`: `identity`.
 

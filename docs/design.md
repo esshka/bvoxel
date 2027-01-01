@@ -44,7 +44,9 @@ Everything else follows from the heights of the generator and can be made again.
 
 The cover is not in the rock. A pixel gets it from its direction, height and slope, and only if it still is the first ground. For that each vertex knows the height that the ground had before any dig. A wall, a tunnel or a cut shows the soil or the rock that is there.
 
-[The sea](../pkg/bvoxel-render/shaders/sea.blood) has no mesh. Where a ray comes from the air and crosses the height of the sea before it meets rock, there is water, if the sea can be there. A shaft beside the beach has a column of rock that starts over the sea, so it is dry at any depth.
+[The sea](../pkg/bvoxel-render/shaders/sea.blood) has no mesh. Where a ray comes from the air and crosses the height of the sea before it meets rock, there is water, if the sea can be there. A shaft beside the beach has a column of rock that starts over the sea, so it is dry at any depth, until there is a way for the water.
+
+[The flood](../pkg/bvoxel-world/flood.blood) finds that way. It goes from the sea through the open samples below its height, over the bricks that somebody dug and up to 16 to 32 m into the caves around them. Everything that it reaches is full up to the sea. It only needs the rock and the charts, so a save has nothing of it, and the order of the digs does not matter. A dig asks for its own bricks only. The vertices at the water get a mark, and there the shader draws the sea also where the land was dry.
 
 Tunnels make the distance in the rock too short. So a mesh of coarse cells lies under the real ground, 8 m for cells of 64 m. Sea and climate use the real height from the vertices, and a coast does not move with the level of detail.
 
@@ -78,6 +80,6 @@ The journal is the same too, but on a file system in memory. Holes last until yo
 - The sun has no shadows, so a deep shaft is lit from one side.
 - Meshes are built on the CPU. The [GPU kernel](../pkg/bvoxel-gpu/mask.blood) only classifies cells so far.
 - Rock that is cut free stays in the air. Water is not saved.
-- The sea does not flow. A tunnel from the sea stays dry, and nothing floats in it. A hole under the ground of the sea looks dry from inside and full from above.
+- The sea fills a hole at once. There is no stream, and nothing floats in it. A natural cave under the sea with no dig near it looks dry from inside and full from above.
 - Inlets narrower than 3 km are only found within about 50 km of wider water, and ponds under 50 m beside a coast count as sea.
 - There is one pool at a time and its place is fixed until new water comes. The camera does not feel water.

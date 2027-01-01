@@ -1,0 +1,140 @@
+/// The game for a program: a server of the Model Context Protocol on stdin
+/// and stdout. It keeps one world open between the calls, in which no time
+/// goes by until `play` asks for it. tools/agent.mjs starts it.
+namespace agent
+
+priv const ABOUT: str = """
+A planet of voxels with a sea, where you can look, fly, dig and pour water. It is the game itself, without a window.
+The world stays open between calls, and its time stands still: only `play` lets seconds pass. Start with `look`. Without a `world` call you are in a copy of saves/living, or in a new world if there is none.
+Everything happens in a copy, so no save of the person ever changes. `rewind` takes digs back.
+Coordinates. `geo` is [latitude, longitude, metres over the sea]. `pixel` is [x, y] from the top left of the last picture, and the circle marks its middle. Distances are in metres, angles in degrees, `turn` goes from north to the right and `tilt` up.
+To see what the person saw: look {"photo": "last"} takes the camera of their last photo (key P in the game).
+To compare code: look {"keep": "before"}, build agent.main again, look {"compare": "before"}. The next call runs the new build with the same world and camera.
+Use `slice` to see inside the rock as text, `probe` for all numbers of a point, and `verify` when something looks wrong.
+"""
+
+priv fn tool<T: std.JsonSchema>(name: str, about: str, reads: bool) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.from_value(T.json_schema())?)
+        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(reads), destructive_hint: .Some(false), open_world_hint: .Some(false) })
+}
+
+priv fn catalog() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [tool<Look>("look", "Moves the camera if you ask for it, and draws. Tells what is in the middle of the picture and around the eye.", true)?,
+     tool<Play>("play", "Lets time pass with keys held, as a person plays. Flies, collides, digs, and water and the crate move. Ends with a picture or a strip of them.", false)?,
+     tool<Bore>("dig", "Digs a ball or a tunnel at once, without flying there. Tells how much rock is gone and where the sea came in.", false)?,
+     tool<Pour>("pour", "Drops 107,000 particles of water with a crate in them over a place on the rock. Use play to let them fall.", false)?,
+     tool<Probe>("probe", "All that the game knows about some points: rock, sea, flood, climate, detail of the mesh.", true)?,
+     tool<Slice>("slice", "A section through the ground as text, or a level map. Good to see tunnels, walls and water that no picture shows.", true)?,
+     tool<Rewind>("rewind", "Goes back to an earlier state of the digs, or names the one of now.", false)?,
+     tool<Open>("world", "Opens another world: a fresh copy of a save, or a new planet. Or saves this one as a new directory for the person.", false)?,
+     tool<Verify>("verify", "Checks that the saved world, the meshes, the flood and the water agree with each other.", true)?]
+}
+
+// A word that no tool knows would do nothing, and nobody would notice.
+priv fn unknown(tools: [mcp.Tool], call: mcp.Tool.Call) -> Option<str> {
+    let given = std.json.Value.parse(call.arguments_raw) catch { std.json.Bad { .. } => return .Some("The arguments are not JSON.") }
+    for t in tools {
+        if t.name != call.name { continue }
+        let schema = std.json.Value.parse(t.input_schema.as_str().to_owned()) catch { std.json.Bad { .. } => return .None }
+        let .Some(known) = schema.get_view("properties") else { return .None }
+        if known is .Object { keys, .. } { if given is .Object { keys: used, .. } {
+            let all: Vec<str> = []
+            for i in 0..keys.len() { all.push(keys[i].clone()) }
+            for i in 0..used.len() { if !all.contains(used[i]) { return .Some("There is no \"${used[i]}\". ${call.name} takes: ${std.text.join(all, ", ")}") } }
+        } }
+    }
+    .None
+}
+
+priv fn bad(e: std.json.Bad) -> Wrong {
+    let field = if e.field is .Some(f) { f.clone() } else { "A value" }
+    let found = "${e.found}".replace("Token.", "")
+    Wrong { message: if found == "Missing" { "$field is missing." } else { "$field must be ${e.expected}, and here is ${found.trim()}." } }
+}
+
+priv fn run(mut s: Session, call: mcp.Tool.Call) -> Answer
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    match call.name {
+        "look" => s.look(mcp.Tool.Call.decode<Look>(call) catch { e => fail bad(e) })?
+        "play" => s.play(mcp.Tool.Call.decode<Play>(call) catch { e => fail bad(e) })?
+        "dig" => s.bore(mcp.Tool.Call.decode<Bore>(call) catch { e => fail bad(e) })?
+        "pour" => s.pour(mcp.Tool.Call.decode<Pour>(call) catch { e => fail bad(e) })?
+        "probe" => s.probe(mcp.Tool.Call.decode<Probe>(call) catch { e => fail bad(e) })?
+        "slice" => s.slice(mcp.Tool.Call.decode<Slice>(call) catch { e => fail bad(e) })?
+        "rewind" => s.rewind(mcp.Tool.Call.decode<Rewind>(call) catch { e => fail bad(e) })?
+        "world" => s.open_other(mcp.Tool.Call.decode<Open>(call) catch { e => fail bad(e) })?
+        "verify" => s.verify()?
+        _ => fail Wrong { message: "There is no tool ${call.name}." }
+    }
+}
+
+priv fn result(move a: Answer) -> mcp.Tool.Result {
+    let content: Vec<mcp.Content> = [.Text { text: std.text.join(a.lines, "\n") }]
+    for p in a.pictures { content.push(.Image { data_base64: std.enc.base64_str(p, .Standard), mime_type: "image/png" }) }
+    mcp.Tool.Result { content }
+}
+
+// The first call of a tool, or none if the program on the other side left.
+priv fn next_call(mut r: mcp.stdio.Runner, mut m: mcp.Session) -> Option<mcp.Tool.Call> needs { std.sys.Stdio } fails { mcp.stdio.Error } {
+    while r.next(mut m)? is .Some(e) { if e is .CallTool { call } { return .Some(call) } }
+    .None
+}
+
+priv fn serve(d: bgpu.Device, mode: mpm.Accumulation, mut r: mcp.stdio.Runner, mut m: mcp.Session, tools: [mcp.Tool], move first: mcp.Tool.Call)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { mcp.stdio.Error, Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let s = Session.begin(d, mode)?
+    defer Session.close(move s)
+    let call = first
+    loop {
+        let clock = std.time.Timer.start()
+        let answer = if unknown(tools, call) is .Some(message) { mcp.Tool.Result.error(message) } else {
+            try {
+                let a = run(mut s, call)?
+                let all = Answer { lines: s.news() }
+                all.add(a.lines)
+                all.lines.push("(${clock.elapsed_ms()} ms)")
+                all.pictures = std.mem.replace(mut a.pictures, [])
+                result(move all)
+            } catch {
+                Wrong { message } => mcp.Tool.Result.error(message)
+                bgpu.Error { kind, message, .. } => mcp.Tool.Result.error("The GPU said: $kind $message")
+                std.sys.IoError { kind, path } => mcp.Tool.Result.error("A file failed: $kind $path")
+                bvoxel.store.Error.Corrupt { file, at } => mcp.Tool.Result.error("The save is damaged: $file at byte $at")
+                mpm.Invalid { message } => mcp.Tool.Result.error("The water failed: $message")
+                bvoxel.store.Error.IdentityMismatch => mcp.Tool.Result.error("Another version of bvoxel made this save.")
+                bvoxel.store.Error.NotNext { .. } | bvoxel.store.Error.DuplicateRegion { .. } | bvoxel.store.Error.Poisoned =>
+                    mcp.Tool.Result.error("The save cannot go on. Open another copy with world.")
+                bvoxel.world.Damage.Region { x, y, z } => mcp.Tool.Result.error("The save is damaged: the region $x $y $z cannot be read.")
+                bvoxel.world.Damage.Edit { revision } => mcp.Tool.Result.error("The save is damaged: dig $revision cannot be read.")
+                bbox3d.WorldError.StaleId | bbox3d.WorldError.InvalidInput | bbox3d.WorldError.TooManyShapes | bbox3d.WorldError.NotStatic | bbox3d.WorldError.WrongJointType =>
+                    mcp.Tool.Result.error("The crate failed.")
+            }
+        }
+        let _ = m.reply_tool(call.id, answer)
+        let .Some(next) = next_call(mut r, mut m)? else { return }
+        call = next
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error, Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let tools = catalog()?
+    let config = mcp.Session.Config.new("bvoxel", "0.1.0")
+    config.instructions = .Some(ABOUT.clone())
+    config.max_outbound_bytes = 67108864
+    let m = mcp.Session.new(move config, mcp.Catalog.new(mcp.Catalog.Spec { tools: tools.clone() })?)?
+    let r = mcp.stdio.Runner.new()
+    // The GPU only starts when somebody plays.
+    let .Some(first) = next_call(mut r, mut m)? else { return 0 }
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { explore.Threads, bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.from_env()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let mode = mpm_gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm_gpu.required(mode).union(bvoxel.render.required()))?
+        defer d.close()
+        d.keep_errors()
+        serve(d, mode, mut r, mut m, tools, first)?
+    } }
+    0
+}

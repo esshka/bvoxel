@@ -1,0 +1,369 @@
+/// Pictures, and playing between them.
+namespace agent
+
+/// Moves the camera if asked, then draws. Without any field it is the same view again.
+@derive(std.Json, std.JsonSchema) pub struct Look {
+    /// A named place: orbit, bay, shore, wet-side, dry-side, peak, lowland, coast, inland, date-line, pole.
+    place: Option<str> = .None
+    /// The camera of a photo that the person took: a path, or "last".
+    photo: Option<str> = .None
+    /// [latitude, longitude], and optionally metres over the sea.
+    geo: Option<Vec<f64>> = .None
+    /// Metres over the sea or the ground, whatever is higher. Below 0 in a hole.
+    height_m: Option<f64> = .None
+    /// Degrees from north to the right.
+    turn: Option<f64> = .None
+    /// Degrees up, from -88 to 88.
+    tilt: Option<f64> = .None
+    /// Turns the camera to this pixel of the last picture.
+    to_pixel: Option<Vec<f64>> = .None
+    /// Turns the camera to this point.
+    to_geo: Option<Vec<f64>> = .None
+    /// [ahead, right, up] in metres from where the camera is, level. Goes through rock.
+    by: Option<Vec<f64>> = .None
+    /// Height of the picture in degrees. 10 is a strong lens. It stays for the next pictures, and is 60 again at a new place, photo or geo.
+    fov: Option<f64> = .None
+    /// Takes away all rock nearer than this, to look into the ground. Only for this picture.
+    cut_m: Option<f64> = .None
+    /// Light from the camera, for caves. Only for this picture.
+    lamp: bool = false
+    /// The size of the picture, kept for the next ones. Usually 960 by 540.
+    width: Option<u32> = .None
+    height: Option<u32> = .None
+    /// False for only the text.
+    picture: bool = true
+    /// Keeps this picture under a name, also for later builds.
+    keep: Option<str> = .None
+    /// Compares with a kept picture, and adds a map of the differences in red.
+    compare: Option<str> = .None
+}
+
+/// One thing after the other, each for some seconds.
+@derive(std.Json, std.JsonSchema) pub struct Move {
+    /// What is held down, as in the game: W A S D, SPACE up, C down, SHIFT fast. Such as "W SHIFT". Empty to wait.
+    keys: str = ""
+    seconds: f64 = 1.0
+    /// Holds the left button: digs in the middle of the picture, 8 times a second.
+    dig: bool = false
+    /// Pours water where the middle is, at the start.
+    pour: bool = false
+    /// Degrees to the right and up, spread over the seconds.
+    turn: f64 = 0.0
+    tilt: f64 = 0.0
+}
+
+/// Lets time pass, 60 steps in a second, as in the game.
+@derive(std.Json, std.JsonSchema) pub struct Play {
+    moves: Vec<Move>
+    /// Radius of the digs, 0.5 to 6 in the game.
+    radius_m: f64 = 1.5
+    /// Like the wheel, 0.1 to 20.
+    speed: f64 = 1.0
+    /// A strip with this many pictures of the way, up to 9, and not only the end.
+    film: u32 = 0
+}
+
+/// Water with a crate in it.
+@derive(std.Json, std.JsonSchema) pub struct Pour {
+    /// A pixel of the last picture. Without pixel and geo the middle.
+    pixel: Option<Vec<f64>> = .None
+    geo: Option<Vec<f64>> = .None
+}
+
+// Turns the eye without moving it.
+pub fn Session.face(mut s: Session, dir: [f64; 3]) {
+    let up = unit(s.game.pilot.eye)
+    s.game.pilot.pitch = std.f64.clamp(std.f64.asin(std.f64.clamp(dot(dir, up), -1.0, 1.0)), -1.55, 1.55)
+    let level = plus(dir, up, -dot(dir, up))
+    if length(level) > 1.0e-6 { s.game.pilot.heading = unit(level) }
+}
+
+/// Latitude, longitude, height over the sea or ground, turn and tilt.
+pub fn Session.stand(mut s: Session, c: [f64]) {
+    let spot = bvoxel.world.Spot { lat: c[0], lon: c[1], height_m: c[2], turn: c[3], tilt: std.f64.clamp(c[4], -88.0, 88.0) }
+    if s.game.land is .Some(l) {
+        let p = explore.pilot_at(l.geography.stand(spot))
+        s.game.jump(move p)
+        return
+    }
+    let planet = s.game.world.profile().planet
+    let up = spot.direction()
+    let r = planet.radius_m + planet.height_m(planet.radius_m * up[0], planet.radius_m * up[1], planet.radius_m * up[2]) + c[2]
+    let north: [f64; 3] = [0.0, 1.0, 0.001]
+    let ahead = unit(plus(north, up, -dot(north, up)))
+    let (t, a) = (c[3] * std.f64.PI / 180.0, spot.tilt * std.f64.PI / 180.0)
+    let flat_ = plus(plus([0.0, 0.0, 0.0], ahead, t.cos()), cross(ahead, up), t.sin())
+    s.game.jump(explore.new_pilot(plus([0.0, 0.0, 0.0], up, r), flat_))
+    s.game.pilot.pitch = a
+}
+
+// The camera in the comment of a photo, see explore.caption.
+priv fn photo_camera(png: [u8]) -> Option<Vec<f64>> {
+    let text = std.text.from_utf8_slice(png[0..std.num.min(png.len(), 600)].to_vec().filter { b => b >= 32 && b < 127 }) catch { std.Malformed { .. } => return .None }
+    let at = text.find(", camera ") catch { NotFound {} => return .None }
+    let out: Vec<f64> = []
+    let rest = text[at + 9..text.len()].clone()
+    for word in rest.split(" ") {
+        // The last number touches the checksum of its chunk.
+        let end = 0u64
+        while end < word.len() && ((word.byte(end) >= '0' && word.byte(end) <= '9') || word.byte(end) == '.' || word.byte(end) == '-') { end += 1 }
+        let x = std.num.parse_f64(word[0..end]) catch { std.Malformed { .. } => return .None }
+        out.push(x)
+        if out.len() == 5 { return .Some(out) }
+    }
+    .None
+}
+
+pub fn Session.photo_path(s: Session, name: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    if name != "last" { return name.clone() }
+    let save = if s.notes.source.is_empty() { USUAL.clone() } else { s.notes.source.clone() }
+    let dir = std.path.join(std.path.parent(save) ?? ".", "screenshots")
+    let all = [e.name.clone() for e in std.sys.Fs.list(dir) ?? [] if e.name.ends_with(".png")]
+    all.sort()
+    if all.is_empty() { fail Wrong { message: "There is no photo in $dir. The person takes one with the key P." } }
+    std.path.join(dir, all[all.len() - 1])
+}
+
+// Puts the camera where somebody wants it. Returns what there is to say.
+pub fn Session.aim(mut s: Session, a: Look) -> Vec<str> needs { std.sys.Fs } fails { Wrong, std.sys.IoError } {
+    let said: Vec<str> = []
+    let ways = (if a.place.is_some() { 1u32 } else { 0 }) + (if a.photo.is_some() { 1u32 } else { 0 }) + (if a.geo.is_some() { 1u32 } else { 0 })
+    if ways > 1 { fail Wrong { message: "Give one of place, photo and geo." } }
+    let c = s.game.spot()
+    let to: Vec<f64> = [c.lat, c.lon, c.height_m, c.turn, c.tilt]
+    let moved = false
+    let over_sea: Option<f64> = .None
+    if a.place is .Some(name) {
+        let found = false
+        for p in s.game.places {
+            if p.name != name { continue }
+            to = [p.spot.lat, p.spot.lon, p.spot.height_m, p.spot.turn, p.spot.tilt]
+            found = true
+        }
+        if !found { fail Wrong { message: "There is no place $name. There are: ${std.text.join([p.name.clone() for p in s.game.places], ", ")}" } }
+        moved = true
+    }
+    if a.photo is .Some(name) {
+        let path = s.photo_path(name)?
+        let .Some(camera) = photo_camera(std.sys.Fs.read(path)?) else { fail Wrong { message: "$path has no camera in it. It must be a photo of the key P." } }
+        to = camera
+        moved = true
+        said.push("photo $path")
+    }
+    if a.geo is .Some(g) {
+        if g.len() < 2 || g.len() > 3 { fail Wrong { message: "geo needs latitude and longitude, and optionally metres over the sea." } }
+        to[0] = g[0]
+        to[1] = g[1]
+        if g.len() == 3 { over_sea = .Some(g[2]) }
+        moved = true
+    }
+    if a.height_m is .Some(h) {
+        to[2] = h
+        moved = true
+    }
+    if a.turn is .Some(t) {
+        to[3] = t
+        moved = true
+    }
+    if a.tilt is .Some(t) {
+        to[4] = t
+        moved = true
+    }
+    // The pixel belongs to the picture of before.
+    let point: Option<[f64; 3]> = if a.to_geo is .Some(g) { .Some(s.from_geo(g)?) } else if a.to_pixel is .Some(p) { .Some(plus(s.game.pilot.eye, s.ray(p)?, 1000000.0)) } else { .None }
+    if moved {
+        s.stand(to)
+        if over_sea is .Some(h) { s.game.pilot.eye = s.from_geo([to[0], to[1], h])? }
+    }
+    if a.by is .Some(b) {
+        if b.len() != 3 { fail Wrong { message: "by needs three numbers: ahead, right, up." } }
+        let p = s.game.pilot.clone()
+        let up = unit(p.eye)
+        p.eye = plus(plus(plus(p.eye, p.heading, b[0]), cross(p.heading, up), b[1]), up, b[2])
+        let h = p.heading
+        p.heading = unit(plus(h, unit(p.eye), -dot(h, unit(p.eye))))
+        s.game.jump(move p)
+    }
+    if point is .Some(p) { s.face(unit(plus(p, s.game.pilot.eye, -1.0))) }
+    said
+}
+
+pub fn Session.picture(mut s: Session, a: Look) -> Vec<u8> needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let c = s.camera()
+    let scene = s.game.scene(true)
+    if a.lamp { scene.sun = unit(plus(unit(s.game.pilot.eye), c.forward, -1.0)) }
+    if a.cut_m is .Some(m) { scene.cut = .Some(bvoxel.render.Cut { point: plus(c.eye, c.forward, m), normal: plus([0.0, 0.0, 0.0], c.forward, -1.0) }) }
+    let props: Option<view bvoxel.render.Props> = if s.game.props is .Some(p) { .Some(p) } else { .None }
+    s.game.renderer.draw(c, scene, props)?
+}
+
+priv fn kept_path(name: str) -> str { std.path.join(HOME, "kept-$name.raw") }
+
+// Where two pictures differ, in red over a dark copy.
+priv fn difference(now: [u8], old: [u8], width: u32) -> (Vec<u8>, str) {
+    let out: Vec<u8> = Vec.with_capacity(now.len())
+    let (count, worst) = (0u64, 0u32)
+    let w = width.to_u64()
+    let box: [u64; 4] = [w, now.len(), 0, 0]
+    for i in 0..now.len() / 4 {
+        let most = 0u32
+        for k in 0..3u64 { most = std.num.max(most, (now[4 * i + k].to_i32() - old[4 * i + k].to_i32()).abs().to_u32()) }
+        if most > 2 {
+            count += 1
+            box = [std.num.min(box[0], i % w), std.num.min(box[1], i / w), std.num.max(box[2], i % w), std.num.max(box[3], i / w)]
+        }
+        worst = std.num.max(worst, most)
+        let gray = ((now[4 * i].to_u32() + now[4 * i + 1].to_u32() + now[4 * i + 2].to_u32()) / 9).to_u8()
+        let red = if most > 2 { std.num.min(90 + 3 * most, 255).to_u8() } else { gray }
+        for x in [red, if most > 2 { 0u8 } else { gray }, if most > 2 { 0u8 } else { gray }, 255u8] { out.push(x) }
+    }
+    let share = rounded(100.0 * count.to_f64() / (now.len() / 4).to_f64(), 1000.0)
+    (out, if count == 0 { "the same picture, no pixel differs by more than 2 of 255" } else { "$share % of the pixels differ, by $worst of 255 at most, between [${box[0]}, ${box[1]}] and [${box[2]}, ${box[3]}]" })
+}
+
+pub fn Session.look(mut s: Session, a: Look) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let (w, h) = (a.width ?? s.notes.width, a.height ?? s.notes.height)
+    if w < 64 || h < 64 || w > 2560 || h > 1600 { fail Wrong { message: "A picture has 64 to 2560 by 64 to 1600 pixels." } }
+    if a.fov is .Some(f) && (f < 1.0 || f > 150.0) { fail Wrong { message: "fov is between 1 and 150 degrees." } }
+    let said = s.aim(a)?
+    if w != s.notes.width || h != s.notes.height {
+        s.game.renderer.resize(w, h)
+        s.notes.width = w
+        s.notes.height = h
+    }
+    if a.fov is .Some(f) { s.notes.fov = f } else if a.place.is_some() || a.photo.is_some() || a.geo.is_some() { s.notes.fov = 60.0 }
+    s.game.settle((h.to_f64() * 60.0 / s.notes.fov).to_u32())?
+    s.write_notes()?
+    said.push(s.where_am_i())
+    said.push(s.in_the_middle())
+    if s.water()? is .Some(line) { said.push(line) }
+    let out = Answer { lines: said }
+    if !a.picture && a.keep.is_none() && a.compare.is_none() { return out }
+    let now = s.picture(a)?
+    if a.picture { out.pictures.push(bvoxel.render.png(w, h, now)) }
+    if a.compare is .Some(name) {
+        let old = std.sys.Fs.read(kept_path(name)) catch { std.sys.IoError { .. } => fail Wrong { message: "There is no kept picture \"$name\"." } }
+        if old.len() != now.len() { fail Wrong { message: "\"$name\" has another size. Keep a new one." } }
+        let (map, text) = difference(now, old, w)
+        out.lines.push("compared with \"$name\": $text")
+        if !text.starts_with("the same") { out.pictures.push(bvoxel.render.png(w, h, map)) }
+    }
+    if a.keep is .Some(name) {
+        std.sys.Fs.write(kept_path(name), now)?
+        out.lines.push("kept as \"$name\"")
+    }
+    out
+}
+
+priv fn hold_keys(mut c: explore.Controls, keys: str) fails { Wrong } {
+    explore.release_all(mut c)
+    for word in keys.split(" ") {
+        match word {
+            "" => ()
+            "W" | "w" => explore.hold(mut c, explore.AHEAD)
+            "S" | "s" => explore.hold(mut c, explore.BACK)
+            "A" | "a" => explore.hold(mut c, explore.LEFT)
+            "D" | "d" => explore.hold(mut c, explore.RIGHT)
+            "SPACE" | "space" => explore.hold(mut c, explore.RISE)
+            "C" | "c" => explore.hold(mut c, explore.SINK)
+            "SHIFT" | "shift" => explore.hold(mut c, explore.FAST)
+            _ => fail Wrong { message: "There is no key \"$word\". Hold W A S D SPACE C SHIFT, with spaces between." }
+        }
+    }
+}
+
+// Pictures side by side, each a third as wide as the one they come from.
+priv fn strip(all: [Vec<u8>], width: u64, height: u64) -> (Vec<u8>, u32, u32) {
+    let columns = std.num.min(all.len(), 3)
+    let rows = (all.len() + columns - 1) / columns
+    let (w, h) = (width / 2, height / 2)
+    let out = Vec.filled(4 * columns * w * rows * h, 255u8)
+    for n in 0..all.len() {
+        for y in 0..h { for x in 0..w {
+            let to = 4 * ((n / columns * h + y) * columns * w + n % columns * w + x)
+            let from = 4 * (2 * y * width + 2 * x)
+            for k in 0..3u64 {
+                let sum = all[n][from + k].to_u32() + all[n][from + 4 + k].to_u32() + all[n][from + 4 * width + k].to_u32() + all[n][from + 4 * width + 4 + k].to_u32()
+                out[to + k] = (sum / 4).to_u8()
+            }
+        } }
+    }
+    (out, (columns * w).to_u32(), (rows * h).to_u32())
+}
+
+pub fn Session.play(mut s: Session, a: Play) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let frames = 0u32
+    for m in a.moves {
+        if m.seconds < 0.0 || m.seconds > 120.0 { fail Wrong { message: "A move takes 0 to 120 seconds." } }
+        frames += std.num.max((60.0 * m.seconds).round().to_u32(), 1)
+    }
+    if frames == 0 || frames > 18000 { fail Wrong { message: "Give moves of 300 seconds at most in all." } }
+    if a.radius_m < 0.1 || a.radius_m > 30.0 { fail Wrong { message: "radius_m is between 0.1 and 30." } }
+    let film = std.num.min(a.film, 9)
+    let c = explore.new_controls()
+    c.radius_m = a.radius_m
+    c.gear = std.f64.clamp(a.speed, 0.1, 20.0)
+    let first = s.game.pilot.eye
+    let out = Answer {}
+    let shots: Vec<Vec<u8>> = []
+    let times: Vec<u64> = []
+    let (frame, digs, way, blocked, top) = (0u32, 0u64, 0.0f64, 0u32, 0.0f64)
+    let notes = ""
+    for m in a.moves {
+        hold_keys(mut c, m.keys)?
+        c.digging = m.dig
+        c.pour = m.pour
+        let n = std.num.max((60.0 * m.seconds).round().to_u32(), 1)
+        for _ in 0..n {
+            c.turn = m.turn * std.f64.PI / 180.0 / n.to_f64()
+            c.tilt = m.tilt * std.f64.PI / 180.0 / n.to_f64()
+            let before = s.game.pilot.eye
+            let clock = std.time.Timer.start()
+            let wants_water = c.pour
+            let step = s.game.step(mut c, 1.0 / 60.0, s.notes.height)?
+            let took = clock.elapsed_ns() / 1000
+            times.push(took)
+            if took > 16000 { notes.push("; ${rounded(took.to_f64() / 1000.0, 10.0)} ms at ${rounded(frame.to_f64() / 60.0, 100.0)} s") }
+            let _ = s.game.shown(step)
+            if step.dug is .Some(d) {
+                digs += 1
+                s.note_dig(d)
+            }
+            if wants_water && !step.poured { out.lines.push("No room for water where the middle was at ${rounded(frame.to_f64() / 60.0, 100.0)} s.") }
+            let went = length(plus(s.game.pilot.eye, before, -1.0))
+            way += went
+            top = std.f64.max(top, went * 60.0)
+            if !m.keys.is_empty() && went < 0.0001 { blocked += 1 }
+            // The GPU must not fall behind, or its work would pile up.
+            if frame % 30 == 29 {
+                let _ = try { s.device.poll(.Wait { submission_index: .None, timeout: .None })? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
+            }
+            if film > 0 && shots.len().to_u32() < film && frame * film >= (shots.len().to_u32() + 1) * frames - film { shots.push(s.picture(Look {})?) }
+            frame += 1
+        }
+    }
+    s.game.settle(s.notes.height)?
+    s.write_notes()?
+    let errors = s.device.take_errors()
+    if !errors.is_empty() { fail errors[0].clone() }
+    times.sort()
+    out.lines.push("played ${rounded(frames.to_f64() / 60.0, 100.0)} s: went ${rounded(way, 100.0)} m and is ${rounded(length(plus(s.game.pilot.eye, first, -1.0)), 100.0)} m from the start, at most ${rounded(top, 10.0)} m/s, $digs digs${if blocked > 0 { ", did not move in $blocked of $frames steps" } else { "" }}")
+    out.lines.push("a step took p50 ${times[times.len() / 2].to_f64() / 1000.0} ms, p99 ${times[times.len() * 99 / 100].to_f64() / 1000.0} ms, max ${times[times.len() - 1].to_f64() / 1000.0} ms without the drawing${if notes.len() > 400 { "; many steps over 16 ms" } else { notes }}")
+    out.lines.push(s.where_am_i())
+    out.lines.push(s.in_the_middle())
+    if s.water()? is .Some(line) { out.lines.push(line) }
+    if shots.is_empty() {
+        out.pictures.push(bvoxel.render.png(s.notes.width, s.notes.height, s.picture(Look {})?))
+    } else {
+        let (all, w, h) = strip(shots, s.notes.width.to_u64(), s.notes.height.to_u64())
+        out.pictures.push(bvoxel.render.png(w, h, all))
+    }
+    out
+}
+
+pub fn Session.pour(mut s: Session, a: Pour) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let at = s.target(a.geo, a.pixel)?
+    if !s.game.pour(at)? { fail Wrong { message: "There is no room for the crate at ${s.geo(at)}." } }
+    s.game.settle(s.notes.height)?
+    Answer { lines: ["Water and a crate hang over geo ${s.geo(at)}. play lets them fall.", s.water()? ?? ""] }
+}

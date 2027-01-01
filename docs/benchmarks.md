@@ -65,6 +65,8 @@ The median of the dry tour grew because the program now waits for the GPU inside
 | Rain forest | 0.53 ms | 1.10 ms |
 | Peak | 0.50 ms | 1.03 ms |
 
+A tunnel of 615 m from the sea to a dry shaft is full after 13 ms on all threads, with the caves around it, 33,600 m³. In the game that is spread over frames, 48 bricks in each. A tour that digs at the shore has the same late frames as one on dry land, and the sea takes 0.5 ms of a frame at p99.
+
 So a picture costs about twice as much GPU time as before, the same on every planet. On this card that is far from the 16.7 ms of 60 frames per second. A GPU with a tenth of its speed would need 13 ms at this size, without the poured water. No slower computer has been measured, and neither has an Apple one.
 
 `explore --rounds 6` goes to eleven places all over the planet, 66 visits. All detail of a place is there after 0.26 to 0.29 s in the median of each round and 0.38 s at most, in the last round as in the first. The memory holds 560 tiles of the sea and about 15,000 cubes at the end of one round and of six.

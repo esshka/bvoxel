@@ -1,4 +1,4 @@
-sea and climate of seed 20270101 in 57 ms, sea 64.81037641570275 %
+sea and climate of seed 20270101 in 56 ms, sea 64.81037641570275 %
       land and sea: Biome.Ice 9 % Biome.Ocean 65 % Biome.Tundra 3 % Biome.Taiga 1 % Biome.Desert 6 % Biome.Forest 3 % Biome.Steppe 5 % Biome.Alpine 2 % Biome.Savanna 3 % Biome.Rainforest 2 %
 ok    A01 height, moisture and sea are the same at 41 places in both orders
       seed 7: sea 75.42237090981855 %, start (0.3987337662025341, -7.641096208509081): 133 m, 27 degrees, moisture 254, Biome.Rainforest, 214 km from the usual one
@@ -25,6 +25,7 @@ ok    A07 sea at 1500.0 m covers 70.25042828520944 %, the usual start is -176 m 
 ok    A06 a closed basin stays dry: basin (1.5088156776637593, -3.8898117456884016): -26 m, 28 degrees, moisture 112, Biome.Savanna
 ok    A06 bay (1.5910000000000002, -4.014): 3 m, 28 degrees, moisture 122, Biome.Savanna
 ok    A06 a shaft at the coast is dry 11 m under the sea
+ok    A06 a tunnel of 615 m to the sea fills the shaft, 33601 cubic metres in 12.763 ms
 ok    A08 the cut at wet-side goes through 264 bricks and its wall has the materials [1, 2, 3] of the planet, none of them snow
 ok    A08 the cut at peak goes through 307 bricks and its wall has the materials [1, 2, 3] of the planet, none of them snow
 all checks passed

@@ -1,0 +1,253 @@
+/// One world that stays open. Its files are copies in out/agent, and notes
+/// beside them let the next build of this program go on at the same place.
+namespace agent
+
+/// A reason that helps whoever asked.
+pub struct Wrong { message: str }
+
+pub struct Answer { lines: Vec<str> = [], pictures: Vec<Vec<u8>> = [] }
+
+pub fn Answer.add(mut a: Answer, lines: [str]) { for l in lines { a.lines.push(l.clone()) } }
+
+/// Opens a fresh copy of a saved world or a new planet, or saves this one.
+@derive(std.Json, std.JsonSchema) pub struct Open {
+    /// Directory of a saved world to copy, such as saves/living. Without it a new planet.
+    save: Option<str> = .None
+    /// Of a new planet. The usual one is 20270101, and only that one has the named places.
+    seed: Option<u64> = .None
+    /// Height of the sea of a new planet over its radius, usually 1200.
+    sea_m: Option<f64> = .None
+    /// How much warmer a new planet is.
+    warmer_c: Option<f64> = .None
+    /// A new planet as in version 0.1, without sea and climate.
+    no_sea: bool = false
+    /// Instead of opening, saves the world of now in this directory. It must not exist. The person opens it with: explore DIRECTORY
+    save_as: Option<str> = .None
+}
+
+/// Goes back to a state of the digs, or names the one of now.
+@derive(std.Json, std.JsonSchema) pub struct Rewind {
+    /// Gives the state of now a name, and changes nothing.
+    mark: Option<str> = .None
+    /// A name from before. "start" is the world as it was opened.
+    to: Option<str> = .None
+    /// Takes back this many of the last digs.
+    digs: Option<u64> = .None
+}
+
+@derive(std.Json) pub struct Mark { name: str, digs: u64 }
+
+/// What the next build needs to go on.
+@derive(std.Json) pub struct Notes {
+    /// The save that was copied, or empty.
+    source: str
+    source_sum: u64
+    /// The copy that no dig changes, and the one of now.
+    start: str
+    now: str
+    /// From, to and radius of each dig since the start.
+    digs: Vec<Vec<i64>> = []
+    marks: Vec<Mark> = []
+    /// Latitude, longitude, height, turn and tilt.
+    camera: Vec<f64> = []
+    fov: f64 = 60.0
+    width: u32 = 960
+    height: u32 = 540
+}
+
+pub linear struct Session {
+    priv device: bgpu.Device
+    priv mode: mpm.Accumulation
+    priv game: explore.Game
+    priv notes: Notes
+    priv said: Vec<str>
+}
+
+priv const HOME: str = "out/agent"
+priv const USUAL: str = "saves/living"
+
+priv fn notes_path() -> str { std.path.join(HOME, "session.json") }
+
+// Changes when the person digs on in the world that was copied.
+priv fn sum_of(dir: str) -> u64 needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { all.push("${e.name} ${(std.sys.Fs.read(std.path.join(dir, e.name)) ?? []).len()}") }
+    all.sort()
+    std.hash.xxh64(std.bytes.of_str(std.text.join(all, "\n")), 0)
+}
+
+priv fn copy_all(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for e in std.sys.Fs.list(from)? { if e.kind is .File { let _ = std.sys.Fs.copy_file(std.path.join(from, e.name), std.path.join(to, e.name))? } }
+}
+
+// A directory in HOME that nobody has used.
+priv fn fresh(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 1u32
+    while std.sys.Fs.exists(std.path.join(HOME, "$name-$n"))? { n += 1 }
+    std.path.join(HOME, "$name-$n")
+}
+
+// Only what this program made. Another one can still have it open.
+priv fn drop_copy(dir: str) needs { std.sys.Fs } {
+    if !dir.starts_with(HOME) || dir.len() <= HOME.len() + 1 || dir.contains("..") { return }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+// The notes for a new copy of a save, or of a new planet.
+priv fn prepare(o: Open) -> Notes needs { std.sys.Fs, std.tasks.Tasks } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let start = fresh("start")?
+    if o.save is .Some(dir) {
+        if bvoxel.world.saved_profile(dir)? is .None { fail Wrong { message: "There is no saved world in $dir." } }
+        if o.seed.is_some() || o.sea_m.is_some() || o.warmer_c.is_some() || o.no_sea { fail Wrong { message: "A saved world keeps its planet. Give either save, or what a new planet is like." } }
+        copy_all(dir, start)?
+    } else {
+        let planet = bplanet.Planet { seed: o.seed ?? explore.EARTH.seed, ..explore.EARTH }
+        let p = if o.no_sea { bvoxel.world.Profile { planet: bplanet.Planet { snowy: true, ..planet } } } else {
+            bvoxel.world.living(planet, bvoxel.world.Living { sea_m: o.sea_m ?? explore.SEA_M, warmer_c: o.warmer_c ?? 0.0 })
+        }
+        if !p.valid() { fail Wrong { message: "This planet cannot have such a sea or climate." } }
+        bvoxel.world.World.close(bvoxel.world.World.open(start, p)?)
+    }
+    let now = fresh("world")?
+    copy_all(start, now)?
+    let source = if o.save is .Some(dir) { dir.clone() } else { "" }
+    let source_sum = if source.is_empty() { 0u64 } else { sum_of(source) }
+    Notes { source, source_sum, start, now }
+}
+
+priv fn start_game(d: bgpu.Device, mode: mpm.Accumulation, n: Notes) -> explore.Game
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let .Some(p) = bvoxel.world.saved_profile(n.now)? else { fail Wrong { message: "The world in ${n.now} is gone. Open another one with world." } }
+    explore.Game.open(d, mode, bvoxel.world.World.open(n.now, p)?, (n.width, n.height), .Rgba8UnormSrgb, .None)?
+}
+
+priv fn old_notes() -> Option<Notes> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(notes_path())
+    let .Some(text) = text else { return .None }
+    try std.json.decode<Notes>(text)
+}
+
+priv fn has_world(dir: str) -> bool needs { std.sys.Fs } {
+    let p: Option<Option<bvoxel.world.Profile>> = try bvoxel.world.saved_profile(dir)
+    p is .Some(.Some(_))
+}
+
+// Goes on where the last run was, or copies the world of the person.
+pub fn Session.begin(d: bgpu.Device, mode: mpm.Accumulation) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(HOME)?
+    let said: Vec<str> = []
+    let old: Option<Notes> = old_notes()
+    let goes_on = if old is .Some(n) { std.sys.Fs.exists(n.now)? && std.sys.Fs.exists(n.start)? } else { false }
+    let notes = if goes_on { old ?? prepare(Open {})? } else {
+        let dir: Option<str> = if has_world(USUAL) { .Some(USUAL.clone()) } else { .None }
+        said.push(if dir.is_some() { "You are in a copy of $USUAL." } else { "You are in a new world." })
+        prepare(Open { save: dir })?
+    }
+    if goes_on { said.push("Going on in the world of before, with ${notes.digs.len()} digs since its start.") }
+    let game = start_game(d, mode, notes)?
+    let s = Session { device: d.share(), mode, game: move game, notes, said }
+    errdefer Session.close(move s)
+    if s.notes.camera.len() == 5 { s.stand(s.notes.camera.clone()) }
+    s.game.settle(s.notes.height)?
+    s.write_notes()?
+    s
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Fs, bgpu.Gpu, std.Log } {
+    let Session { device, game, .. } = move s
+    game.close()
+    device.close()
+}
+
+pub fn Session.write_notes(mut s: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = s.game.spot()
+    s.notes.camera = [c.lat, c.lon, c.height_m, c.turn, c.tilt]
+    std.sys.Fs.write(notes_path(), std.bytes.of_str(std.json.encode(s.notes)))?
+}
+
+// Another game in place of this one.
+pub fn Session.replace(mut s: Session, move n: Notes) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let next = start_game(s.device, s.mode, n)?
+    let old = std.mem.replace(mut s.game, move next)
+    old.close()
+    let (start, now) = (s.notes.start.clone(), s.notes.now.clone())
+    s.notes = move n
+    // First the notes, so that they never name a copy that is gone.
+    s.write_notes()?
+    drop_copy(now)
+    if start != s.notes.start { drop_copy(start) }
+}
+
+// What happened beside the call, for the person who reads it.
+pub fn Session.news(mut s: Session) -> Vec<str> needs { std.sys.Fs } {
+    let out = std.mem.replace(mut s.said, [])
+    for l in s.game.take_news() { out.push(l.clone()) }
+    if !s.notes.source.is_empty() && sum_of(s.notes.source) != s.notes.source_sum {
+        out.push("${s.notes.source} has changed since this copy. world {\"save\": \"${s.notes.source}\"} copies it again.")
+        s.notes.source_sum = sum_of(s.notes.source)
+    }
+    out
+}
+
+/// Every dig goes through here, so that rewind knows it.
+pub fn Session.note_dig(mut s: Session, d: bvoxel.Dig) {
+    s.notes.digs.push([d.from.x, d.from.y, d.from.z, d.to.x, d.to.y, d.to.z, d.radius.to_i64()])
+}
+
+priv fn dig_of(w: [i64]) -> bvoxel.Dig {
+    bvoxel.Dig { from: bvoxel.Point.new(w[0], w[1], w[2]), to: bvoxel.Point.new(w[3], w[4], w[5]), radius: w[6].to_u32() }
+}
+
+pub fn Session.rewind(mut s: Session, r: Rewind) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let count = s.notes.digs.len()
+    if r.mark is .Some(name) {
+        s.notes.marks = [m.clone() for m in s.notes.marks if m.name != name]
+        s.notes.marks.push(Mark { name: name.clone(), digs: count })
+        s.write_notes()?
+        return Answer { lines: ["\"$name\" is the world after $count digs."] }
+    }
+    let keep = count
+    if r.to is .Some(name) {
+        let found: Option<u64> = if name == "start" { .Some(0) } else { .None }
+        for m in s.notes.marks { if m.name == name { found = .Some(m.digs) } }
+        let .Some(n) = found else {
+            fail Wrong { message: "There is no mark \"$name\". There are: start ${std.text.join([m.name.clone() for m in s.notes.marks], " ")}" }
+        }
+        // A mark is of no use after its digs went.
+        if n > count { fail Wrong { message: "\"$name\" was after $n digs, and some of them were taken back." } }
+        keep = n
+    } else if r.digs is .Some(n) { keep = count - std.num.min(n, count) } else {
+        return Answer { lines: ["$count digs since the start. Marks: start 0${std.text.join([" ${m.name} ${m.digs}" for m in s.notes.marks], "")}"] }
+    }
+    let n = s.notes.clone()
+    n.now = fresh("world")?
+    copy_all(n.start, n.now)?
+    n.digs = s.notes.digs[0..keep].to_vec()
+    n.marks = [m.clone() for m in s.notes.marks if m.digs <= keep]
+    let c = s.game.spot()
+    s.replace(move n)?
+    for w in s.notes.digs { let _ = s.game.dig(dig_of(w))? }
+    s.stand([c.lat, c.lon, c.height_m, c.turn, c.tilt])
+    s.game.settle(s.notes.height)?
+    s.write_notes()?
+    Answer { lines: ["Took back ${count - keep} digs, $keep are left. Poured water is gone."] }
+}
+
+pub fn Session.open_other(mut s: Session, o: Open) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    if o.save_as is .Some(dir) {
+        if std.sys.Fs.exists(dir)? { fail Wrong { message: "$dir exists already, and nothing may be lost there. Take another name." } }
+        s.game.world.checkpoint()?
+        copy_all(s.notes.now, dir)?
+        return Answer { lines: ["Saved with ${s.game.world.revision()} digs. The person opens it with: explore $dir"] }
+    }
+    let n = prepare(o)?
+    n.width = s.notes.width
+    n.height = s.notes.height
+    s.replace(move n)?
+    s.game.settle(s.notes.height)?
+    s.write_notes()?
+    let p = s.game.world.profile()
+    Answer { lines: ["${explore.about(p)}, ${s.game.world.revision()} digs in the save. ${if s.game.places.is_empty() { "It has no named places." } else { "Places: ${std.text.join([x.name.clone() for x in s.game.places], ", ")}" }}", s.where_am_i()] }
+}
