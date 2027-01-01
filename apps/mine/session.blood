@@ -10,7 +10,7 @@ pub linear struct Session {
     pub sim: bphysics.gpu.System
 }
 
-priv fn start(d: bgpu.Device, mode: mpm.Accumulation, w: bvoxel.world.World, frame: bvoxel.physics.Frame) -> Session
+priv fn start(d: bgpu.Device, mode: mpm.Accumulation, w: bvoxel.world.World, frame: bvoxel.Frame) -> Session
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
     let points = basin_points()
     let liquid = bphysics.Liquid.new(bphysics.Water {

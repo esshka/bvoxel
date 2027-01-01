@@ -145,6 +145,30 @@ priv fn tone_mapped(mut k: bcompute.Kernel, color: bcompute.Vec3) -> bcompute.Ve
     k.vec3(channels[0], channels[1], channels[2])
 }
 
+// A ring of 8 pixels radius in the middle, bright on dark and dark on bright.
+priv fn crosshair(mut k: bcompute.Kernel, view_: bcompute.Read4, u: bcompute.F32, v: bcompute.F32, color: bcompute.Vec3) -> bcompute.Vec3 {
+    let strength = setting(mut k, view_, SCREEN, 3)
+    let x = bias(mut k, u, -0.5)
+    let y = bias(mut k, v, -0.5)
+    let px = k.div(x, setting(mut k, view_, SCREEN, 0))
+    let py = k.div(y, setting(mut k, view_, SCREEN, 1))
+    let xx = k.mul(px, px)
+    let yy = k.mul(py, py)
+    let rr = k.add(xx, yy)
+    let r = k.sqrt(rr)
+    let off = bias(mut k, r, -8.0)
+    let distance = k.abs(off)
+    let falling = gain(mut k, distance, -0.8)
+    let band = bias(mut k, falling, 1.6)
+    let inside_ = saturate(mut k, band)
+    let amount = k.mul(inside_, strength)
+    let green = k.element(color, 1)
+    let dark = k.greater(green, k.f(0.35))
+    let tone = k.choose(dark, k.f(0.02), k.f(0.9))
+    let ring = k.splat3(tone)
+    mix(mut k, color, ring, amount)
+}
+
 priv fn composite_fragment() -> bnaga.Module {
     let k = bcompute.Kernel.fragment("composite")
     let s = screen(mut k)
@@ -167,7 +191,8 @@ priv fn composite_fragment() -> bnaga.Module {
     let dry = k.xyz(solid)
     let color = k.choose3(visible, water, dry)
     let mapped = tone_mapped(mut k, color)
+    let aimed = crosshair(mut k, s.view_, u, v, mapped)
     let one = k.f(1.0)
-    let output = k.vec4(mapped, one)
+    let output = k.vec4(aimed, one)
     k.finish_fragment(output)
 }

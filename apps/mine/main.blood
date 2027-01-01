@@ -41,7 +41,7 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
     let adapter = instance.request_adapter(power_preference: .HighPerformance)?
     defer adapter.close()
     let mode = mpm.gpu.preferred(adapter)
-    let d = adapter.request_device(required_features: mpm.gpu.required(mode))?
+    let d = adapter.request_device(required_features: mpm.gpu.required(mode).union(bvoxel.render.required()))?
     defer d.close()
     d.keep_errors()
     let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?
@@ -54,13 +54,13 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
 }
 
 priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View,
-                    frame: bvoxel.physics.Frame, all: [bvoxel.Dig], dir: str, out: str) -> u64
+                    frame: bvoxel.Frame, all: [bvoxel.Dig], dir: str, out: str) -> u64
     needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
     let w = bvoxel.world.World.open(dir, EARTH)?
     defer bvoxel.world.World.close(move w)
     check(w.revision() == 0, "the save directory is new")?
-    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: true }, [], .None, 0, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: 1.0 }, [], .None, 0, out)?)?
     say(take(mut r, mut v, w.terrain(), frame, Shot { name: "2-flight", eye: [-900.0, 420.0, 1400.0], target: [0.0, 0.0, 0.0], near: 1.0 }, [], .None, 0, out)?)?
 
     for i in 0..2u64 {
@@ -103,7 +103,7 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
 }
 
 priv fn second_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View,
-                     frame: bvoxel.physics.Frame, all: [bvoxel.Dig], dir: str, out: str, before: u64)
+                     frame: bvoxel.Frame, all: [bvoxel.Dig], dir: str, out: str, before: u64)
     needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
     let clock = std.time.Timer.start()

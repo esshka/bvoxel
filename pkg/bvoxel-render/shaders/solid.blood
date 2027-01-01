@@ -30,14 +30,30 @@ priv fn palette(mut k: bcompute.Kernel, material: bcompute.F32) -> bcompute.Vec4
     k.vec4(color, gloss)
 }
 
+// The pattern of the ground repeats after this many waves, so that its place
+// on the planet fits into f32.
+priv const WAVES: f32 = 1024.0
+
 // The palette is read per vertex: an interpolated id would cross the materials between two ids.
 priv fn terrain_vertex() -> bnaga.Module {
     let k = bcompute.Kernel.vertex("terrain")
     let view_ = k.uniform4("view", UNIFORMS)
-    let place = k.attribute4(0)
+    let packed = k.attribute4(0)
     let normal = k.attribute4(1)
-    let world = k.xyz(place)
-    let material = k.w(place)
+    let cube = k.attribute4(2)
+    let units: Vec<bcompute.F32> = []
+    for i in 0..4u32 {
+        let part = component(mut k, packed, i)
+        let wide = gain(mut k, part, 65535.0)
+        let middle = bias(mut k, wide, 0.5)
+        units.push(k.floor(middle))
+    }
+    // Exact, so that neighbours agree on every shared vertex.
+    let local = k.vec3(units[0], units[1], units[2])
+    let corner = k.xyz(cube)
+    let scale = k.w(cube)
+    let world = k.madd3(corner, local, scale)
+    let material = units[3]
     let paint = palette(mut k, material)
     let clip = project(mut k, view_, world)
     let z = k.w(clip)
@@ -87,6 +103,12 @@ priv fn lerp(mut k: bcompute.Kernel, a: bcompute.F32, b: bcompute.F32, t: bcompu
     k.add(a, s)
 }
 
+priv fn wrapped(mut k: bcompute.Kernel, cell: bcompute.F32) -> bcompute.F32 {
+    let turns = gain(mut k, cell, 1.0 / WAVES)
+    let part = k.fract(turns)
+    gain(mut k, part, WAVES)
+}
+
 priv fn value_noise(mut k: bcompute.Kernel, p: bcompute.Vec3) -> bcompute.F32 {
     let low: Vec<bcompute.F32> = []
     let high: Vec<bcompute.F32> = []
@@ -98,8 +120,9 @@ priv fn value_noise(mut k: bcompute.Kernel, p: bcompute.Vec3) -> bcompute.F32 {
         let tt = k.mul(t, t)
         let twice = gain(mut k, t, -2.0)
         let rest = bias(mut k, twice, 3.0)
-        low.push(cell)
-        high.push(bias(mut k, cell, 1.0))
+        low.push(wrapped(mut k, cell))
+        let next = bias(mut k, cell, 1.0)
+        high.push(wrapped(mut k, next))
         blend.push(k.mul(tt, rest))
     }
     let values: Vec<bcompute.F32> = []
@@ -124,9 +147,11 @@ priv fn variation(mut k: bcompute.Kernel, view_: bcompute.Read4, world: bcompute
     let angle = setting(mut k, view_, CENTRE, 3)
     let footprint = k.mul(z, angle)
     let sum = k.f(1.0)
-    for octave in OCTAVES {
+    for i in 0..OCTAVES.len() {
+        let octave = OCTAVES[i]
         let scale = k.f(1.0 / octave[0])
-        let p = k.scale3(world, scale)
+        let drift = row3(mut k, view_, DRIFT + i.to_u32())
+        let p = k.madd3(drift, world, scale)
         let noise = value_noise(mut k, p)
         let signed = bias(mut k, noise, -0.5)
         let cells = k.mul(footprint, scale)
@@ -209,7 +234,8 @@ priv fn inside(mut k: bcompute.Kernel, s: Surface) -> bcompute.Vec3 {
     k.scale3(cut, light)
 }
 
-priv fn solid_fragment(side: Side) -> bnaga.Module {
+/// A cut costs the early depth test, so only pictures with one pay for it.
+priv fn solid_fragment(side: Side, cut_open: bool) -> bnaga.Module {
     let k = bcompute.Kernel.fragment(if side == .Outside { "rock" } else { "cut_rock" })
     let view_ = k.uniform4("view", UNIFORMS)
     let place = k.attribute4(0)
@@ -217,6 +243,13 @@ priv fn solid_fragment(side: Side) -> bnaga.Module {
     let paint = k.attribute4(2)
     let world = k.xyz(place)
     let z = k.w(place)
+    if cut_open {
+        let plane = row3(mut k, view_, CUT)
+        let limit = setting(mut k, view_, CUT, 3)
+        let height = k.dot(plane, world)
+        let removed = k.greater(height, limit)
+        k.discard_if(removed)
+    }
     let raw = k.xyz(facing)
     let normal = unit(mut k, raw)
     let grain = k.w(facing)

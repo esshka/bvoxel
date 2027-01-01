@@ -2,6 +2,7 @@ Package {
     name: "bvoxel_render"
     src: "."
     deps: [
+        Dep { name: "bvoxel" }
         Dep { name: "bcompute" }
         Dep { name: "bcompute_gpu", caps: [.Env], allow_ffi: true }
         Dep { name: "bnaga" }

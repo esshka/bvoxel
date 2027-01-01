@@ -2,16 +2,14 @@ namespace bvoxel.render
 
 priv const HDR: bgpu_types.TextureFormat = .Rgba16Float
 priv const DISTANCE: bgpu_types.TextureFormat = .Rg32Float
-priv const OUTPUT: bgpu_types.TextureFormat = .Rgba8UnormSrgb
 priv const DEPTH: bgpu_types.TextureFormat = .Depth32Float
 priv const SAMPLES: u32 = 4
 
-priv struct Mesh { vertices: bgpu.Buffer, indices: bgpu.Buffer, count: u64 }
-
 priv struct Pipelines {
     sky: bgpu.RenderPipeline
-    outside: bgpu.RenderPipeline
-    inside: bgpu.RenderPipeline
+    terrain: bgpu.RenderPipeline
+    /// Both sides of rock that is cut open.
+    opened: [bgpu.RenderPipeline; 2]
     box: bgpu.RenderPipeline
     droplet: bgpu.RenderPipeline
     smooth: [[bgpu.RenderPipeline; 2]; 2]
@@ -25,23 +23,30 @@ priv struct Targets {
     water: bgpu.TextureView
     water_depth: bgpu.TextureView
     half_smooth: bgpu.TextureView
-    output: bgpu.TextureView
 }
 
-/// Draws to memory. Owns a handle to the device.
+/// What depends on the size of the picture.
+priv linear struct Canvas {
+    resources: bgpu.Scope
+    width: u32
+    height: u32
+    targets: Targets
+    water_group: bgpu.BindGroup
+    half_group: bgpu.BindGroup
+}
+
+/// Draws to a window or to memory. Owns a handle to the device.
 pub linear struct Renderer {
     priv device: bgpu.Device
     priv resources: bgpu.Scope
-    priv width: u32
-    priv height: u32
+    priv format: bgpu_types.TextureFormat
     priv pipelines: Pipelines
-    priv targets: Targets
     priv view_: bgpu.Buffer
-    priv readback: bgpu.Buffer
+    priv nearest: bgpu.Sampler
+    priv screen: bgpu.BindGroupLayout
     priv scene_group: bgpu.BindGroup
-    priv water_group: bgpu.BindGroup
-    priv half_group: bgpu.BindGroup
-    priv mesh: Option<Mesh> = .None
+    priv cubes: Cubes
+    priv canvas: Canvas
 }
 
 @derive(Copy) priv enum Pass { Sky, Terrain(bgpu_types.Face), Box, Droplet, Screen(bgpu_types.TextureFormat) }
@@ -57,9 +62,14 @@ priv fn pipeline(d: bgpu.Device, mut resources: bgpu.Scope, layout: bgpu.Pipelin
     let vertex = bgpu.VertexState { module: vs }
     let pair = bgpu.vertex_attributes([(0, .Float32x4), (1, .Float32x4)])
     let triple = bgpu.vertex_attributes([(0, .Float32x4), (1, .Float32x4), (2, .Float32x4)])
+    let small = bgpu.vertex_attributes([(0, .Unorm16x4), (1, .Snorm16x4)])
+    let cube = bgpu.vertex_attributes([(2, .Float32x4)])
     match pass {
         .Sky | .Screen(_) => ()
-        .Terrain(_) => vertex.buffers.push(.Some(.{ array_stride: VERTEX_FLOATS * 4, attributes: pair }))
+        .Terrain(_) => {
+            vertex.buffers.push(.Some(.{ array_stride: VERTEX_BYTES, attributes: small }))
+            vertex.buffers.push(.Some(.{ array_stride: 16, attributes: cube, step_mode: .Instance }))
+        }
         .Box => vertex.buffers.push(.Some(.{ array_stride: BOX_VERTEX_FLOATS * 4, attributes: triple }))
         .Droplet => vertex.buffers.push(.Some(.{ array_stride: 32, attributes: pair, step_mode: .Instance }))
     }
@@ -97,8 +107,7 @@ priv fn targets(d: bgpu.Device, mut resources: bgpu.Scope, w: u32, h: u32) -> Ta
     let water = attachment(d, mut resources, DISTANCE, w, h, 1, sampled)
     let water_depth = attachment(d, mut resources, DEPTH, w, h, 1, 0)
     let half_smooth = attachment(d, mut resources, DISTANCE, w, h, 1, sampled)
-    let output = attachment(d, mut resources, OUTPUT, w, h, 1, bgpu_types.TextureUsages.COPY_SRC)
-    Targets { samples, depth, solid, water, water_depth, half_smooth, output }
+    Targets { samples, depth, solid, water, water_depth, half_smooth }
 }
 
 priv fn uniform_entry() -> bgpu_types.BindGroupLayoutEntry {
@@ -120,18 +129,20 @@ priv fn smoothing(d: bgpu.Device, mut resources: bgpu.Scope, layout: bgpu.Pipeli
      pipeline(d, mut resources, layout, .Screen(DISTANCE), full_vertex(), smooth_fragment(.Y, taps))]
 }
 
-priv fn pipelines(d: bgpu.Device, mut resources: bgpu.Scope, scene: bgpu.BindGroupLayout, screen: bgpu.BindGroupLayout) -> Pipelines
+priv fn pipelines(d: bgpu.Device, mut resources: bgpu.Scope, scene: bgpu.BindGroupLayout, screen: bgpu.BindGroupLayout,
+                  format: bgpu_types.TextureFormat) -> Pipelines
     needs { bgpu.Gpu, std.Log } {
     let a = resources.keep(d.create_pipeline_layout(bind_group_layouts: [.Some(scene)]))
     let b = resources.keep(d.create_pipeline_layout(bind_group_layouts: [.Some(screen)]))
     Pipelines {
         sky: pipeline(d, mut resources, a, .Sky, full_vertex(), sky_fragment()),
-        outside: pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(), solid_fragment(.Outside)),
-        inside: pipeline(d, mut resources, a, .Terrain(.Front), terrain_vertex(), solid_fragment(.Inside)),
-        box: pipeline(d, mut resources, a, .Box, box_vertex(), solid_fragment(.Outside)),
+        terrain: pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(), solid_fragment(.Outside, false)),
+        opened: [pipeline(d, mut resources, a, .Terrain(.Back), terrain_vertex(), solid_fragment(.Outside, true)),
+                 pipeline(d, mut resources, a, .Terrain(.Front), terrain_vertex(), solid_fragment(.Inside, true))],
+        box: pipeline(d, mut resources, a, .Box, box_vertex(), solid_fragment(.Outside, false)),
         droplet: pipeline(d, mut resources, a, .Droplet, droplet_vertex(), droplet_fragment()),
         smooth: [smoothing(d, mut resources, b, .Coarse), smoothing(d, mut resources, b, .Fine)],
-        composite: pipeline(d, mut resources, b, .Screen(OUTPUT), full_vertex(), composite_fragment()),
+        composite: pipeline(d, mut resources, b, .Screen(format), full_vertex(), composite_fragment()),
     }
 }
 
@@ -141,33 +152,45 @@ priv fn row_bytes(width: u32) -> u32 {
     (width * 4 + unit - 1) / unit * unit
 }
 
-priv fn build(d: bgpu.Device, move resources: bgpu.Scope, width: u32, height: u32) -> Renderer needs { bgpu.Gpu, std.Log } {
-    let view_ = resources.keep(d.create_buffer(size: UNIFORMS.to_u64() * 16,
-        usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST))
-    let readback = resources.keep(d.create_buffer(size: row_bytes(width).to_u64() * height.to_u64(),
-        usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ))
-    let nearest = resources.keep(d.create_sampler())
+priv fn uniform_binding(view_: bgpu.Buffer) -> bgpu.BindGroupEntry { .{ binding: 0, resource: view_.as_entire_binding() } }
+
+priv fn make_canvas(d: bgpu.Device, view_: bgpu.Buffer, nearest: bgpu.Sampler, screen: bgpu.BindGroupLayout, width: u32, height: u32) -> Canvas
+    needs { bgpu.Gpu, std.Log } {
+    assert width > 0 && height > 0
+    let resources = bgpu.Scope.new()
     let t = targets(d, mut resources, width, height)
-    let scene = resources.keep(d.create_bind_group_layout(entries: [uniform_entry()]))
-    let screen = resources.keep(d.create_bind_group_layout(entries: screen_entries()))
-    let uniform: bgpu.BindGroupEntry = .{ binding: 0, resource: view_.as_entire_binding() }
-    let scene_group = resources.keep(d.create_bind_group(layout: scene, entries: [uniform]))
     let solid: bgpu.BindGroupEntry = .{ binding: 1, resource: .TextureView(t.solid) }
     let sampler: bgpu.BindGroupEntry = .{ binding: 3, resource: .Sampler(nearest) }
     let water_group = resources.keep(d.create_bind_group(layout: screen,
-        entries: [uniform, solid, .{ binding: 2, resource: .TextureView(t.water) }, sampler]))
+        entries: [uniform_binding(view_), solid, .{ binding: 2, resource: .TextureView(t.water) }, sampler]))
     let half_group = resources.keep(d.create_bind_group(layout: screen,
-        entries: [uniform, solid, .{ binding: 2, resource: .TextureView(t.half_smooth) }, sampler]))
-    let all = pipelines(d, mut resources, scene, screen)
-    Renderer { device: d.share(), resources: move resources, width, height, pipelines: all, targets: t,
-               view_, readback, scene_group, water_group, half_group }
+        entries: [uniform_binding(view_), solid, .{ binding: 2, resource: .TextureView(t.half_smooth) }, sampler]))
+    Canvas { resources: move resources, width, height, targets: t, water_group, half_group }
 }
 
-pub fn Renderer.open(d: bgpu.Device, width: u32, height: u32) -> Renderer
+priv fn build(d: bgpu.Device, move resources: bgpu.Scope, width: u32, height: u32, format: bgpu_types.TextureFormat) -> Renderer
+    needs { bgpu.Gpu, std.Log } {
+    let view_ = resources.keep(d.create_buffer(size: UNIFORMS.to_u64() * 16,
+        usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST))
+    let nearest = resources.keep(d.create_sampler())
+    let scene = resources.keep(d.create_bind_group_layout(entries: [uniform_entry()]))
+    let screen = resources.keep(d.create_bind_group_layout(entries: screen_entries()))
+    let scene_group = resources.keep(d.create_bind_group(layout: scene, entries: [uniform_binding(view_)]))
+    let all = pipelines(d, mut resources, scene, screen, format)
+    let cubes = open_cubes(d, mut resources)
+    let canvas = make_canvas(d, view_, nearest, screen, width, height)
+    Renderer { device: d.share(), resources: move resources, format, pipelines: all, view_, nearest, screen, scene_group, cubes: move cubes,
+               canvas: move canvas }
+}
+
+/// The device features that open needs.
+pub fn required() -> bgpu_types.Features { bgpu_types.Features.INDIRECT_FIRST_INSTANCE }
+
+/// `format` is the one of the surface, an 8-bit sRGB format.
+pub fn Renderer.open(d: bgpu.Device, width: u32, height: u32, format: bgpu_types.TextureFormat = .Rgba8UnormSrgb) -> Renderer
     needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
-    assert width > 0 && height > 0
     let errors = d.push_error_scope(.Validation)
-    let r = build(d, bgpu.Scope.new(), width, height)
+    let r = build(d, bgpu.Scope.new(), width, height, format)
     if errors.pop(d) is .Some(e) {
         r.close()
         fail e
@@ -175,50 +198,48 @@ pub fn Renderer.open(d: bgpu.Device, width: u32, height: u32) -> Renderer
     r
 }
 
-priv fn drop_mesh(mut r: Renderer) needs { bgpu.Gpu } {
-    if r.mesh is .Some(old) {
-        r.device.drop(old.vertices)
-        r.device.drop(old.indices)
-    }
-    r.mesh = .None
+priv fn close_canvas(move c: Canvas, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    let Canvas { resources, .. } = move c
+    resources.close(d)
 }
 
 pub fn Renderer.close(move r: Renderer) needs { bgpu.Gpu, std.Log } {
-    drop_mesh(mut r)
-    let Renderer { device, resources, .. } = move r
+    let Renderer { device, resources, canvas, .. } = move r
+    close_canvas(move canvas, device)
     resources.close(device)
     device.close()
 }
 
-/// Replaces the mesh. A vertex has 8 floats: position, material id, normal, and one that is not read.
-/// Triangles are counter-clockwise as seen from the air.
-pub fn Renderer.set_mesh(mut r: Renderer, vertices: [f32], indices: [u32]) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
-    assert vertices.len() % VERTEX_FLOATS == 0 && indices.len() % 3 == 0
-    drop_mesh(mut r)
-    if indices.is_empty() { return }
-    r.mesh = .Some(Mesh {
-        vertices: r.device.create_buffer_init(contents: bgpu.bytes_of(vertices), usage: bgpu_types.BufferUsages.VERTEX),
-        indices: r.device.create_buffer_init(contents: bgpu.bytes_of(indices), usage: bgpu_types.BufferUsages.INDEX),
-        count: indices.len(),
-    })
-    let errors = r.device.take_errors()
-    if !errors.is_empty() { fail errors[0].clone() }
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { bgpu.Gpu, std.Log } {
+    let next = make_canvas(r.device, r.view_, r.nearest, r.screen, width, height)
+    let old = std.mem.replace(mut r.canvas, move next)
+    close_canvas(move old, r.device)
 }
 
-priv fn draw_solids(r: Renderer, mut e: bgpu.CommandEncoder, boxes: Option<bgpu.Buffer>) needs { bgpu.Gpu, std.Log } {
+/// Add a cube, or replace its mesh.
+pub fn Renderer.put(mut r: Renderer, n: bvoxel.Node, m: bvoxel.Mesh) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    put_cube(mut r.cubes, r.device, n, m)?
+}
+
+pub fn Renderer.drop(mut r: Renderer, n: bvoxel.Node) { drop_cube(mut r.cubes, n) }
+
+priv fn draw_solids(r: Renderer, mut e: bgpu.CommandEncoder, cubes: u32, cut: bool, boxes: Option<bgpu.Buffer>) needs { bgpu.Gpu, std.Log } {
+    let t = r.canvas.targets
     let pass = e.begin_render_pass(label: "solids",
-        color_attachments: [.Some(.{ view: r.targets.samples, resolve_target: .Some(r.targets.solid),
+        color_attachments: [.Some(.{ view: t.samples, resolve_target: .Some(t.solid),
                                      ops: .{ load: .Clear(.{}), store: .Discard } })],
-        depth_stencil_attachment: .Some(.{ view: r.targets.depth, depth_ops: .Some(.{ load: .Clear(0.0), store: .Discard }) }))
+        depth_stencil_attachment: .Some(.{ view: t.depth, depth_ops: .Some(.{ load: .Clear(0.0), store: .Discard }) }))
     pass.set_bind_group(0, r.scene_group)
     pass.set_pipeline(r.pipelines.sky)
     pass.draw(0..3)
-    if r.mesh is .Some(mesh) {
-        pass.set_vertex_buffer(0, mesh.vertices)
-        pass.set_index_buffer(mesh.indices, .Uint32)
-        for side in [r.pipelines.outside, r.pipelines.inside] {
+    if cubes > 0 {
+        pass.set_vertex_buffer(0, r.cubes.vertices)
+        pass.set_vertex_buffer(1, r.cubes.places)
+        pass.set_index_buffer(r.cubes.indices, .Uint16)
+        let sides: Vec<bgpu.RenderPipeline> = if cut { [r.pipelines.opened[0], r.pipelines.opened[1]] } else { [r.pipelines.terrain] }
+        for side in sides {
             pass.set_pipeline(side)
-            pass.draw_indexed(0..mesh.count)
+            pass.multi_draw_indexed_indirect(r.cubes.calls, 0, cubes)
         }
     }
     if boxes is .Some(buffer) {
@@ -231,8 +252,8 @@ priv fn draw_solids(r: Renderer, mut e: bgpu.CommandEncoder, boxes: Option<bgpu.
 
 priv fn draw_water(r: Renderer, mut e: bgpu.CommandEncoder, water: Option<Water>) needs { bgpu.Gpu, std.Log } {
     let pass = e.begin_render_pass(label: "water distance",
-        color_attachments: [.Some(.{ view: r.targets.water, ops: .{ load: .Clear(.{}) } })],
-        depth_stencil_attachment: .Some(.{ view: r.targets.water_depth, depth_ops: .Some(.{ load: .Clear(0.0), store: .Discard }) }))
+        color_attachments: [.Some(.{ view: r.canvas.targets.water, ops: .{ load: .Clear(.{}) } })],
+        depth_stencil_attachment: .Some(.{ view: r.canvas.targets.water_depth, depth_ops: .Some(.{ load: .Clear(0.0), store: .Discard }) }))
     if water is .Some(w) {
         pass.set_pipeline(r.pipelines.droplet)
         pass.set_bind_group(0, r.scene_group)
@@ -258,34 +279,67 @@ priv fn packed(padded: [u8], width: u32, height: u32) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Draws one picture and waits for it. The result is tightly packed RGBA8 in sRGB, top row first.
-/// `boxes` has [[BOX_FLOATS]] floats for each box.
-pub fn Renderer.draw(mut r: Renderer, camera: Camera, scene: Scene, boxes: [f32], water: Option<Water>) -> Vec<u8>
+/// Draw to a view with the size of the renderer. Does not wait. Returns how
+/// many cubes are in the picture.
+pub fn Renderer.show(mut r: Renderer, target: bgpu.TextureView, camera: Camera, scene: Scene, props: Option<view Props> = .None) -> u32
     needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
     let d = r.device.share()
     defer d.close()
-    d.write_buffer(r.view_, 0, bgpu.bytes_of(uniforms(camera, scene, water, r.width, r.height)))
+    let c = r.canvas.targets
+    let (w, h) = (r.canvas.width, r.canvas.height)
+    let l = lens(camera, w, h)
+    d.write_buffer(r.view_, 0, bgpu.bytes_of(uniforms(l, camera, scene, props, w, h)))
+    let count = choose_cubes(r.cubes, d, l.anchor, view_planes(l.right, l.up, l.forward, l.sx, l.sy))
     let frame = bgpu.Scope.new()
     defer frame.close(d)
     let crates: Option<bgpu.Buffer> = .None
-    if !boxes.is_empty() {
-        crates = .Some(frame.keep(d.create_buffer_init(contents: bgpu.bytes_of(box_vertices(boxes)), usage: bgpu_types.BufferUsages.VERTEX)))
+    let water: Option<Water> = .None
+    if props is .Some(p) {
+        water = p.water
+        if !p.boxes.is_empty() {
+            crates = .Some(frame.keep(d.create_buffer_init(contents: bgpu.bytes_of(box_vertices(placed(l.anchor, p))), usage: bgpu_types.BufferUsages.VERTEX)))
+        }
     }
     let e = d.create_command_encoder()
-    draw_solids(r, mut e, crates)
+    draw_solids(r, mut e, count, scene.cut.is_some(), crates)
     draw_water(r, mut e, water)
     if water.is_some() {
         for pair in r.pipelines.smooth {
-            fullscreen(mut e, r.targets.half_smooth, pair[0], r.water_group)
-            fullscreen(mut e, r.targets.water, pair[1], r.half_group)
+            fullscreen(mut e, c.half_smooth, pair[0], r.canvas.water_group)
+            fullscreen(mut e, c.water, pair[1], r.canvas.half_group)
         }
     }
-    fullscreen(mut e, r.targets.output, r.pipelines.composite, r.water_group)
-    e.copy_texture_to_buffer(r.targets.output.texture().as_image_copy(),
-        .{ buffer: r.readback, layout: .{ bytes_per_row: .Some(row_bytes(r.width)) } }, .{ width: r.width, height: r.height })
+    fullscreen(mut e, target, r.pipelines.composite, r.canvas.water_group)
     let _ = bcompute.gpu.submit(d, move e)?
-    let padded = d.read_buffer(r.readback)?
+    count
+}
+
+/// Draw one picture and wait for it. The result is tightly packed RGBA8 in sRGB, top row first.
+pub fn Renderer.draw(mut r: Renderer, camera: Camera, scene: Scene, props: Option<view Props> = .None) -> Vec<u8>
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let d = r.device.share()
+    defer d.close()
+    let (w, h) = (r.canvas.width, r.canvas.height)
+    let once = bgpu.Scope.new()
+    defer once.close(d)
+    let output = attachment(d, mut once, r.format, w, h, 1, bgpu_types.TextureUsages.COPY_SRC)
+    let readback = once.keep(d.create_buffer(size: row_bytes(w).to_u64() * h.to_u64(),
+        usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ))
+    let _ = r.show(output, camera, scene, props)?
+    let e = d.create_command_encoder()
+    e.copy_texture_to_buffer(output.texture().as_image_copy(),
+        .{ buffer: readback, layout: .{ bytes_per_row: .Some(row_bytes(w)) } }, .{ width: w, height: h })
+    let _ = bcompute.gpu.submit(d, move e)?
+    let padded = d.read_buffer(readback)?
     let errors = d.take_errors()
     if !errors.is_empty() { fail errors[0].clone() }
-    packed(padded, r.width, r.height)
+    let out = packed(padded, w, h)
+    if r.format is .Bgra8UnormSrgb {
+        for i in 0..out.len() / 4 {
+            let blue = out[4 * i]
+            out[4 * i] = out[4 * i + 2]
+            out[4 * i + 2] = blue
+        }
+    }
+    out
 }

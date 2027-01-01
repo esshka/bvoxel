@@ -21,7 +21,13 @@ priv fn droplet_vertex() -> bnaga.Module {
     let origin = row3(mut k, view_, GRID)
     let cell = setting(mut k, view_, GRID, 3)
     let cells = k.xyz(point)
-    let centre = k.madd3(origin, cells, cell)
+    let centre = origin
+    for i in 0..3u32 {
+        let axis = row3(mut k, view_, GRID_AXES + i)
+        let along = k.element(cells, i)
+        let metres = k.mul(along, cell)
+        centre = k.madd3(centre, axis, metres)
+    }
     let middle = project(mut k, view_, centre)
     let z = k.w(middle)
     let angle = setting(mut k, view_, CENTRE, 3)

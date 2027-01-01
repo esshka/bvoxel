@@ -3,14 +3,14 @@ namespace bvoxel.physics
 priv const RADIUS: f64 = 3000.0
 
 // Smooth ground. The fluid domain of 12 m is centred on the frame origin.
-priv fn ground(y: f64) -> (bplanet.Terrain, Frame, bphysics.Water) {
+priv fn ground(y: f64) -> (bplanet.Terrain, bvoxel.Frame, bphysics.Water) {
     let planet = bplanet.Planet { seed: 11, radius_m: RADIUS, relief_m: 0.0 }
     let s = RADIUS / (1.0f64 + 0.25 + 0.09).sqrt()
     let water = bphysics.Water { reference_volume: 1.0, particles: 64, side: 48, cell_m: 0.25, origin: bbox3d.Pos.new(-6.0, y.to_f32(), -6.0) }
-    (bplanet.Terrain.new(planet), Frame.at([s, 0.5 * s, -0.3 * s]), water)
+    (bplanet.Terrain.new(planet), bvoxel.Frame.at([s, 0.5 * s, -0.3 * s]), water)
 }
 
-priv fn pit(f: Frame, x: f64, z: f64, radius: u32) -> bvoxel.Dig {
+priv fn pit(f: bvoxel.Frame, x: f64, z: f64, radius: u32) -> bvoxel.Dig {
     bvoxel.Dig { from: f.quanta(x, 0.0, z), to: f.quanta(x, -3.0, z), radius }
 }
 
@@ -20,16 +20,6 @@ priv fn crate(mut world: bbox3d.World, x: f32, y: f32, z: f32, speed: f32, frict
     })?
     let _ = world.create_hull(b, bbox3d.ShapeDef { material: bbox3d.SurfaceMaterial { friction }, filter: bbox3d.Filter { category_bits: 2, mask_bits: 1 } }, bbox3d.Hull.from_box(0.4, 0.4, 0.4))?
     b
-}
-
-test "a frame is right handed and returns points at planet scale" {
-    let f = Frame.at([3.0e6, -4.1e6, 3.8e6])
-    let c = cross(f.x, f.y)
-    for a in 0..3u64 { assert (c[a] - f.z[a]).abs() < 1.0e-12 }
-    let p = f.to_planet(12.0, -7.0, 3.5)
-    let back = f.to_local(p)
-    assert (back[0] - 12.0).abs() < 1.0e-8 && (back[1] + 7.0).abs() < 1.0e-8 && (back[2] - 3.5).abs() < 1.0e-8
-    assert f.to_planet(0.0, 1.0, 0.0)[1] < -4.1e6
 }
 
 test "the fluid field and the rock agree before and after a dig" {

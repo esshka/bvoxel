@@ -42,8 +42,9 @@ priv fn chunk_mesh(s: Site, chunk: bvoxel.Point) -> Option<bbox3d.Mesh> {
     }) { _x, _y, _z => 0 }
     let points: Vec<bbox3d.Vec3> = Vec.with_capacity(m.vertices.len())
     for v in m.vertices {
-        points.push(s.frame.cell_to_local(first.x.to_f64() + v.at[0].to_f64() / 1024.0, first.y.to_f64() + v.at[1].to_f64() / 1024.0,
-                                          first.z.to_f64() + v.at[2].to_f64() / 1024.0))
+        let p = s.frame.cell_to_local(first.x.to_f64() + v.at[0].to_f64() / 1024.0, first.y.to_f64() + v.at[1].to_f64() / 1024.0,
+                                      first.z.to_f64() + v.at[2].to_f64() / 1024.0)
+        points.push(bbox3d.Vec3.new(p[0].to_f32(), p[1].to_f32(), p[2].to_f32()))
     }
     let ids = joined(m)
     let all: Vec<u32> = Vec.with_capacity(m.indices.len())

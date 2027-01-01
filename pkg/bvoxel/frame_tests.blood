@@ -1,0 +1,11 @@
+namespace bvoxel
+
+test "a frame is right handed and returns points at planet scale" {
+    let f = Frame.at([3.0e6, -4.1e6, 3.8e6])
+    let c = cross(f.x, f.y)
+    for a in 0..3u64 { assert (c[a] - f.z[a]).abs() < 1.0e-12 }
+    let p = f.to_planet(12.0, -7.0, 3.5)
+    let back = f.to_local(p)
+    assert (back[0] - 12.0).abs() < 1.0e-8 && (back[1] + 7.0).abs() < 1.0e-8 && (back[2] - 3.5).abs() < 1.0e-8
+    assert f.to_planet(0.0, 1.0, 0.0)[1] < -4.1e6
+}

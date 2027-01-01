@@ -1,30 +1,41 @@
 namespace bvoxel.render
 
-pub const VERTEX_FLOATS: u64 = 8
 /// Floats of one box: centre, half extents, three unit axes, linear RGB.
 pub const BOX_FLOATS: u64 = 18
 priv const BOX_VERTEX_FLOATS: u64 = 12
 // Radius of a water particle in MPM cells. Eight particles fill a cell.
 priv const PARTICLE_CELLS: f32 = 0.55
 
+/// In planet space: metres from the centre, and directions.
 @derive(Copy) pub struct Camera {
-    pub eye: [f32; 3]
-    pub target: [f32; 3]
-    pub up: [f32; 3] = [0.0, 1.0, 0.0]
+    pub eye: [f64; 3]
+    pub forward: [f64; 3]
+    pub up: [f64; 3]
     /// Vertical field of view in radians.
     pub fov_y: f32 = 0.9
     pub near: f32 = 0.05
 }
 
+/// Removes the rock on the side of `point` where the normal goes.
+@derive(Copy) pub struct Cut { pub point: [f64; 3], pub normal: [f64; 3] }
+
 @derive(Copy) pub struct Scene {
-    /// Direction towards the sun.
-    pub sun: [f32; 3]
-    /// Centre of the planet in mesh coordinates. Up at a point is away from it.
-    pub centre: [f32; 3] = [0.0, -6371000.0, 0.0]
+    /// Direction towards the sun, in planet space.
+    pub sun: [f64; 3]
     /// Distance over which the air hides 63 % of a surface.
     pub haze_m: f32 = 4000.0
-    /// Black sky and no haze, for a view from orbit.
-    pub space: bool = false
+    /// From 0 in the air to 1 in space, with a black sky and no haze.
+    pub space: f32 = 0.0
+    pub cut: Option<Cut> = .None
+    pub crosshair: bool = false
+}
+
+/// What moves on one piece of ground, in its local metres.
+pub struct Props {
+    pub frame: bvoxel.Frame
+    /// [[BOX_FLOATS]] floats for each box.
+    pub boxes: Vec<f32> = []
+    pub water: Option<Water> = .None
 }
 
 /// Particle records of 32 bytes: position in cells and volume, then velocity and tag.
@@ -47,29 +58,81 @@ priv fn normalized(v: [f32; 3]) -> [f32; 3] {
     [v[0] / length, v[1] / length, v[2] / length]
 }
 
-priv fn uniforms(c: Camera, s: Scene, water: Option<Water>, width: u32, height: u32) -> [f32; 32] {
-    assert c.near > 0.0 && c.fov_y > 0.0 && c.fov_y < 3.1 && s.haze_m > 0.0
-    let f = normalized(minus(c.target, c.eye))
-    let r = normalized(cross(f, c.up))
-    let u = cross(r, f)
-    let sun = normalized(s.sun)
-    let (w, h) = (width.to_f32(), height.to_f32())
+priv fn narrow(v: [f64; 3]) -> [f32; 3] { [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()] }
+
+// From the anchor to a point of the planet.
+priv fn seen(a: Anchor, p: [f64; 3]) -> [f32; 3] {
+    narrow([p[0] - 0.25 * a.cell.x.to_f64(), p[1] - 0.25 * a.cell.y.to_f64(), p[2] - 0.25 * a.cell.z.to_f64()])
+}
+
+/// The camera as the shaders and the choice of cubes need it.
+priv struct Lens { anchor: Anchor, right: [f32; 3], up: [f32; 3], forward: [f32; 3], sx: f32, sy: f32 }
+
+priv fn lens(c: Camera, width: u32, height: u32) -> Lens {
+    assert c.near > 0.0 && c.fov_y > 0.0 && c.fov_y < 3.1
+    let forward = normalized(narrow(c.forward))
+    let right = normalized(cross(forward, narrow(c.up)))
     let half = 0.5 * c.fov_y
     let sy = half.cos() / half.sin()
-    let sx = sy * h / w
-    let haze = if s.space { 0.0f32 } else { 1.0 / s.haze_m }
-    let space = if s.space { 1.0f32 } else { 0.0f32 }
-    let (o, cell) = if water is .Some(x) { (x.origin, x.cell_m) } else { ([0.0f32, 0.0f32, 0.0f32], 1.0f32) }
-    [
-        r[0], r[1], r[2], sx,
-        u[0], u[1], u[2], sy,
-        f[0], f[1], f[2], c.near,
-        c.eye[0], c.eye[1], c.eye[2], haze,
-        sun[0], sun[1], sun[2], space,
-        s.centre[0], s.centre[1], s.centre[2], 2.0 / (h * sy),
-        o[0], o[1], o[2], cell,
-        1.0 / w, 1.0 / h, PARTICLE_CELLS * cell, 0.0,
-    ]
+    Lens { anchor: anchor_at(c.eye), right, up: cross(right, forward), forward, sx: sy * height.to_f32() / width.to_f32(), sy }
+}
+
+priv fn push_row(mut out: Vec<f32>, v: [f32; 3], w: f32) { for x in [v[0], v[1], v[2], w] { out.push(x) } }
+
+priv fn uniforms(l: Lens, c: Camera, s: Scene, props: Option<view Props>, width: u32, height: u32) -> Vec<f32> {
+    assert s.haze_m > 0.0 && s.space >= 0.0 && s.space <= 1.0
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let a = l.anchor
+    let out: Vec<f32> = []
+    push_row(mut out, l.right, l.sx)
+    push_row(mut out, l.up, l.sy)
+    push_row(mut out, l.forward, c.near)
+    push_row(mut out, a.eye, (1.0 - s.space) / s.haze_m)
+    push_row(mut out, normalized(narrow(s.sun)), s.space)
+    push_row(mut out, seen(a, [0.0, 0.0, 0.0]), 2.0 / (h * l.sy))
+    let origin: [f32; 3] = [0.0; 3]
+    let axes: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let cell = 1.0f32
+    if props is .Some(p) {
+        if p.water is .Some(x) {
+            origin = seen(a, p.frame.to_planet(x.origin[0].to_f64(), x.origin[1].to_f64(), x.origin[2].to_f64()))
+            axes = [narrow(p.frame.x), narrow(p.frame.y), narrow(p.frame.z)]
+            cell = x.cell_m
+        }
+    }
+    push_row(mut out, origin, cell)
+    push_row(mut out, [1.0 / w, 1.0 / h, PARTICLE_CELLS * cell], if s.crosshair { 1.0f32 } else { 0.0f32 })
+    for axis in axes { push_row(mut out, axis, 0.0) }
+    for octave in OCTAVES {
+        let drift: [f32; 3] = [0.0; 3]
+        let at: [i64; 3] = [a.cell.x, a.cell.y, a.cell.z]
+        for i in 0..3u64 { drift[i] = (0.25 * at[i].to_f64() / octave[0].to_f64()).rem_euclid(WAVES.to_f64()).to_f32() }
+        push_row(mut out, drift, 0.0)
+    }
+    if s.cut is .Some(cut) {
+        let n = normalized(narrow(cut.normal))
+        let p = seen(a, cut.point)
+        push_row(mut out, n, n[0] * p[0] + n[1] * p[1] + n[2] * p[2])
+    } else { push_row(mut out, [0.0, 0.0, 0.0], 1.0) }
+    out
+}
+
+// Boxes from local metres to the axes and the origin of the picture.
+priv fn placed(a: Anchor, p: Props) -> Vec<f32> {
+    assert p.boxes.len() % BOX_FLOATS == 0
+    let out = p.boxes.clone()
+    for i in 0..p.boxes.len() / BOX_FLOATS {
+        let at = i * BOX_FLOATS
+        let c = triple(p.boxes, at)
+        let middle = seen(a, p.frame.to_planet(c[0].to_f64(), c[1].to_f64(), c[2].to_f64()))
+        for k in 0..3u64 { out[at + k] = middle[k] }
+        for axis in 0..3u64 {
+            let v = triple(p.boxes, at + 6 + 3 * axis)
+            let d = narrow(p.frame.direction([v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]))
+            for k in 0..3u64 { out[at + 6 + 3 * axis + k] = d[k] }
+        }
+    }
+    out
 }
 
 priv fn triple(data: [f32], at: u64) -> [f32; 3] { [data[at], data[at + 1], data[at + 2]] }
