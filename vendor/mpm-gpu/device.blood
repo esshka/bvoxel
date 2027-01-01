@@ -3,16 +3,18 @@ namespace mpm.gpu
 priv const NVIDIA: u32 = 0x10DE
 
 /// The Metal defaults are measured on Apple silicon, the packed one on an
-/// RTX 4080 SUPER with Vulkan. Others start with the portable direct kernel
-/// until measurements justify changing it.
+/// RTX 4080 SUPER with Vulkan and in Chrome. Others start with the portable
+/// direct kernel until measurements justify changing it.
 pub fn preferred(a: bgpu.Adapter) -> mpm.Accumulation {
-    if a.get_info().backend is .Metal {
-        if a.features().contains(bgpu_types.Features.SUBGROUP) { return .Subgroup }
-        return .Tiled
-    }
     let info = a.get_info()
-    if info.backend is .Vulkan && info.vendor == NVIDIA &&
-       a.features().contains(bgpu_types.Features.SUBGROUP) { return .Packed }
+    let subgroups = a.features().contains(bgpu_types.Features.SUBGROUP)
+    // A browser reports no vendor ID, but the name starts with the vendor.
+    let browser = info.backend is .BrowserWebGpu
+    if info.backend is .Metal || (browser && info.name.starts_with("apple")) {
+        return if subgroups { .Subgroup } else { .Tiled }
+    }
+    if info.backend is .Vulkan && info.vendor == NVIDIA && subgroups { return .Packed }
+    if browser && info.name.starts_with("nvidia") { return if subgroups { .Packed } else { .Tiled } }
     .Fixed
 }
 

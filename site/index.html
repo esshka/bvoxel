@@ -19,8 +19,8 @@
     <p class="tag">VOXEL TERRAIN &nbsp; / &nbsp; LIVE PHYSICS</p>
     <h1>A diggable planet in <a href="https://github.com/anomalyco/blood">Blood.</a></h1>
     <p>Fly from orbit to the ground of an Earth-sized planet and dig anywhere. Pour water where you look, then open the rock under it.</p>
-    <a class="button" href="#start">Run locally ↓</a>
-    <a class="more" href="../docs/design.md">How it works ↗</a>
+    <a class="button" href="live/">Fly in your browser →</a>
+    <a class="more" href="#start">Run locally ↓</a>
   </section>
   <figure aria-label="Four steps of the mine demo">
     <div class="screen">
@@ -76,7 +76,7 @@
       <h2>One rock for everything</h2>
       <p>The rock is a fixed generator plus the digs that are on disk. The picture, the colliders of <a href="https://github.com/Joseluk/bbox3d">bbox3d</a> and the contact field of the <a href="https://github.com/esshka/bcompute">bcompute</a> water all read the same samples.</p>
       <p>Coarse and fine cubes read them too, so seams between levels close exactly.</p>
-      <a href="../docs/integration.md">Engine API ↗</a>
+      <a href="../docs/design.md">How it works ↗</a>
     </div>
     <pre><code><em>// On disk before it is visible</em>
 let change = world.dig(dig)?

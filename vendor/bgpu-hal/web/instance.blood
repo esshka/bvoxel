@@ -12,7 +12,7 @@ priv const LIMITS: str = "maxTextureDimension1D,maxTextureDimension2D,maxTexture
 priv const LIMIT_COUNT: u64 = 32
 
 /// The features that WebGPU has and this back end carries through, with their names there.
-priv const FEATURES: [(str, bgpu_types.Features); 17] = [
+priv const FEATURES: [(str, bgpu_types.Features); 18] = [
     ("depth-clip-control", bgpu_types.Features.DEPTH_CLIP_CONTROL),
     ("depth32float-stencil8", bgpu_types.Features.DEPTH32FLOAT_STENCIL8),
     ("texture-compression-bc", bgpu_types.Features.TEXTURE_COMPRESSION_BC),
@@ -30,6 +30,7 @@ priv const FEATURES: [(str, bgpu_types.Features); 17] = [
     ("dual-source-blending", bgpu_types.Features.DUAL_SOURCE_BLENDING),
     ("clip-distances", bgpu_types.Features.CLIP_DISTANCES),
     ("primitive-index", bgpu_types.Features.PRIMITIVE_INDEX),
+    ("subgroups", bgpu_types.Features.SUBGROUP),
 ]
 
 fn Instance.enumerate_adapters(_i: Instance) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu } {

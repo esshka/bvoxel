@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bvoxel — Live planet</title>
+  <meta name="description" content="Fly from orbit to the ground of an Earth-sized planet in your browser, dig anywhere and pour water. The native program compiled to WebAssembly, drawn with WebGPU.">
+  <meta name="theme-color" content="#080d15">
+  <link rel="icon" href="../mark.svg">
+  <link rel="stylesheet" href="live.css">
+  <script src="live.js" type="module"></script>
+</head>
+<body>
+<main id="stage"></main>
+<form id="card">
+  <a class="brand" href="../index.html"><img src="../mark.svg" alt="" width="26" height="26">bvoxel</a>
+  <h1>Live planet</h1>
+  <p>Fly over an Earth-sized planet, dig anywhere and pour water into the hole. This is the native program compiled for the browser.</p>
+  <dl class="keys">
+    <div><dt><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></dt><dd>Fly</dd></div>
+    <div><dt><kbd>Space</kbd> <kbd>C</kbd></dt><dd>Up, down</dd></div>
+    <div><dt><kbd>Shift</kbd> · wheel</dt><dd>Faster, set speed</dd></div>
+    <div><dt>Left button</dt><dd>Dig</dd></div>
+    <div><dt><kbd>1</kbd> to <kbd>5</kbd></dt><dd>Size of the hole</dd></div>
+    <div><dt><kbd>F</kbd></dt><dd>Pour water</dd></div>
+  </dl>
+  <p class="drag">Drag to look around. Hold a button to fly or dig.</p>
+  <button id="start">Start</button>
+  <p id="status" role="status">Downloads about 1 MB. Holes last until you leave.</p>
+  <p id="links"><a href="../index.html">Pictures and benchmarks</a> · <a href="notices.txt">Licenses</a></p>
+  <noscript><p>The live planet needs JavaScript. The <a href="../index.html">pictures</a> do not.</p></noscript>
+</form>
+<p id="hint" hidden>Click to look around and dig</p>
+<nav id="touch" aria-label="Flight controls" hidden>
+  <div>
+    <button data-key="w">Ahead</button>
+    <button data-key="s">Back</button>
+    <button data-key=" ">Up</button>
+    <button data-key="c">Down</button>
+  </div>
+  <div>
+    <button data-dig>Dig</button>
+    <button data-key="f">Water</button>
+    <button data-exit>Exit</button>
+  </div>
+</nav>
+</body>
+</html>

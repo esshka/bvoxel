@@ -5,7 +5,7 @@ The library has eight packages and no window. The [window](../apps/explore) and 
 ## Packages in order
 
 1. Open a `bvoxel.world.World` with a save directory and a `bplanet.Planet`. An empty directory gives a new world. Otherwise you get the last state that reached the disk.
-2. Create a `bvoxel.world.View` for the eye. Call `View.update` once per frame with a limit on new meshes. On a loading screen, call `View.finish`.
+2. Create a `bvoxel.world.View` for the eye. Call `View.update` once per frame with a limit on new meshes. On a loading screen, call `View.finish`. To build meshes outside of the threads of Blood, such as in the workers of a web page, use `View.update_by`.
 3. Open a `bvoxel.render.Renderer` on a device with the features from `bvoxel.render.required()`. Your own renderer can read the same meshes through `View.mesh`.
 4. For water, open a `bvoxel.pool.Pool` on a device with the features from `mpm.gpu.required(mode)`. For your own bodies and your own water, use `bvoxel.world.Ground` directly, as [Pool](../pkg/bvoxel-pool/pool.blood) does.
 

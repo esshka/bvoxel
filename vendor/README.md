@@ -47,6 +47,13 @@ bphysics-gpu. Local extension for rock that changes under running water
 - `mpm/live.blood` adds `Field.live` and `Field.update`, a contact field with
   a fixed slot for every brick. The kernels and the page format are unchanged.
 - `mpm-gpu/solver.blood` keeps the sample buffer and adds `Solver.patch_field`.
+- `bgpu-window/{web,mouse}.blood` hold the mouse in a browser, which is pointer
+  lock there. [site/live/web.js](../site/live/web.js) is `bgpu-window/web.js` of
+  the same bgpu revision plus this, fingers, and keys of other alphabets.
+  [site/live/bgpu.js](../site/live/bgpu.js) is `bgpu-hal/web/bgpu.js`, unchanged.
+- `bgpu-hal/web/{instance,pipeline}.blood` and `mpm-gpu/device.blood` are the ones
+  of bphysics at 121d30a, which pass on WebGPU subgroups and pick the transfer
+  mode of a browser.
 - `bphysics-gpu/system.blood` adds `System.patch_terrain` and the option `drain`
   of `Options`, with its kernel in `bphysics-gpu/drain.blood`. `System.restart`
   starts again with other water on other rock.

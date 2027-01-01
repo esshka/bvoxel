@@ -1,0 +1,139 @@
+/// Who builds the meshes of the view: threads, or the workers of a web page.
+/// A worker is another instance of this program without any memory in common,
+/// so it only gets rock that nobody has dug.
+namespace explore
+
+priv service Meshes {
+    fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh>
+}
+
+priv layer Threads: Meshes needs { std.tasks.Tasks } {
+    fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> { build_here(t, pieces) }
+}
+
+priv layer Workers: Meshes needs { Page, std.tasks.Tasks } {
+    fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> {
+        let clean = [p for p in pieces if !bvoxel.world.is_edited(t, p.node)]
+        // The way to a worker and back takes as long as some meshes.
+        if clean.len() < FEW { return build_here(t, pieces) }
+        let .Some(far) = build_away(clean) else { return build_here(t, pieces) }
+        let out: Vec<bvoxel.Mesh> = []
+        let next = 0u64
+        for p in pieces {
+            if next < clean.len() && p == clean[next] {
+                out.push(std.mem.replace(mut far[next], bvoxel.Mesh {}))
+                next += 1
+            } else { out.push(bvoxel.world.build(t, p)) }
+        }
+        out
+    }
+}
+
+priv const FEW: u64 = 4
+priv const PIECE_WORDS: u64 = 5
+priv const VERTEX_WORDS: u64 = 5
+
+priv fn build_here(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(pieces, 4, { p => bvoxel.world.build(t, p) })
+}
+
+priv fn build_away(pieces: [bvoxel.Piece]) -> Option<Vec<bvoxel.Mesh>> needs { Page } {
+    if std.os.target() is .Wasm {
+        let length = Page.build(piece_words(pieces))
+        if length == 0 { return .None }
+        let words = Vec.filled(length.to_u64(), 0u32)
+        Page.take(mut words)
+        return .Some(meshes_of(words))
+    }
+    .None
+}
+
+/// The whole work of a worker for one message of the page.
+pub fn build_in_worker(count: u32) needs { Page, std.tasks.Tasks } {
+    if std.os.target() is .Wasm {
+        let order = Vec.filled(count.to_u64() * PIECE_WORDS, 0i64)
+        Page.order(mut order)
+        Page.answer(mesh_words(build_here(bplanet.Terrain.new(EARTH), pieces_of(order))))
+    }
+}
+
+priv fn piece_words(pieces: [bvoxel.Piece]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(pieces.len() * PIECE_WORDS)
+    for p in pieces { for x in [p.node.level.to_i64(), p.node.at.x, p.node.at.y, p.node.at.z, p.seams.to_i64()] { out.push(x) } }
+    out
+}
+
+priv fn pieces_of(words: [i64]) -> Vec<bvoxel.Piece> {
+    let out: Vec<bvoxel.Piece> = []
+    for i in 0..words.len() / PIECE_WORDS {
+        let w = words[i * PIECE_WORDS..(i + 1) * PIECE_WORDS]
+        out.push(bvoxel.Piece { node: bvoxel.Node { level: w[0].to_u32(), at: bvoxel.Point.new(w[1], w[2], w[3]) }, seams: w[4].to_u8() })
+    }
+    out
+}
+
+// Positions have 14 bits, because a cube is 8 cells of 1024 wide.
+priv fn mesh_words(meshes: [bvoxel.Mesh]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in meshes {
+        out.push(m.vertices.len().to_u32())
+        out.push(m.indices.len().to_u32())
+        for v in m.vertices {
+            out.push(v.at[0].to_u32() | (v.at[1].to_u32() << 16))
+            out.push(v.at[2].to_u32() | (v.material.to_u32() << 16))
+            for x in v.normal { out.push(x.to_bits()) }
+        }
+        for i in m.indices { out.push(i) }
+    }
+    out
+}
+
+priv fn meshes_of(words: [u32]) -> Vec<bvoxel.Mesh> {
+    let out: Vec<bvoxel.Mesh> = []
+    let at = 0u64
+    while at < words.len() {
+        let (vertices, indices) = (words[at].to_u64(), words[at + 1].to_u64())
+        at += 2
+        let m = bvoxel.Mesh { vertices: Vec.with_capacity(vertices) }
+        for _ in 0..vertices {
+            let (a, b) = (words[at], words[at + 1])
+            m.vertices.push(bvoxel.Vertex {
+                at: [(a & 65535).to_i32(), (a >> 16).to_i32(), (b & 65535).to_i32()], material: (b >> 16).to_u16(),
+                normal: [std.f32.from_bits(words[at + 2]), std.f32.from_bits(words[at + 3]), std.f32.from_bits(words[at + 4])],
+            })
+            at += VERTEX_WORDS
+        }
+        m.indices = words[at..at + indices].to_vec()
+        at += indices
+        out.push(m)
+    }
+    out
+}
+
+test "a mesh comes back from a worker as it was built" {
+    provide { std.tasks.PoolTasks } {
+        let t = bplanet.Terrain.new(EARTH)
+        let eye = start_pilot().eye
+        let view_ = bvoxel.world.View.new(t, bvoxel.world.Lens { eye, height_px: 900.0, fov_y: 1.05 })
+        let some: Vec<bvoxel.Piece> = []
+        let _ = view_.update_by(t, bvoxel.world.Lens { eye, height_px: 900.0, fov_y: 1.05 }, 2000) { pieces =>
+            for p in pieces { if p.seams != 0 || some.len() < 20 { some.push(p) } }
+            build_here(t, pieces)
+        }
+        assert some.len() > 20 && pieces_of(piece_words(some)) == some
+        let here = build_here(t, some)
+        let back = meshes_of(mesh_words(here))
+        assert back.len() == here.len()
+        let vertices = 0u64
+        for i in 0..here.len() {
+            assert back[i].indices == here[i].indices && back[i].vertices.len() == here[i].vertices.len()
+            for k in 0..here[i].vertices.len() {
+                let (a, b) = (here[i].vertices[k], back[i].vertices[k])
+                assert a.at == b.at && a.material == b.material
+                for c in 0..3u64 { assert a.normal[c].to_bits() == b.normal[c].to_bits() }
+            }
+            vertices += here[i].vertices.len()
+        }
+        assert vertices > 1000
+    }
+}

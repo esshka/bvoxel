@@ -18,5 +18,5 @@ Package {
         Dep { name: "bgpu_window", caps: [.Env], allow_ffi: true }
     ]
     caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["explore_page_*"] }
 }

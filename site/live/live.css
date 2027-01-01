@@ -1,0 +1,39 @@
+:root {
+  color-scheme: dark;
+  --red: #ff5968;
+  --line: #293343;
+  --muted: #adb9cb;
+  --cyan: #50def5;
+  --mono: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+}
+* {box-sizing: border-box}
+html, body {height: 100%; margin: 0}
+body {background: #080d15 url(../orbit.jpg) center / cover; color: #f6f8ff; font: 16px/1.6 system-ui, sans-serif; display: grid; place-items: center; overflow: hidden}
+body.running {background: #080d15}
+#stage {position: fixed; inset: 0}
+canvas {display: block; width: 100%; height: 100%; touch-action: none; outline: none; visibility: hidden}
+.running canvas {visibility: visible}
+a {color: inherit}
+:focus-visible {outline: 2px solid var(--cyan); outline-offset: 3px}
+#card {position: relative; width: min(92%, 420px); max-height: 96%; overflow: auto; padding: 28px; background: #0b121dee; border: 1px solid var(--line); border-radius: 14px}
+.brand {display: flex; align-items: center; gap: 10px; font: bold 20px var(--mono); letter-spacing: -1px; text-decoration: none}
+h1 {font-size: 40px; letter-spacing: -.055em; line-height: 1.08; margin: 22px 0 12px}
+p {color: var(--muted); margin: 0 0 20px}
+.keys {margin: 0; font-size: 14px}
+.keys div {display: flex; justify-content: space-between; padding: 6px 0; border-top: 1px solid var(--line)}
+.keys dd {margin: 0; color: var(--muted)}
+.fingers .keys, body:not(.fingers) .drag {display: none}
+.drag {margin: 0}
+kbd {font: 12px var(--mono); padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px}
+button {cursor: pointer; font: 700 16px system-ui, sans-serif; border: 0; border-radius: 7px}
+#start {width: 100%; margin: 18px 0 14px; padding: 13px; background: var(--red); color: #12070b}
+#start:hover {background: #ff8290}
+#start:disabled {background: #28374a; color: var(--muted); cursor: default}
+#status {font-size: 14px; margin: 0; overflow-wrap: anywhere}
+#status.failed {color: #ffc775}
+#links {font-size: 13px; margin: 14px 0 0}
+#hint {position: fixed; top: 24px; left: 50%; translate: -50%; margin: 0; padding: 8px 16px; font-size: 14px; color: white; background: #0b121dcc; border: 1px solid var(--line); border-radius: 8px; pointer-events: none; text-align: center}
+#touch {position: fixed; inset: auto 0 0; display: flex; justify-content: space-between; align-items: end; gap: 12px; padding: 10px 12px max(12px, env(safe-area-inset-bottom)); pointer-events: none}
+#touch div {display: grid; grid-template-columns: 1fr 1fr; gap: 6px}
+#touch button {pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; padding: 13px 14px; font-size: 14px; font-weight: 600; color: white; background: #1a2636e6; border: 1px solid var(--line)}
+[hidden] {display: none !important}
