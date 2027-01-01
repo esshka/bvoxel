@@ -23,6 +23,10 @@
 
 <p align="center"><strong>Orbit &nbsp; · &nbsp; Basin &nbsp; · &nbsp; Flooded gallery</strong><br>One rock from space down to cells of 25 cm.</p>
 
+![A bay with islands from 2.6 km. Shallow water is green, and behind the beach is savanna](site/bay.jpg)
+
+The planet has a sea, and a climate that follows from it: wind from the sea rains on the near side of a mountain and leaves the far side dry, and it gets colder with height and latitude. Nine kinds of land come from that, the same from orbit and under your feet.
+
 bvoxel is the ground for [bphysics](https://github.com/esshka/bphysics) and [bcompute](https://github.com/esshka/bcompute). The state of the rock is a fixed generator plus confirmed digs. Three things are made from that one state: the meshes you see, the colliders of rigid bodies, and the contact field of the MPM water.
 
 Each dig is on disk before it is visible. You can open a shaft under running water, and the water falls into it.
@@ -39,7 +43,11 @@ cd bvoxel
 make explore
 ```
 
-A window opens 12 m over the ground. Fly up to space and back, and dig. Press **F** to pour water with a wooden crate where you look, then dig under it. The holes are kept in `saves/earth`, the water is not. `make demo` checks a whole mine without a window and writes eight pictures to `out/pictures`.
+A window opens 12 m over the ground. Fly up to space and back, and dig. Press **F** to pour water with a wooden crate where you look, then dig under it. The holes are kept in `saves/living`, the water is not.
+
+**Worlds from before the sea stay as they are.** `make explore ARGS=saves/earth` opens one without sea and climate, with the same rock and the same look. A save directory always keeps the world it was made with.
+
+`make demo` checks a whole mine without a window and writes eight pictures to `out/pictures`.
 
 | Control | Action |
 |---|---|
@@ -48,10 +56,11 @@ A window opens 12 m over the ground. Fly up to space and back, and dig. Press **
 | Mouse | Look |
 | Left button | Dig where the ring is, up to 60 m away. Hold it for a tunnel |
 | **F** | Pour about 104,000 drops of water and a crate, up to 60 m away. Again: move them |
+| **G** | Go to the next place: orbit, bay, shore, two sides of a ridge, a peak, a pole… |
 | **1** to **5** | Radius of the hole: 0.5, 1, 1.5, 3, 6 m |
 | **Esc** | Free the mouse. Again: quit |
 
-On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Library/Application Support/bvoxel`. The app is signed ad hoc for local use and has no Apple notarization. `make bundle` creates a ZIP in `out/`. We measured bvoxel on an Apple M1 Max with Metal. It also runs on an RTX 4080 SUPER with Vulkan on Windows.
+On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Library/Application Support/bvoxel/living`. Older ones are beside it in `earth`. The app is signed ad hoc for local use and has no Apple notarization. `make bundle` creates a ZIP in `out/`. We measured bvoxel on an Apple M1 Max with Metal. It also runs on an RTX 4080 SUPER with Vulkan on Windows.
 
 ## Performance
 
@@ -74,10 +83,15 @@ A dig that changes the rock under 107,229 water particles took 6 ms to save and 
 |---|---|
 | Fly and dig | `make explore` |
 | Use another save directory | `make explore ARGS=saves/second` |
+| Another planet, a higher sea, a warmer world | `make explore ARGS="saves/other --seed 7 --sea 1500 --warmer 5"` |
+| Start at a place of the route | `make explore ARGS="--place bay"` |
+| Check sea and climate, take the pictures of the route | `make survey` |
+| Time a picture on the GPU | `./build/survey --bench` |
+| Go to all places 6 times without hands | `./build/explore out/rounds --rounds 6` |
 | Dig a mine, flood it, save, open it again | `make demo` |
 | Time the view without a GPU | `make flight` |
 | Time one path, here the fall | `make flight ARGS=3` |
-| Fly the window without hands for 20 s | `./build/explore --tour out/tour out/tour-save` |
+| Fly the window without hands for 20 s | `./build/explore out/tour-save --tour out/tour` |
 
 ## One dig in a running game
 
@@ -94,14 +108,15 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 | Package | Responsibility |
 |---|---|
 | [bvoxel](pkg/bvoxel) | Addresses, bricks, digs, Transvoxel meshes, balanced detail. No capabilities |
+| [bclimate](pkg/bclimate) | Sea, wind, rain, warmth and the kinds of land. No capabilities, and it only asks for heights |
 | [bplanet](pkg/bplanet) | The generator, its proven limits, rock with edits |
 | [bvoxel-store](pkg/bvoxel-store) | Journal, checkpoints, recovery after a crash |
 | [bvoxel-physics](pkg/bvoxel-physics) | A local frame with +Y up, colliders, the MPM field |
-| [bvoxel-world](pkg/bvoxel-world) | The order of it all, one revision for every view |
+| [bvoxel-world](pkg/bvoxel-world) | The order of it all, one revision for every view. What a world is made of, and its geography |
 | [bvoxel-pool](pkg/bvoxel-pool) | Water and a crate on 19 m of ground, both react to digs |
 | [bvoxel-gpu](pkg/bvoxel-gpu) | Classification of surface cells on the GPU |
 | [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
-| [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) | Window, checked demo with water, timing of the view |
+| [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) · [survey](apps/survey) | Window, checked demo with water, timing of the view, checks of sea and climate |
 | [explore-web](apps/explore-web) | Entry point of the window as a WebAssembly module for the live page |
 | [vendor](vendor/README.md) | bphysics v0.2.1 as a submodule, with bcompute, bgpu and bbox3d inside |
 | [site](site) | Static GitHub Pages landing and the live page |
@@ -111,6 +126,9 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 - `make check` checks the workspace and lints the first-party code.
 - `make test` runs all tests. The GPU ones need an adapter. They cover closed surfaces in every frame of a flight with digs, a power cut at every step of a save, and water and bodies on changed rock.
 - `make demo` checks that no water is in the rock and that every sample of the mine comes back after a reload.
+- `make survey` checks the sea and the climate of two planets. See [what was accepted and how](docs/living-planet.md).
+- The sea is a calm surface at one height. It does not flow: a tunnel that you dig from the sea stays dry, and the camera, the crate and the poured water do not feel it.
+- Dry basins under the sea level have no lakes, and there are no rivers and no plants yet. The seasons do not change.
 - The sun has no shadows, so a deep shaft is lit from one side. Meshes are built on the CPU.
 - Rock that is cut free stays in the air. Water is not saved.
 - There is one pool at a time, 19.2 m wide. Water that reaches a side or the bottom leaves for good. The camera does not feel water.

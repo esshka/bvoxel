@@ -37,6 +37,40 @@ Far cubes gain least. Their noise changes from sample to sample, so neighbours s
 
 On an Apple M1 Max the version before took 2.5 s for the first load and 1.1, 3.3 and 3.9 ms for the median frame of the three paths, with other programs running. The new one has not been measured there.
 
+## Sea and climate
+
+January 1, 2027. Ryzen 9 9950X and RTX 4080 SUPER, Windows 11, Vulkan, Blood 0.0.30, release mode. "Before" is commit 2c271a7 on the same computer.
+
+| | Before | Now |
+|---|---:|---:|
+| Sea and climate of a new planet, 32 threads | – | 54 to 60 ms |
+| First load on the ground, `make flight`, median of 3 | 92 ms | 93 ms |
+| Walk, p50 / p99 | 0.056 / 0.173 ms | 0.043 / 0.157 ms |
+| Fly, p50 / p99 | 0.276 / 0.419 ms | 0.237 / 0.395 ms |
+| Fall, p50 / p99 | 0.329 / 0.674 ms | 0.291 / 0.658 ms |
+| View after a dig, p50 | 0.242 ms | 0.263 ms |
+| Tour without water, CPU p50 / p99 / max | 0.5 / 2.1 / 2.8 ms | 1.7 / 2.5 / 2.8 ms |
+| Tour with water and digs, CPU p50 / p99 / max | 2.0 / 4.7 / 55 ms | 2.0 / 4.8 / 54 ms |
+| Frames later than 20 ms in both parts | 0 and 2 | 0 and 2 |
+| Following the sea in a frame, p50 / p99 | – | 0.001 / 0.49 ms |
+| Peak memory of the tour | 597 MB | 626 MB |
+
+The median of the dry tour grew because the program now waits for the GPU inside of its own time. The screen shows about 480 pictures per second here, and a picture takes longer. `survey --bench` draws 200 pictures at 1920 × 1080 without a pause and takes the best of five:
+
+| Place | Without sea and climate | With them |
+|---|---:|---:|
+| Orbit | 0.25 ms | 0.48 ms |
+| Bay, 2.6 km high | 0.53 ms | 1.12 ms |
+| Shore, 5 m high | 0.59 ms | 1.27 ms |
+| Rain forest | 0.53 ms | 1.10 ms |
+| Peak | 0.50 ms | 1.03 ms |
+
+So a picture costs about twice as much GPU time as before, the same on every planet. On this card that is far from the 16.7 ms of 60 frames per second. A GPU with a tenth of its speed would need 13 ms at this size, without the poured water. No slower computer has been measured, and neither has an Apple one.
+
+`explore --rounds 6` goes to eleven places all over the planet, 66 visits. All detail of a place is there after 0.26 to 0.29 s in the median of each round and 0.38 s at most, in the last round as in the first. The memory holds 560 tiles of the sea and about 15,000 cubes at the end of one round and of six.
+
+In headless Chrome 159 at 1584 × 749, two runs of each: the first picture comes 2.5 s after the click and not 1.9 s, of which sea and climate are 0.35 s. The tour had no frame later than 20 ms without water and 13 with water, as before.
+
 ## The window
 
 Apple M1 Max, Metal, before the faster view. The tour of `explore` flies without hands for 20 s at 1600 × 900, then pours water and digs under it. CPU time per frame, 1,201 frames, best of three complete runs:
@@ -81,7 +115,9 @@ All 107,229 water particles went from the basin to the gallery and none was in t
 ```sh
 make flight
 make demo
-./build/explore --tour out/tour out/tour-save
+./build/survey --bench
+./build/explore out/tour-save --tour out/tour
+./build/explore out/rounds-save --rounds 6
 ```
 
 The tour needs a display and a new save directory. It writes ten pictures and prints its timing.

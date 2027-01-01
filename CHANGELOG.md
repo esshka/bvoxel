@@ -13,6 +13,22 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ### Added
 
+- A sea and a climate for new worlds. `bclimate`: where the sea can come to, down
+  to places of 50 m, and wind, rain, warmth and nine kinds of land.
+- `bvoxel_world`: `Profile` and `Living` say what a world is made of, and
+  `saved_profile` reads it from a save. `Geography` has the sea and the climate
+  of a planet and follows the eye. `Spot` is a camera that anybody can find again.
+- `bvoxel_render`: a `Globe` for `Renderer.open` and `Renderer.put_window`. The
+  sea has shallows, waves and a view from below. What covers the ground is worked
+  out for each pixel and never part of the rock.
+- `explore`: a route of eleven places with the key **G**, `--place`, `--seed`,
+  `--sea`, `--warmer`, `--no-sea` and `--rounds`. If the usual start is under the
+  sea you begin at the next good land. A save that does not open is explained in
+  words and never changed.
+- `survey`: checks the sea and the climate, and takes the pictures of the route.
+- `bplanet`: `Planet.heights` for many points at once, `Planet.height_near`, and
+  `Planet.snowy`. `bvoxel_store`: `identity`.
+
 - A landing page for GitHub Pages, and guides for integration, design and
   measurements in `docs/`.
 - `make mac-app` and `make bundle`: `explore` as an application for macOS.
@@ -28,6 +44,13 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   neighbours share. `bvoxel_world`: `build_all`.
 
 ### Changed
+
+- `World.open` takes a `Profile` and not a `Planet`. Worlds of version 0.1 open as
+  before, without a sea, and every sample and picture of them is the same.
+- New worlds have soil and not snow on high ground. Snow now comes from the climate.
+- `explore` keeps its holes in `saves/living`, the app for macOS in `living`.
+- `bvoxel.surface` asks for a `Rock` at both ends of an edge, and a `Vertex` knows
+  the height of the first ground there. `Cube.material` is now `Cube.rock`.
 
 - The view is 5 to 19 times faster with many threads, and its first load 10 to 14
   times. On one thread it is 7 to 18 times. Meshes, saves and the generator are
