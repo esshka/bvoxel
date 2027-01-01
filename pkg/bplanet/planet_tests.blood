@@ -6,7 +6,7 @@ test "bounds hold for every sample of cubes at all depths and levels" {
     for p in [Planet { seed: 7 }, Planet { seed: 9, radius_m: 300.0, relief_m: 20.0 }] {
         let useful = 0u64
         let probe = Probe.new()
-        for i in 0..1500u64 {
+        for i in 0..4000u64 {
             let (x, y, z) = (pick(1, i, 1000).to_f64(), pick(2, i, 1000).to_f64(), pick(3, i, 1000).to_f64())
             let r = (x * x + y * y + z * z).sqrt() + 1.0
             let deep = p.radius_m + p.height_m(x, y, z) + pick(4, i, 260).to_f64()
@@ -22,10 +22,14 @@ test "bounds hold for every sample of cubes at all depths and levels" {
                     (mix(i, 3 * k + 1) % (side + 1).to_u64()).to_i64(), (mix(i, 3 * k + 2) % (side + 1).to_u64()).to_i64()))
                 let q = p.sample(mut probe, s)
                 assert q >= b.lo && q <= b.hi
+                // The faces too, where neighbours meet.
+                let face = bvoxel.Point.new(if k % 2 == 0 { box.lo.x } else { box.hi.x }, s.y, s.z)
+                let e = p.sample(mut probe, face)
+                assert e >= b.lo && e <= b.hi
             }
         }
         // Useless limits would also be correct.
-        assert useful > 300
+        assert useful > 2000
     }
 }
 

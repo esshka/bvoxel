@@ -54,6 +54,42 @@ priv fn load_corners(mut c: Corners, salt: u64, ix: i64, iy: i64, iz: i64) {
     p + w * (q - p)
 }
 
-/// No difference of the noise over a distance r exceeds SLOPE * r: 1.875 from
-/// the easing, 2 from the corner values, sqrt(3) from the three axes.
-priv const SLOPE: f64 = 6.5
+priv fn mixed(a: f64, b: f64, t: f64) -> f64 { a + t * (b - a) }
+
+/// Limits of the noise over a box. In one lattice cell the noise is linear in
+/// each eased coordinate, so its extremes are at the corners of the box.
+priv fn noise_range(mut c: Corners, salt: u64, lo: [f64; 3], hi: [f64; 3]) -> (f64, f64) {
+    let first: [i64; 3] = [0; 3]
+    let last: [i64; 3] = [0; 3]
+    for a in 0..3u64 {
+        // Too wide to gain anything.
+        if hi[a] - lo[a] > 1.0 { return (-1.0, 1.0) }
+        first[a] = lo[a].floor().to_i64()
+        last[a] = hi[a].floor().to_i64()
+    }
+    let least = 1.0f64
+    let most = -1.0f64
+    for iz in first[2]..=last[2] {
+        for iy in first[1]..=last[1] {
+            for ix in first[0]..=last[0] {
+                if ix != c.ix || iy != c.iy || iz != c.iz { load_corners(mut c, salt, ix, iy, iz) }
+                let cell: [f64; 3] = [ix.to_f64(), iy.to_f64(), iz.to_f64()]
+                let t: [f64; 6] = [0.0; 6]
+                for a in 0..3u64 {
+                    t[2 * a] = ease(std.f64.max(lo[a] - cell[a], 0.0))
+                    t[2 * a + 1] = ease(std.f64.min(hi[a] - cell[a], 1.0))
+                }
+                let n = c.values
+                for k in 0..8u64 {
+                    let (u, v, w) = (t[k & 1], t[2 + ((k >> 1) & 1)], t[4 + (k >> 2)])
+                    let p = mixed(mixed(n[0], n[1], u), mixed(n[2], n[3], u), v)
+                    let q = mixed(mixed(n[4], n[5], u), mixed(n[6], n[7], u), v)
+                    let value = mixed(p, q, w)
+                    least = std.f64.min(least, value)
+                    most = std.f64.max(most, value)
+                }
+            }
+        }
+    }
+    (least, most)
+}

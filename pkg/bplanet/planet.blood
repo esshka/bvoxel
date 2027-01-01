@@ -120,50 +120,86 @@ pub fn Planet.material(p: Planet, mut probe: Probe, s: bvoxel.Point, slack_m: f6
     if depth < 60.0 { ROCK } else { DEEP }
 }
 
-// Limits of the distance to the ground alone, in metres, from the value in the
-// middle and the steepest slope.
-priv fn Planet.ground_limits(p: Planet, r: f64, ground: f64, reach: f64) -> (f64, f64) {
-    let least = r - reach
-    let highest = p.highest_m()
-    let low = least - p.radius_m - highest
-    let high = r + reach - p.radius_m + highest
-    if least <= 0.5 * p.radius_m { return (low, high) }
-    // A move of reach turns the direction by at most 2 * reach / least.
-    let turn = 2.0 * reach / least
-    let change = 0.0f64
-    let scale = 2.0f64
-    let weight = p.relief_m
-    for _ in 0..OCTAVES {
-        change += weight * std.f64.min(2.0, SLOPE * scale * turn)
-        weight *= GAIN
-        scale *= 2.0
-    }
-    (std.f64.max(low, ground - reach - change), std.f64.min(high, ground + reach + change))
-}
-
 /// What can be known about a box without all its samples.
 @derive(Copy) pub struct Survey {
-    /// Limits for every sample, the faces included. Never from the corners,
-    /// which cannot see a cave between them.
+    /// Limits for every sample, the faces included.
     pub bounds: bvoxel.Bounds
-    /// Under the ground, judged from the middle. Good to choose detail only.
+    /// The whole box is under the ground. It can still have caves.
     pub buried: bool
 }
 
+// Nearest and farthest point of the box from the centre of the planet.
+priv fn radial_range(lo: [f64; 3], hi: [f64; 3]) -> (f64, f64) {
+    let near = 0.0f64
+    let far = 0.0f64
+    for a in 0..3u64 {
+        let d = std.f64.max(std.f64.max(lo[a], -hi[a]), 0.0)
+        let e = std.f64.max(lo[a].abs(), hi[a].abs())
+        near += d * d
+        far += e * e
+    }
+    (near.sqrt(), far.sqrt())
+}
+
+// Nobody in the box sees the centre in a direction more than `turn` away from
+// the one in the middle.
+priv fn Planet.height_range(p: Planet, mut probe: Probe, lo: [f64; 3], hi: [f64; 3], near: f64) -> (f64, f64) {
+    let c: [f64; 3] = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
+    let r = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
+    let (dx, dy, dz) = (hi[0] - c[0], hi[1] - c[1], hi[2] - c[2])
+    let turn = (dx * dx + dy * dy + dz * dz).sqrt() / near
+    let low = 0.0f64
+    let high = 0.0f64
+    let scale = 2.0f64
+    let weight = p.relief_m
+    for k in 0..OCTAVES {
+        let from: [f64; 3] = [0.0; 3]
+        let to: [f64; 3] = [0.0; 3]
+        for a in 0..3u64 {
+            from[a] = (c[a] / r - turn) * scale
+            to[a] = (c[a] / r + turn) * scale
+        }
+        let (a, b) = noise_range(mut probe.octaves[k.to_u64()], mix(p.seed, k.to_u64()), from, to)
+        low += weight * a
+        high += weight * b
+        weight *= GAIN
+        scale *= 2.0
+    }
+    (low, high)
+}
+
+/// Proven for every sample in the box. Its corners alone would prove nothing,
+/// because they cannot see a cave between them.
 pub fn Planet.survey(p: Planet, box: bvoxel.Box) -> Survey {
     let (ax, ay, az) = metres(box.lo)
     let (bx, by, bz) = metres(box.hi)
-    let (x, y, z) = (0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
-    let reach = ((bx - x) * (bx - x) + (by - y) * (by - y) + (bz - z) * (bz - z)).sqrt()
-    let r = (x * x + y * y + z * z).sqrt()
+    let lo: [f64; 3] = [ax, ay, az]
+    let hi: [f64; 3] = [bx, by, bz]
+    let (near, far) = radial_range(lo, hi)
+    let highest = p.highest_m()
+    let low = near - p.radius_m - highest
+    let high = far - p.radius_m + highest
     let probe = Probe.new()
-    let ground = r - p.radius_m - p.height_near(mut probe, x, y, z)
-    let (low, high) = p.ground_limits(r, ground, reach)
+    if near > 0.5 * p.radius_m && low < CAVE_WIDTH && high > -CAVE_DEPTH - CAVE_WIDTH {
+        let (least, most) = p.height_range(mut probe, lo, hi, near)
+        low = near - p.radius_m - most
+        high = far - p.radius_m - least
+    }
     let cave = CAVE_WIDTH
     if high > -CAVE_DEPTH - CAVE_WIDTH && low < CAVE_WIDTH {
-        cave = std.f64.min(cave, p.cave_near(mut probe, x, y, z) + CAVE_STEEP * 1.415 * SLOPE * reach / CAVE_SCALE)
+        for a in 0..3u64 {
+            lo[a] /= CAVE_SCALE
+            hi[a] /= CAVE_SCALE
+        }
+        let sum = 0.0f64
+        for k in 0..2u64 {
+            let (a, b) = noise_range(mut probe.caves[k], mix(p.seed, 101 + k), lo, hi)
+            let least = std.f64.max(std.f64.max(a, -b), 0.0)
+            sum += least * least
+        }
+        cave = CAVE_WIDTH - CAVE_STEEP * sum.sqrt()
     }
     // One quantum for the rounding.
     let bounds = bvoxel.Bounds { lo: quanta(low) - 1, hi: quanta(hollow(high, cave)) + 1 }
-    Survey { bounds, buried: ground < -1.2 * reach }
+    Survey { bounds, buried: high < 0.0 }
 }
