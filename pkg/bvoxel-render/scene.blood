@@ -39,7 +39,7 @@ pub struct Props {
 }
 
 /// Particle records of 32 bytes: position in cells and volume, then velocity and tag.
-/// The buffer needs the `VERTEX` usage.
+/// The buffer needs the `VERTEX` usage. Records in the first two cells of the grid are not drawn.
 @derive(Copy) pub struct Water {
     pub buffer: bgpu.Buffer
     pub count: u32

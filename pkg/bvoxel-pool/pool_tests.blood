@@ -1,0 +1,50 @@
+namespace bvoxel.pool
+
+@tag("gpu")
+test "water runs off the edge, stays in a pit, and follows a dig" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.MemFs } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let mode = mpm.gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm.gpu.required(mode))?
+        defer d.close()
+        d.keep_errors()
+        let w = bvoxel.world.World.open("save", small().planet())?
+        defer bvoxel.world.World.close(move w)
+        // A pit of 2.5 m, and the ball of water over it is larger than the pit.
+        let _ = w.dig(bubble(place(0.0), 2.5))?
+        let .Some(start) = pour(w.terrain(), place(2.4), place(-20.0)) else { return assert false }
+        let p = Pool.open(d, mode, w, start)?
+        defer Pool.close(move p)
+        let full = p.count(0.0)?
+        assert full.total == start.drops.len()
+        p.run(900)?
+        let calm = p.count(0.0)?
+        assert calm.in_rock == 0
+        // Some left, and the pit is still wet.
+        assert calm.total < full.total && calm.total > 20000
+
+        // A shaft under the pit. The frame has its origin at the bottom of it.
+        let low = place(7.0)
+        let change = w.dig(bvoxel.Dig { from: bubble(place(2.0), 1.0).from, to: bubble(low, 1.0).from, radius: 1200 })?
+        p.publish(w, change)?
+        p.run(300)?
+        let deep = p.count(-1.5)?
+        assert deep.low > 10000 && deep.in_rock == 0
+
+        // The same pool in the open, far from the pit.
+        let other = place(0.0)
+        other[1] += 40.0
+        let ground = bvoxel.Frame.at(other)
+        let d_m = w.terrain().distance_m(mut bplanet.Probe.new(), other)
+        let .Some(next) = pour(w.terrain(), ground.to_planet(0.0, -d_m, 0.0), ground.to_planet(0.0, 20.0, 0.0)) else { return assert false }
+        p.move_to(w, next)?
+        let moved = p.count(-1.0)?
+        assert moved.total == next.drops.len() && moved.low == 0
+        p.run(60)?
+        let fallen = p.count(-1.0)?
+        assert fallen.in_rock == 0 && fallen.low == 0 && fallen.total > 90000
+    } }
+}

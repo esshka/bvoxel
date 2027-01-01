@@ -9,6 +9,9 @@ priv const DST: u64 = bgpu_types.BufferUsages.COPY_DST
 @derive(Copy) pub struct Options {
     pub latency: u32 = 2
     pub feedback: bool = true
+    /// Water that reaches a side or the bottom of the grid leaves for good.
+    /// Without, they are walls. Excludes a return path.
+    pub drain: bool = false
 }
 
 priv struct Receipt {
@@ -33,6 +36,7 @@ pub linear struct System {
     priv table: bgpu.Buffer
     priv forces: bgpu.Buffer
     priv pump: Option<bgpu.Buffer>
+    priv gone: Option<bgpu.Buffer>
     priv enabled: bool = false
     priv flow: bphysics.Flow = bphysics.Flow {}
     priv sweep: Sweep
@@ -51,6 +55,7 @@ pub fn System.open(d: bgpu.Device, liquid: bphysics.Liquid, initial: [mpm.Partic
                    field: Option<view mpm.Field>, shapes: [bphysics.Collider],
                    options: Options = Options {}, return_path: Option<bphysics.Pump> = .None) -> System
     needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    if options.drain && return_path.is_some() { fail mpm.Invalid { message: "a drain excludes a return path" } }
     if options.latency < 1 || options.latency > 3 {
         fail mpm.Invalid { message: "feedback latency must be 1, 2 or 3 ticks" }
     }
@@ -86,6 +91,12 @@ pub fn System.open(d: bgpu.Device, liquid: bphysics.Liquid, initial: [mpm.Partic
         custom = .Some(mpm.gpu.CustomTransfer { module: move module, extra: [phase, forces] })
         pump = .Some(phase)
     }
+    let gone: Option<bgpu.Buffer> = .None
+    if options.drain {
+        let flags = resources.keep(d.create_buffer(label: "drained", size: liquid.plan().options().particles.to_u64() * 4, usage: STORAGE | DST))
+        custom = .Some(mpm.gpu.CustomTransfer { module: drain_kernel(liquid.plan(), field), extra: [flags] })
+        gone = .Some(flags)
+    }
     let integration = mpm.gpu.Integration { keep_mass: true, cache_initial: true }
     let fluid = mpm.gpu.Solver.open_configured(d, liquid.plan(), initial, field, false, integration, move custom)?
     errdefer fluid.close()
@@ -107,7 +118,7 @@ pub fn System.open(d: bgpu.Device, liquid: bphysics.Liquid, initial: [mpm.Partic
         passes.push(dispatch)
     }
     System { device: d.share(), resources: move resources, fluid: move fluid, liquid: liquid.clone(), options, shapes: shapes.to_vec(),
-             bodies, owners, reactions, receipts, passes, poses, table, forces, pump, sweep: make_sweep(n) }
+             bodies, owners, reactions, receipts, passes, poses, table, forces, pump, gone, sweep: make_sweep(n) }
 }
 
 pub fn System.close(move s: System) needs { bgpu.Gpu, std.Log } {
@@ -218,9 +229,8 @@ pub fn System.advance(mut s: System, mut world: bbox3d.World,
     s.tick += 1
 }
 
-/// Pair with restoring the external rigid scene. Drain first, then discard
-/// every old reaction so none can reach the next run.
-pub fn System.reset(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Error, mpm.Invalid } {
+// Wait for the GPU, then forget every reaction on its way.
+priv fn System.quiet(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
     bcompute.gpu.wait(s.device)?
     for r in mut s.receipts {
         if r.submission.is_some() {
@@ -230,7 +240,28 @@ pub fn System.reset(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Erro
     }
     for item in mut s.reactions { item = bphysics.Reaction {} }
     begin_tiles(mut s.sweep.tiles)
-    s.fluid.replay(.Water)?
+    if s.gone is .Some(flags) {
+        let encoder = s.device.create_command_encoder()
+        encoder.clear_buffer(flags)
+        let _ = bcompute.gpu.submit(s.device, move encoder)?
+    }
     s.tick = 0
     s.flow = bphysics.Flow {}
+}
+
+/// Pair with restoring the external rigid scene. Drain first, then discard
+/// every old reaction so none can reach the next run.
+pub fn System.reset(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Error, mpm.Invalid } {
+    s.quiet()?
+    s.fluid.replay(.Water)?
+}
+
+/// Start again with other water on other rock, without compiling anything.
+/// The field must be a live one of the same plan. Put the bodies in their
+/// places first.
+pub fn System.restart(mut s: System, initial: [mpm.Particle], field: mpm.Field) needs { bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid } {
+    s.quiet()?
+    s.fluid.patch_field(field, [mpm.FieldBrick { first: 0, count: field.sample_count() }])?
+    s.fluid.reset(initial)?
 }

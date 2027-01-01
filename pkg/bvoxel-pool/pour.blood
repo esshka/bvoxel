@@ -1,0 +1,68 @@
+namespace bvoxel.pool
+
+// The same for every place, see Pool.move_to.
+priv const CORNER: [f64; 3] = [-9.6, -13.5, -9.6]
+priv const BALL_M: f64 = 2.2
+// A drop this near to the rock would start inside of its contact band.
+priv const FREE_M: f64 = 0.12
+
+// The nearest spot with the most room, back towards the eye and up from there.
+// Straight up alone finds nothing at the end of a slanted tunnel.
+priv fn roomy(t: bplanet.Terrain, frame: bvoxel.Frame, back: [f64; 3]) -> ([f64; 3], f64) {
+    let probe = bplanet.Probe.new()
+    let best: [f64; 3] = [0.0; 3]
+    let room = 0.0f64
+    for i in 0..=20i32 {
+        for j in 0..=12i32 {
+            let (along, up) = (0.25 * i.to_f64(), 0.25 * j.to_f64())
+            let p: [f64; 3] = [along * back[0], along * back[1] + up, along * back[2]]
+            // Keeps the ball under the top of the piece of ground.
+            if p[1] > 3.1 { continue }
+            let d = std.f64.min(t.distance_m(mut probe, frame.to_planet(p[0], p[1], p[2])), BALL_M)
+            if d > room + 0.05 {
+                room = d
+                best = p
+            }
+        }
+    }
+    (best, room)
+}
+
+/// A ball of water with the crate in it, near a place on the rock. `eye` is
+/// who looks at the place. In a narrow room the water has the shape of the
+/// room. None if not even the crate fits.
+pub fn pour(t: bplanet.Terrain, place: [f64; 3], eye: [f64; 3]) -> Option<Start> needs { std.tasks.Tasks } {
+    let frame = bvoxel.Frame.at(place)
+    let e = frame.to_local(eye)
+    let far = std.f64.max((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt(), 0.001)
+    let (middle, room) = roomy(t, frame, [e[0] / far, e[1] / far, e[2] / far])
+    // The corners of the crate are farther out than its sides.
+    if room < 1.75 * CRATE_HALF_M { return .None }
+    let n = (2.0 * BALL_M / SPACING).to_i64()
+    let layers: Vec<i64> = []
+    for k in 0..n { layers.push(k) }
+    let parts = std.tasks.par_map_dynamic(layers, 2, { k => layer(t, frame, middle, k, n) })
+    let drops: Vec<[f64; 3]> = []
+    for p in parts { for q in p { drops.push(q) } }
+    .Some(Start { frame, corner: CORNER, drops, crate: middle })
+}
+
+/// No water yet. To open a pool while the world loads.
+pub fn dry(place: [f64; 3]) -> Start { Start { frame: bvoxel.Frame.at(place), corner: CORNER, drops: [], crate: [0.0, 3.0, 0.0] } }
+
+priv fn layer(t: bplanet.Terrain, frame: bvoxel.Frame, middle: [f64; 3], k: i64, n: i64) -> Vec<[f64; 3]> {
+    let probe = bplanet.Probe.new()
+    let out: Vec<[f64; 3]> = []
+    let y = (k.to_f64() + 0.5) * SPACING - BALL_M
+    for j in 0..n {
+        for i in 0..n {
+            let (x, z) = ((i.to_f64() + 0.5) * SPACING - BALL_M, (j.to_f64() + 0.5) * SPACING - BALL_M)
+            if x * x + y * y + z * z > BALL_M * BALL_M { continue }
+            let skin = CRATE_HALF_M + SPACING
+            if x.abs() < skin && y.abs() < skin && z.abs() < skin { continue }
+            let p: [f64; 3] = [middle[0] + x, middle[1] + y, middle[2] + z]
+            if t.distance_m(mut probe, frame.to_planet(p[0], p[1], p[2])) > FREE_M { out.push(p) }
+        }
+    }
+    out
+}

@@ -3,6 +3,8 @@ namespace explore
 priv struct Controls {
     held: Set<u32>
     digging: bool = false
+    /// Asked once with each press.
+    pour: bool = false
     turn: f64 = 0.0
     tilt: f64 = 0.0
     gear: f64 = 1.0
@@ -54,6 +56,8 @@ priv fn react(mut c: Controls, e: bgpu_window.Event) {
         .Key { key: .Char(digit), pressed: true } if digit >= '1' && digit <= '5' => {
             c.radius_m = [0.5f64, 1.0, 1.5, 3.0, 6.0][(digit - '1').to_u64()]
         }
+        // 3 is the place of F on macOS.
+        .Key { key: .Char('F') | .Other(3), pressed: true } => c.pour = true
         .Key { key, pressed } => {
             let .Some(a) = action(key) else { return }
             if pressed { let _ = c.held.insert(a) } else { let _ = c.held.remove(a) }

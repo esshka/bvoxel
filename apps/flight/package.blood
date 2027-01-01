@@ -1,5 +1,6 @@
 Package {
     name: "flight"
+    version: "0.1.0"
     src: "."
     entry: "flight.main"
     deps: [

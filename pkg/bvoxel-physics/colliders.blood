@@ -116,4 +116,7 @@ pub fn Colliders.update(mut c: Colliders, mut world: bbox3d.World, s: Site, chan
     }
 }
 
+/// Takes the terrain out of the world.
+pub fn Colliders.remove(c: Colliders, mut world: bbox3d.World) fails { bbox3d.WorldError } { world.destroy_body(c.body)? }
+
 pub fn Colliders.count(c: Colliders) -> u64 { c.shapes.len() }

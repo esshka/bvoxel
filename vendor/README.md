@@ -47,4 +47,6 @@ bphysics-gpu. Local extension for rock that changes under running water
 - `mpm/live.blood` adds `Field.live` and `Field.update`, a contact field with
   a fixed slot for every brick. The kernels and the page format are unchanged.
 - `mpm-gpu/solver.blood` keeps the sample buffer and adds `Solver.patch_field`.
-- `bphysics-gpu/system.blood` adds `System.patch_terrain`.
+- `bphysics-gpu/system.blood` adds `System.patch_terrain` and the option `drain`
+  of `Options`, with its kernel in `bphysics-gpu/drain.blood`. `System.restart`
+  starts again with other water on other rock.

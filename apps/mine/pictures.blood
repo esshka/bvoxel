@@ -16,7 +16,7 @@ priv struct Shot {
 
 /// Updates the view for the camera and writes one PNG. Returns what was built.
 priv fn take(mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View, t: bplanet.Terrain, f: bvoxel.Frame, shot: Shot,
-             move boxes: Vec<f32>, water: Option<bgpu.Buffer>, count: u32, dir: str) -> str
+             props: Option<view bvoxel.render.Props>, dir: str) -> str
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bgpu.Error, std.sys.IoError } {
     let (e, g) = (shot.eye, shot.target)
     let camera = bvoxel.render.Camera {
@@ -28,12 +28,7 @@ priv fn take(mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View, t: bplanet
     for n in v.take_changes() { if v.mesh(n) is .Some(m) { r.put(n, m)? } else { r.drop(n) } }
     let scene = bvoxel.render.Scene { sun: f.direction([0.45, 0.75, 0.5]), space: shot.space }
     if shot.cut is .Some(z) { scene.cut = .Some(bvoxel.render.Cut { point: f.to_planet(0.0, 0.0, z), normal: f.z }) }
-    let props = bvoxel.render.Props { frame: f.clone(), boxes }
-    if water is .Some(buffer) {
-        let o = water_origin()
-        props.water = .Some(bvoxel.render.Water { buffer, count, origin: [o.x, o.y, o.z], cell_m: 0.15 })
-    }
-    let image = r.draw(camera, scene, .Some(props))?
+    let image = r.draw(camera, scene, props)?
     std.sys.Fs.write(std.path.join(dir, "${shot.name}.png"), bvoxel.render.png(WIDTH, HEIGHT, image))?
     "${shot.name}: ${v.cubes()} cubes, $built built in $ms ms"
 }

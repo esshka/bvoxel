@@ -1,10 +1,11 @@
-/// A flight without hands: along the ground, up to space, back, and digging.
+/// A flight without hands: along the ground, up to space, back, then water
+/// and digs under it.
 namespace explore
 
-priv const TOUR_FRAMES: u32 = 900
+priv const TOUR_FRAMES: u32 = 1200
 
-/// The start, the flight, two heights in space, the return, the shaft.
-priv fn is_picture(frame: u32) -> bool { frame is 1 | 230 | 330 | 470 | 719 | 900 }
+/// The start, the flight, two heights in space, the return, the water, the digs, the end.
+priv fn is_picture(frame: u32) -> bool { frame is 1 | 230 | 330 | 470 | 719 | 785 | 895 | 950 | 1020 | 1200 }
 
 priv fn hold(mut c: Controls, a: u32) { let _ = c.held.insert(a) }
 
@@ -21,9 +22,14 @@ priv fn script(mut c: Controls, frame: u32) {
     } else if frame < 720 {
         hold(mut c, SINK)
         hold(mut c, FAST)
-    } else {
-        // Look down in half a second, then dig a shaft and follow it.
-        if frame < 750 { c.tilt = -0.035 } else { c.digging = true }
-        if frame > 840 { hold(mut c, AHEAD) }
+    } else if frame < 770 {
+        hold(mut c, RISE)
+        if frame >= 740 { c.tilt = -0.022 }
+    } else if frame == 770 || frame == 1030 {
+        c.pour = true
+    } else if frame >= 900 && frame < 1020 {
+        // Digs under the water, along the line of sight.
+        c.radius_m = 1.5
+        c.digging = true
     }
 }
