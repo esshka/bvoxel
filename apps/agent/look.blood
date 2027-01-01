@@ -329,7 +329,10 @@ pub fn Session.play(mut s: Session, a: Play) -> Answer needs { std.sys.Fs, std.s
                 digs += 1
                 s.note_dig(d)
             }
-            if wants_water && !step.poured { out.lines.push("No room for water where the middle was at ${rounded(frame.to_f64() / 60.0, 100.0)} s.") }
+            if wants_water && !(step.poured is .Some(.Done)) {
+                let why = if step.poured is .Some(.InSea) { "No water in the sea, which is" } else { "No room for water" }
+                out.lines.push("$why where the middle was at ${rounded(frame.to_f64() / 60.0, 100.0)} s.")
+            }
             let went = length(plus(s.game.pilot.eye, before, -1.0))
             way += went
             top = std.f64.max(top, went * 60.0)
@@ -363,7 +366,11 @@ pub fn Session.play(mut s: Session, a: Play) -> Answer needs { std.sys.Fs, std.s
 
 pub fn Session.pour(mut s: Session, a: Pour) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
     let at = s.target(a.geo, a.pixel)?
-    if !s.game.pour(at)? { fail Wrong { message: "There is no room for the crate at ${s.geo(at)}." } }
+    match s.game.pour(at)? {
+        .Done => ()
+        .NoRoom => fail Wrong { message: "There is no room for the crate at ${s.geo(at)}." }
+        .InSea => fail Wrong { message: "The sea is at ${s.geo(at)} or between it and the camera. Pour on land or into a dry hole." }
+    }
     s.game.settle(s.notes.height)?
     Answer { lines: ["Water and a crate hang over geo ${s.geo(at)}. play lets them fall.", s.water()? ?? ""] }
 }

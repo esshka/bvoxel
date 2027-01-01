@@ -27,7 +27,7 @@ pub fn Basin.close(move b: Basin) needs { bgpu.Gpu, std.Log } {
 }
 
 /// New water over a place on the rock. The old water goes. False without
-/// room. The sea does not hold this water and does not lift the crate.
+/// room. The sea takes this water in, see meet, and does not lift the crate.
 pub fn Basin.pour(mut b: Basin, w: bvoxel.world.World, place: [f64; 3], eye: [f64; 3]) -> bool
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
     let .Some(start) = bvoxel.pool.pour(w.terrain(), place, eye) else { return false }
@@ -35,6 +35,13 @@ pub fn Basin.pour(mut b: Basin, w: bvoxel.world.World, place: [f64; 3], eye: [f6
     b.wet = true
     b.debt_s = 0.0
     true
+}
+
+/// The sea changed. `box` is where it came to in the rock, or none if it can be anywhere.
+pub fn Basin.meet(mut b: Basin, l: Land, box: Option<bvoxel.Box>) needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error } {
+    if !b.wet { return }
+    let .Some(changed) = box else { return b.pool.meet_sea(l.geography, l.flood)? }
+    if b.pool.is_near(changed) { b.pool.meet_flood(l.flood)? }
 }
 
 pub fn Basin.is_wet(b: Basin) -> bool { b.wet }
@@ -56,6 +63,9 @@ pub fn Basin.props(b: Basin) -> Option<bvoxel.render.Props> fails { bbox3d.World
     if !b.wet { return .None }
     .Some(b.pool.props()?)
 }
+
+/// Waits for the GPU. For checks.
+pub fn Basin.drops(b: Basin) -> Vec<[f64; 3]> needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } { b.pool.drops()? }
 
 /// Waits for the GPU.
 pub fn Basin.text(b: Basin) -> str needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } { b.pool.count(-1.5)?.text() }

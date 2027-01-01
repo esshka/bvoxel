@@ -276,6 +276,26 @@ pub fn Flood.samples(f: Flood) -> u64 {
     out
 }
 
+/// The samples of a box of bricks as bits, for a program on the GPU. A brick
+/// adds 32 words, first its full samples and then the open ones without water:
+/// two words for each z, with bit x + 8 * (y % 4). Returns how many are full.
+pub fn Flood.pack(f: Flood, bricks: bvoxel.Box, mut out: Vec<u32>) -> u64 {
+    let count = 0u64
+    for b in bricks.cells(1) {
+        let (full, dry): ([u64; 8], [u64; 8]) = ([0; 8], [0; 8])
+        if f.places.lookup(b) is .Some(at) {
+            full = f.cells[at].wet
+            for z in 0..8u64 { dry[z] = f.cells[at].open[z] & ~full[z] }
+        }
+        for set in [full, dry] { for w in set {
+            out.push((w & 0xffffffff).to_u32())
+            out.push((w >> 32).to_u32())
+        } }
+        for w in full { count += w.popcount() }
+    }
+    count
+}
+
 /// Whether a point in planet metres is in this water.
 pub fn Flood.holds(f: Flood, g: Geography, p: [f64; 3]) -> bool {
     if g.above_sea_m(p) >= 0.0 { return false }
