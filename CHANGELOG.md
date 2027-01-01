@@ -17,6 +17,11 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   measurements in `docs/`.
 - `make mac-app` and `make bundle`: `explore` as an application for macOS.
 
+- A live page: `explore` compiled to WebAssembly and drawn with WebGPU. `make web`
+  builds it.
+- `bvoxel_world`: `View.update_by` takes the meshes from a function of the caller,
+  `build` makes one, and `is_edited` tells whether it needs the digs.
+
 ### Changed
 
 - `make` puts programs into `build/`. `out/` only has what they write.

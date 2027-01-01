@@ -26,6 +26,21 @@ The tour of `explore` flies without hands for 20 s at 1600 × 900, then pours wa
 
 Other programs put a load of 50 to 107 on the computer, so read these as upper limits. To pour water stops the picture for about 0.2 s. The fluid shaders add most of a second to the loading.
 
+## In a browser
+
+The [live page](design.md#in-a-browser) in headless Chrome 159 on a Ryzen 9 9950X and an RTX 4080 SUPER, Windows 11, 1584 × 749. The same tour as above, median of three runs. The native column is one run on this computer with Vulkan at 1600 × 900.
+
+| Tour | Chrome | Native |
+|---|---:|---:|
+| View in a frame, no water, p50 | 3.2 ms | 1.4 ms |
+| View in a frame, no water, p99 | 5.8 ms | 4.7 ms |
+| Frames later than 20 ms, no water | 0 of 770 | 0 of 770 |
+| Frames later than 20 ms, water and digs | 17 of 431 | 2 of 431 |
+| Longest stop, when water is poured | 1.2 s | 0.07 s |
+| Drops in the water at the end | 49,123 | 49,123 |
+
+The whole surface around the start was there 3.3 to 3.7 s after the click, with 12 workers and the module from a local server. In one thread it took about 18 s. To pour water still reads the rock in one thread, so the picture stops for about a second, and a dig under water for up to 70 ms. Firefox, Safari and other GPUs have not been tested.
+
 ## The mine
 
 `make demo` digs a mine, floods it, saves, and opens it again. It checks each step and stops at the first wrong one. The numbers are from a [single run](measurements/mine.txt) with a load of about 50 from other programs. An earlier run took 5 and 10 ms for the dig.

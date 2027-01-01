@@ -17,6 +17,7 @@ Wheel              speed      Escape       free the mouse, then quit
 The higher you are, the faster you fly. Every hole is saved, water is not.
 """
 
+/// A tour without a directory takes no pictures.
 priv struct Settings { dir: str, tour: Option<str> }
 
 priv fn settings(args: [str]) -> Option<Settings> {
@@ -72,9 +73,9 @@ priv fn report(t: Timing, cubes: u32) -> str {
     "${t.frames.len()} frames, CPU p50 ${part(t.frames, 50)} p99 ${part(t.frames, 99)} max ${part(t.frames, 100)} ms, of it view p50 ${part(t.view, 50)} p99 ${part(t.view, 99)} ms, ${t.late} frames later than 20 ms, $cubes cubes in the last picture\n"
 }
 
-priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgpu.Gpu, bgpu_window.System, std.Log }
+priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Meshes, bgpu.Gpu, bgpu_window.System, std.Log }
     fails { bgpu_window.Error, bgpu.Error, std.sys.IoError, bvoxel.world.Damage, bvoxel.store.Error, mpm.Invalid, bbox3d.WorldError } {
-    if s.tour is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    if s.tour is .Some(dir) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
     let world = bvoxel.world.World.open(s.dir, EARTH)?
     defer bvoxel.world.World.close(move world)
     std.sys.Stdio.write_out("$HELP\n${s.dir}: ${world.revision()} holes\n")?
@@ -95,9 +96,11 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         fail bgpu.Error { kind: .Unavailable, message: "no usable presentation format" }
     }
     config.present_mode = .Fifo
-    config.format = .Bgra8UnormSrgb
+    // Browsers only offer linear canvas formats. Draw through an sRGB view.
+    let format = if std.os.target() is .Wasm { config.format.add_srgb_suffix() } else { bgpu_types.TextureFormat.Bgra8UnormSrgb }
+    if std.os.target() is .Wasm { config.view_formats = [format] } else { config.format = format }
     surface.configure(d, config)
-    let r = bvoxel.render.Renderer.open(d, width, height, config.format)?
+    let r = bvoxel.render.Renderer.open(d, width, height, format)?
     defer bvoxel.render.Renderer.close(move r)
 
     let pilot = start_pilot()
@@ -164,7 +167,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         let props = basin.props()?
         let shown_props: Option<view bvoxel.render.Props> = if props is .Some(p) { .Some(p) } else { .None }
         let begin = clock.elapsed_ns()
-        let progress = view_.update(world.terrain(), lens_of(pilot, h), if loading { LOADING } else { budget })
+        let progress = view_.update_by(world.terrain(), lens_of(pilot, h), if loading { LOADING } else { budget }) { pieces => Meshes.build(world.terrain(), pieces) }
         let viewed = clock.elapsed_ns() - begin
         if !loading { budget = next_budget(budget, viewed) }
         for n in view_.take_changes() { if view_.mesh(n) is .Some(m) { r.put(n, m)? } else { r.drop(n) } }
@@ -177,7 +180,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         } }
         // Waiting for the screen is not work.
         clock = std.time.Timer.start()
-        let target = d.create_view(image.texture())
+        let target = d.create_view(image.texture(), .{ format: .Some(format) })
         let shown = try r.show(target, camera_of(pilot), scene_at(height_m(pilot, EARTH), controls.aiming, sun), shown_props)
         d.drop(target)
         image.present(surface, d)
@@ -197,7 +200,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         }
         if progress.waiting == 0 { loading = false }
         if s.tour is .Some(dir) {
-            if !loading && is_picture(frame_number) {
+            if !loading && !dir.is_empty() && is_picture(frame_number) {
                 let pixels = r.draw(camera_of(pilot), scene_at(height_m(pilot, EARTH), true, sun), shown_props)?
                 std.sys.Fs.write(std.path.join(dir, "tour-$frame_number.png"), bvoxel.render.png(config.width, config.height, pixels))?
                 before = std.time.Timer.start()
@@ -215,7 +218,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
         std.sys.Stdio.eprintln("usage: explore [SAVE_DIR]\n       explore --tour PICTURE_DIR SAVE_DIR")
         return 2
     }
-    provide { std.Unsafe, std.tasks.PoolTasks } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null } { run(s)? } }
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { Threads, bgpu.Gpu, bgpu_window.System, std.Log.Null } { run(s)? } }
     0
 }
 

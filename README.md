@@ -11,7 +11,8 @@
 </p>
 
 <p align="center">
-  <a href="https://esshka.github.io/bvoxel/"><strong>Live page</strong></a> ·
+  <a href="https://esshka.github.io/bvoxel/live/"><strong>Fly in your browser</strong></a> ·
+  <a href="https://esshka.github.io/bvoxel/">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/integration.md">Engine API</a> ·
   <a href="docs/design.md">Design</a> ·
@@ -28,7 +29,9 @@ Each dig is on disk before it is visible. You can open a shaft under running wat
 
 ## Quick start
 
-Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. Dependencies are [vendored](vendor/README.md). Run from the repository root.
+Try the [live planet](https://esshka.github.io/bvoxel/live/) without installing anything. It is the same program compiled to WebAssembly and needs WebGPU in Chrome or Edge 137, Firefox 153, Safari 27 or newer. Its holes last until you leave the page.
+
+To run it natively, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), a compatible Clang and Make. Dependencies are [vendored](vendor/README.md). Run from the repository root.
 
 ```sh
 make explore
@@ -46,7 +49,7 @@ A window opens 12 m over the ground. Fly up to space and back, and dig. Press **
 | **1** to **5** | Radius of the hole: 0.5, 1, 1.5, 3, 6 m |
 | **Esc** | Free the mouse. Again: quit |
 
-On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Library/Application Support/bvoxel`. The app is signed ad hoc for local use and has no Apple notarization. `make bundle` creates a ZIP in `out/`. We ran bvoxel on an Apple M1 Max with Metal only.
+On macOS, `make mac-app` builds `build/bvoxel.app`. It keeps its holes in `~/Library/Application Support/bvoxel`. The app is signed ad hoc for local use and has no Apple notarization. `make bundle` creates a ZIP in `out/`. We measured bvoxel on an Apple M1 Max with Metal. It also runs on an RTX 4080 SUPER with Vulkan on Windows.
 
 ## Performance
 
@@ -97,8 +100,9 @@ Call these between two ticks. See [Adding a diggable planet to a game](docs/inte
 | [bvoxel-gpu](pkg/bvoxel-gpu) | Classification of surface cells on the GPU |
 | [bvoxel-render](pkg/bvoxel-render) | Cubes on the GPU, pictures for a window or a file |
 | [explore](apps/explore) · [mine](apps/mine) · [flight](apps/flight) | Window, checked demo with water, timing of the view |
+| [explore-web](apps/explore-web) | Entry point of the window as a WebAssembly module for the live page |
 | [vendor](vendor/README.md) | The vendor directory of bphysics plus its two packages, with local additions |
-| [site](site) | Static GitHub Pages landing |
+| [site](site) | Static GitHub Pages landing and the live page |
 
 ## Verification and limits
 
@@ -114,5 +118,7 @@ All packages have one version, see the [changelog](CHANGELOG.md). The mesh table
 ## GitHub Pages
 
 Open the [live page](https://esshka.github.io/bvoxel/) or [site/index.html](site/index.html) locally. The page uses checked-in pictures from `make demo` and runs without a build step.
+
+The [live planet](https://esshka.github.io/bvoxel/live/) is a checked-in build. Run `make web` after changing `explore` or its packages. It needs `wasm-ld`, on the path or in `BLOOD_WASM_LD`. Serve `site/` over HTTP to try it, e.g. with `python -m http.server -d site`. See [the window in a browser](docs/design.md#in-a-browser).
 
 Select **Settings → Pages → GitHub Actions** and run [Deploy GitHub Pages](.github/workflows/pages.yml) on `main`. Further changes to `site/` or the workflow on `main` trigger deployment. The workflow publishes only `site/` and resolves the source and guide links against the current repository.

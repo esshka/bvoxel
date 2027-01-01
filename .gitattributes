@@ -3,3 +3,7 @@ vendor/** linguist-vendored -whitespace
 pkg/bvoxel/tables.blood linguist-generated
 pkg/bvoxel/seam_tables.blood linguist-generated
 site/** linguist-documentation
+site/live/bgpu.js linguist-vendored
+site/live/web.js linguist-vendored
+site/live/explore.wasm binary
+site/live/notices.txt -whitespace linguist-generated

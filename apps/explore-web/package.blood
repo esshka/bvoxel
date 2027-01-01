@@ -1,0 +1,15 @@
+/// The window as a WebAssembly module for site/live. `make web` builds it.
+Package {
+    name: "explore_web"
+    version: "0.1.0"
+    src: "."
+    entry: "explore_web.run"
+    deps: [
+        Dep { name: "explore", caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock], allow_ffi: true }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_window", caps: [.Env], allow_ffi: true }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]
+    // JavaScript supplies the imports when the page loads the module.
+    ffi: Ffi { symbols: ["explore_run", "explore_worker"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

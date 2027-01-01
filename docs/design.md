@@ -37,6 +37,14 @@ Tests cut the power at every step of an append, a checkpoint and the first open.
 
 [A pool](../pkg/bvoxel-pool/pool.blood) is one such domain with water and a crate. The number of drops is part of the fluid shaders, so it is always the same and unused drops wait outside the water. Drops that reach a side or the bottom go there too.
 
+## In a browser
+
+The [live page](https://esshka.github.io/bvoxel/live/) runs `explore` itself. Blood compiles it to WebAssembly, bnaga writes the shaders as WGSL, and bgpu calls WebGPU. [explore-web](../apps/explore-web/main.blood) is the entry point, and [page.blood](../apps/explore/page.blood) gets time, text output and meshes from the page. The program waits for the GPU and the next frame as it does natively, so the browser must be able to suspend WebAssembly (JSPI).
+
+A WebAssembly program has one thread here. Most of the work of the view is the generator, and the mesh of rock that nobody has dug depends on nothing but the planet and the cube. So [workers](../site/live/worker.js) run more instances of the same module and build those meshes, up to 12 at a time. They share no memory, and the page needs no special HTTP headers. Cubes that a dig can change are built by the program, which alone knows the digs. If a worker fails, the program builds everything.
+
+The journal is the same too, but on a file system in memory. Holes last until you leave. Add `?tour` to the address to fly without hands and print the times to the console.
+
 ## Limits
 
 - After a fast move far detail comes late. `View.update` builds only `budget` meshes in a call.

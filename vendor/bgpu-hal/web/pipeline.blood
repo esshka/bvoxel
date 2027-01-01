@@ -83,11 +83,24 @@ priv fn prepare_wgsl(mut m: bnaga.Module) {
     }
 }
 
+priv fn has_subgroup_result(e: bnaga.Exprs) -> bool {
+    for x in e.items { if x is .SubgroupBallotResult | .SubgroupOperationResult { .. } { return true } }
+    false
+}
+
+/// naga leaves out the directive that WebGPU wants before any subgroup operation.
+priv fn uses_subgroups(m: bnaga.Module) -> bool {
+    for f in m.functions { if has_subgroup_result(f.exprs) { return true } }
+    for e in m.entry_points { if has_subgroup_result(e.function.exprs) { return true } }
+    false
+}
+
 /// A browser only reads WGSL, so what came in another language is written in it.
 fn Device.create_shader_module(d: Device, desc: bgpu_hal.ShaderModuleDescriptor, move shader: bgpu_hal.ShaderInput) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu } fails { bgpu_hal.ShaderError } {
     let .Naga(s) = move shader else { fail bgpu_hal.ShaderError.Compilation("a browser only takes WGSL") }
     prepare_wgsl(mut s.module)
     let text = try { bnaga.wgsl_out.write(s.module, s.info, 0)? } catch { e => fail bgpu_hal.ShaderError.Compilation(e.text()) }
+    if uses_subgroups(s.module) { text = "enable subgroups;\n$text" }
     let label = std.bytes.of_str((desc.label ?? "").to_owned())
     let code = std.bytes.of_str(text)
     bgpu_hal.ShaderModule { raw: Js.shader(d.id, label, code).to_u64(), entry: s.module.entry_points.len().to_u32() }

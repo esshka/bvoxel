@@ -25,10 +25,14 @@ namespace bgpu_window
 ///
 /// A true result accepts the request, even if the window is waiting for focus. A false result cancels the request.
 /// Keep polling each window with [[Window.next_event]] so focus changes take effect and failed releases can be retried.
-/// It is let go by itself while another window has the keyboard, and held again when that comes back. Wayland and browsers
-/// cannot do it yet; on Linux, `display: .X11` can.
+/// It is let go by itself while another window has the keyboard, and held again when that comes back. Wayland cannot do it
+/// yet; on Linux, `display: .X11` can. A browser only gives the mouse after a click on the canvas.
 pub fn Window.hold_mouse(mut w: Window, on: bool) -> bool needs { System } {
-    if std.os.target() is .Wasm { return false }
+    if std.os.target() is .Wasm {
+        w.mouse.is_wanted = on
+        w.mouse.is_held = hold_canvas_mouse(w.id, on)
+        return true
+    }
     if w.kind is .Wayland | .Web { return false }
     w.mouse.is_wanted = on
     if w.settle_mouse() { return true }

@@ -33,10 +33,14 @@ pub fn View.new(t: bplanet.Terrain, lens: Lens) -> View {
 
 pub fn View.cubes(v: View) -> u64 { v.shells.len() }
 
-priv fn build(t: bplanet.Terrain, p: bvoxel.Piece) -> bvoxel.Mesh {
+/// Whether an edit can change the mesh. Without one it only depends on the planet.
+pub fn is_edited(t: bplanet.Terrain, n: bvoxel.Node) -> bool { t.edited(n.samples().grow(1i64 << n.level.to_i64())) }
+
+/// The mesh that the view shows for a piece.
+pub fn build(t: bplanet.Terrain, p: bvoxel.Piece) -> bvoxel.Mesh {
     let box = p.node.samples()
     let stride = 1i64 << p.node.level.to_i64()
-    let edited = t.edited(box.grow(stride))
+    let edited = is_edited(t, p.node)
     let slack = if p.node.level == 0 { 0.0f64 } else { 1.74 * p.node.cell_m() }
     let (near, deep) = (bplanet.Probe.new(), bplanet.Probe.new())
     bvoxel.mesh(8, p.seams, { x, y, z =>
@@ -59,6 +63,12 @@ pub fn View.invalidate(mut v: View, t: bplanet.Terrain, c: Change) {
 /// first. The surface is complete and closed after every call. Far detail can
 /// come some frames later.
 pub fn View.update(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64) -> Progress needs { std.tasks.Tasks } {
+    v.update_by(t, lens, budget) { pieces => std.tasks.par_map_dynamic(pieces, 4, { p => build(t, p) }) }
+}
+
+/// The same with the meshes from somewhere else, such as the workers of a web
+/// page. `make` gives what build gives, for each piece in order.
+pub fn View.update_by(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64, make: ([bvoxel.Piece]) -> Vec<bvoxel.Mesh>) -> Progress {
     v.tree.follow(lens.eye_of(), budget, { n => t.judge(n) })
     let (drawn, gone) = v.tree.take_changes()
     for n in gone {
@@ -66,7 +76,8 @@ pub fn View.update(mut v: View, t: bplanet.Terrain, lens: Lens, budget: u64) -> 
         let _ = v.changed.insert(n)
     }
     let missing = drawn.filter { p => if v.shells.get_view(p.node) is .Some(s) { s.seams != p.seams } else { true } }
-    let built = std.tasks.par_map_dynamic(missing, 4, { p => build(t, p) })
+    let built = make(missing)
+    assert built.len() == missing.len()
     for p in missing { let _ = v.changed.insert(p.node) }
     for i in 0..missing.len() { v.shells.insert(missing[i].node, Shell { seams: missing[i].seams, mesh: built[i].clone() }) }
     Progress { built: missing.len(), waiting: v.tree.waiting() }

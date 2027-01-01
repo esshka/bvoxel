@@ -3,7 +3,7 @@ ARGS ?=
 APP = build/bvoxel.app/Contents
 SOURCES := $(shell find pkg apps vendor -name '*.blood')
 
-.PHONY: all check test demo flight explore mac-app bundle icon
+.PHONY: all check test demo flight explore web mac-app bundle icon
 
 all: build/explore build/mine build/flight
 
@@ -32,6 +32,12 @@ demo: build/mine
 	rm -rf out/save
 	mkdir -p out
 	./build/mine out/save out/pictures
+
+# The live page. Needs wasm-ld, or its path in BLOOD_WASM_LD.
+web:
+	$(BLOOD) build --opt z --target wasm32-unknown-unknown --emit cdylib explore_web.run -o site/live/explore.wasm
+	for f in vendor/LICENSE vendor/THIRD-PARTY-NOTICES.md vendor/bbox3d/LICENSE vendor/bbox3d/THIRD-PARTY-NOTICES.md \
+		pkg/bvoxel/TRANSVOXEL-LICENSE; do printf '%s\n\n' "== $$f"; cat "$$f"; echo; done > site/live/notices.txt
 
 # The app starts in /, so its launcher names a save directory.
 mac-app: build/explore
