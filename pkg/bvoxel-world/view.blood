@@ -1,0 +1,113 @@
+/// The drawn surface, from orbit down to single cells.
+namespace bvoxel.world
+
+/// Camera data for the choice of detail. `eye` in planet metres.
+@derive(Copy) pub struct Lens {
+    pub eye: [f64; 3]
+    pub height_px: f64
+    pub fov_y: f64
+    /// Cubes that touch this sphere around the eye always get full detail.
+    pub full_m: f64 = 12.0
+}
+
+pub struct View {
+    priv pieces: Vec<bvoxel.Piece> = []
+    priv split: Set<bvoxel.Node>
+    priv meshes: Map<bvoxel.Piece, bvoxel.Mesh>
+}
+
+// Smooth ground between two lattice points is off by about this much of a
+// cell. An edit can hide a hole as wide as the cell.
+priv const SMOOTH: f64 = 0.15
+// Far caves are out of sight, but their mesh must still close.
+priv const BURIED: f64 = 0.01
+
+pub fn View.new() -> View { View { split: Set.new(), meshes: Map.new() } }
+pub fn View.pieces(v: View) -> [bvoxel.Piece] from { v } { v.pieces.view_of() }
+
+priv fn distance_m(box: bvoxel.Box, eye: [f64; 3]) -> f64 {
+    let sum = 0.0f64
+    let lo: [i64; 3] = [box.lo.x, box.lo.y, box.lo.z]
+    let hi: [i64; 3] = [box.hi.x, box.hi.y, box.hi.z]
+    for a in 0..3u64 {
+        let d = std.f64.max(std.f64.max(0.25 * lo[a].to_f64() - eye[a], eye[a] - 0.25 * hi[a].to_f64()), 0.0)
+        sum += d * d
+    }
+    sum.sqrt()
+}
+
+priv fn wants_split(t: bplanet.Terrain, split: Set<bvoxel.Node>, lens: Lens, n: bvoxel.Node) -> bool {
+    let box = n.samples()
+    let distance = distance_m(box, lens.eye)
+    if distance < lens.full_m { return true }
+    let error = n.cell_m() * (if t.edited(box) { 1.0f64 } else if t.planet().buries(box) { BURIED } else { SMOOTH })
+    bvoxel.refines(bvoxel.error_px(error, distance, lens.height_px, lens.fov_y), split.contains(n))
+}
+
+priv fn build(t: bplanet.Terrain, p: bvoxel.Piece) -> bvoxel.Mesh {
+    let box = p.node.samples()
+    let stride = 1i64 << p.node.level.to_i64()
+    let edited = t.edited(box.grow(stride))
+    let slack = if p.node.level == 0 { 0.0f64 } else { 1.74 * p.node.cell_m() }
+    bvoxel.mesh(8, p.seams, { x, y, z =>
+        let s = half_cell(box.lo, stride, x, y, z)
+        if edited { t.sample(s) } else { t.planet().sample(s) }
+    }) { x, y, z => t.material(half_cell(box.lo, stride, x, y, z), slack) }
+}
+
+priv fn half_cell(lo: bvoxel.Point, stride: i64, x: i32, y: i32, z: i32) -> bvoxel.Point {
+    lo.add(bvoxel.Point.new(x.to_i64() * stride / 2, y.to_i64() * stride / 2, z.to_i64() * stride / 2))
+}
+
+/// Drop what a change made stale, on every level up to the whole planet.
+pub fn View.invalidate(mut v: View, c: Change) {
+    v.meshes.retain { p, _m =>
+        !p.node.samples().grow(1i64 << p.node.level.to_i64()).touches(c.box)
+    }
+}
+
+/// Choose the cubes for this camera and build the missing ones. The old set
+/// stays complete until all new meshes and seams exist. Returns how many.
+pub fn View.update(mut v: View, t: bplanet.Terrain, lens: Lens) -> u64 needs { std.tasks.Tasks } {
+    let roots = bvoxel.roots(t.planet().radius_m + t.planet().highest_m())
+    let split: view Set<bvoxel.Node> = v.split
+    let pieces = bvoxel.cut(roots, { n => wants_split(t, split, lens, n) }, { n => t.has_surface(n) })
+    let missing = pieces.filter { p => !v.meshes.contains(p) }
+    let built = std.tasks.par_map_dynamic(missing, 4, { p => build(t, p) })
+    let next: Map<bvoxel.Piece, bvoxel.Mesh> = Map.with_capacity(pieces.len())
+    for p in pieces { if v.meshes.remove(p) is .Some(m) { next.insert(p, m) } }
+    for i in 0..missing.len() { next.insert(missing[i], built[i].clone()) }
+    let parents: Set<bvoxel.Node> = Set.new()
+    for p in pieces {
+        let up = p.node
+        while up.level < roots[0].level {
+            up = up.parent()
+            if !parents.insert(up) { break }
+        }
+    }
+    v.pieces = pieces
+    v.split = parents
+    v.meshes = next
+    missing.len()
+}
+
+/// Eight floats per vertex (position in the frame, material, normal, zero)
+/// and the indices, as bvoxel_render takes them.
+pub fn View.triangles(v: View, f: bvoxel.physics.Frame) -> (Vec<f32>, Vec<u32>) {
+    let vertices: Vec<f32> = []
+    let indices: Vec<u32> = []
+    for p in v.pieces {
+        let .Some(m) = v.meshes.get_view(p) else { continue }
+        let base = (vertices.len() / 8).to_u32()
+        let lo = p.node.samples().lo
+        let unit = (1i64 << p.node.level.to_i64()).to_f64() / bvoxel.UNIT.to_f64()
+        for q in m.vertices {
+            let at = f.cell_to_local(lo.x.to_f64() + unit * q.at[0].to_f64(), lo.y.to_f64() + unit * q.at[1].to_f64(),
+                                     lo.z.to_f64() + unit * q.at[2].to_f64())
+            let n = f.turn(q.normal)
+            for x in [at.x, at.y, at.z, q.material.to_f32(), n[0], n[1], n[2], 0.0f32] { vertices.push(x) }
+        }
+        for i in m.indices { indices.push(base + i) }
+    }
+    (vertices, indices)
+}

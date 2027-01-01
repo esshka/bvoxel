@@ -1,0 +1,31 @@
+namespace bvoxel.render
+
+priv fn chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    let body = std.bytes.Bytes.with_capacity(data.len() + 4)
+    body.push_str(kind)
+    body.push_bytes(data)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(body))
+}
+
+/// A PNG file of tightly packed RGBA8 rows, top row first.
+pub fn png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let stride = width.to_u64() * 4
+    assert width > 0 && height > 0 && rgba.len() == stride * height.to_u64()
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push_bytes([8, 6, 0, 0, 0])
+    let rows = std.bytes.Bytes.with_capacity(rgba.len() + height.to_u64())
+    for y in 0..height.to_u64() {
+        rows.push_byte(0)
+        rows.push_bytes(rgba[y * stride..(y + 1) * stride])
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    chunk(mut out, "IHDR", header)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(rows))
+    chunk(mut out, "IEND", [])
+    out.into_vec()
+}

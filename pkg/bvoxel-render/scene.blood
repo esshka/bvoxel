@@ -1,0 +1,105 @@
+namespace bvoxel.render
+
+pub const VERTEX_FLOATS: u64 = 8
+/// Floats of one box: centre, half extents, three unit axes, linear RGB.
+pub const BOX_FLOATS: u64 = 18
+priv const BOX_VERTEX_FLOATS: u64 = 12
+// Radius of a water particle in MPM cells. Eight particles fill a cell.
+priv const PARTICLE_CELLS: f32 = 0.55
+
+@derive(Copy) pub struct Camera {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3] = [0.0, 1.0, 0.0]
+    /// Vertical field of view in radians.
+    pub fov_y: f32 = 0.9
+    pub near: f32 = 0.05
+}
+
+@derive(Copy) pub struct Scene {
+    /// Direction towards the sun.
+    pub sun: [f32; 3]
+    /// Centre of the planet in mesh coordinates. Up at a point is away from it.
+    pub centre: [f32; 3] = [0.0, -6371000.0, 0.0]
+    /// Distance over which the air hides 63 % of a surface.
+    pub haze_m: f32 = 4000.0
+    /// Black sky and no haze, for a view from orbit.
+    pub space: bool = false
+}
+
+/// Particle records of 32 bytes: position in cells and volume, then velocity and tag.
+/// The buffer needs the `VERTEX` usage.
+@derive(Copy) pub struct Water {
+    pub buffer: bgpu.Buffer
+    pub count: u32
+    pub origin: [f32; 3]
+    pub cell_m: f32
+}
+
+priv fn minus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn plus(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] { [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s] }
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+priv fn normalized(v: [f32; 3]) -> [f32; 3] {
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    assert length > 0.0 && length.is_finite()
+    [v[0] / length, v[1] / length, v[2] / length]
+}
+
+priv fn uniforms(c: Camera, s: Scene, water: Option<Water>, width: u32, height: u32) -> [f32; 32] {
+    assert c.near > 0.0 && c.fov_y > 0.0 && c.fov_y < 3.1 && s.haze_m > 0.0
+    let f = normalized(minus(c.target, c.eye))
+    let r = normalized(cross(f, c.up))
+    let u = cross(r, f)
+    let sun = normalized(s.sun)
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let half = 0.5 * c.fov_y
+    let sy = half.cos() / half.sin()
+    let sx = sy * h / w
+    let haze = if s.space { 0.0f32 } else { 1.0 / s.haze_m }
+    let space = if s.space { 1.0f32 } else { 0.0f32 }
+    let (o, cell) = if water is .Some(x) { (x.origin, x.cell_m) } else { ([0.0f32, 0.0f32, 0.0f32], 1.0f32) }
+    [
+        r[0], r[1], r[2], sx,
+        u[0], u[1], u[2], sy,
+        f[0], f[1], f[2], c.near,
+        c.eye[0], c.eye[1], c.eye[2], haze,
+        sun[0], sun[1], sun[2], space,
+        s.centre[0], s.centre[1], s.centre[2], 2.0 / (h * sy),
+        o[0], o[1], o[2], cell,
+        1.0 / w, 1.0 / h, PARTICLE_CELLS * cell, 0.0,
+    ]
+}
+
+priv fn triple(data: [f32], at: u64) -> [f32; 3] { [data[at], data[at + 1], data[at + 2]] }
+
+priv fn push_face(mut out: Vec<f32>, middle: [f32; 3], normal: [f32; 3], u: [f32; 3], v: [f32; 3], color: [f32; 3]) {
+    for corner in [[-1.0f32, -1.0f32], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+        let p = plus(plus(middle, u, corner[0]), v, corner[1])
+        for x in [p[0], p[1], p[2], 1.0, normal[0], normal[1], normal[2], 0.0, color[0], color[1], color[2], 0.15] {
+            out.push(x)
+        }
+    }
+}
+
+priv fn box_vertices(boxes: [f32]) -> Vec<f32> {
+    assert boxes.len() % BOX_FLOATS == 0
+    let out: Vec<f32> = Vec.with_capacity(boxes.len() / BOX_FLOATS * 36 * BOX_VERTEX_FLOATS)
+    let zero: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..(boxes.len() / BOX_FLOATS) {
+        let at = i * BOX_FLOATS
+        let centre = triple(boxes, at)
+        let color = triple(boxes, at + 15)
+        for a in 0..3u64 {
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3)
+            let axis = triple(boxes, at + 6 + 3 * a)
+            let u = plus(zero, triple(boxes, at + 6 + 3 * b), boxes[at + 3 + b])
+            let v = plus(zero, triple(boxes, at + 6 + 3 * c), boxes[at + 3 + c])
+            for sign in [1.0f32, -1.0f32] {
+                push_face(mut out, plus(centre, axis, sign * boxes[at + 3 + a]), plus(zero, axis, sign), u, v, color)
+            }
+        }
+    }
+    out
+}

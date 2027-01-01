@@ -1,0 +1,112 @@
+namespace bvoxel.store
+
+priv const SIM: str = "world"
+
+priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { first_session() catch { _ => fail std.sys.io(.Invalid, "") } }
+    fn run() fails { std.sys.IoError } { second_session() catch { _ => fail std.sys.io(.Invalid, "") } }
+    fn verify() -> bool fails { std.sys.IoError } { recovered() catch { _ => fail std.sys.io(.Invalid, "") } }
+}
+
+priv layer FirstOpenCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {}
+    fn run() fails { std.sys.IoError } { let _ = reopened("a/b/world") catch { _ => fail std.sys.io(.Invalid, "") } }
+    fn verify() -> bool fails { std.sys.IoError } { (reopened("a/b/world") ?? "") == "0||" }
+}
+
+priv fn first_session() needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, _) = open(SIM, b"earth")?
+    defer Store.close(move s)
+    s.append(1, "one")?
+    s.checkpoint([snap(1, "a1"), snap(2, "b1")])?
+    s.append(2, "two")?
+}
+
+priv fn second_session() needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, _) = open(SIM, b"earth")?
+    defer Store.close(move s)
+    s.append(3, "three")?
+    s.checkpoint([snap(1, "a3")])?
+    s.append(4, "four")?
+    s.checkpoint([snap(3, "c4")])?
+}
+
+/// Every revision the first session acknowledged is there, and each checkpoint holds the regions of its own revision.
+priv fn recovered() -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, loaded) = open(SIM, b"earth")?
+    defer Store.close(move s)
+    let checkpoint = loaded.revision
+    let last = last_revision(checkpoint, loaded.tail)
+    let regions = match checkpoint {
+        1 => "1=a1,2=b1"
+        3 => "1=a3,2=b1"
+        4 => "1=a3,2=b1,3=c4"
+        _ => return false
+    }
+    let names = ["one", "two", "three", "four"]
+    let tail = std.text.join(["${r}=${names[r - 1]}" for r in checkpoint + 1..last + 1], ",")
+    if last < 2 || describe(loaded) != "${checkpoint}|${regions}|${tail}" { return false }
+
+    s.append(last + 1, "after")?
+    s.checkpoint([snap(1, "z")])?
+    s.append(last + 2, "later")?
+    let (again, reloaded) = open(SIM, b"earth")?
+    Store.close(move again)
+    describe(reloaded) == "${last + 1}|${regions.replace("1=a1", "1=z").replace("1=a3", "1=z")}|${last + 2}=later"
+}
+
+priv fn last_on_disk() -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, loaded) = open(SIM, b"earth")?
+    Store.close(move s)
+    last_revision(loaded.revision, loaded.tail)
+}
+
+test "a power loss at any step of an append or a checkpoint leaves one whole state" {
+    provide { std.sim.SimDisk, std.sys.SimFs, CheckpointCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 40
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a power loss at any step of the first open leaves a world that opens" {
+    provide { std.sim.SimDisk, std.sys.SimFs, FirstOpenCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a process killed at any step, then a power loss, keeps what the next process acknowledged" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for at in 1..60 {
+            for seed in 0..8 {
+                let _ = std.sim.Disk.run(.Reset)?
+                first_session()?
+                let _ = std.sim.Disk.run(.Cut { at, before: false })?
+                let _: Option<()> = try second_session()
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                let last = last_on_disk()?
+                append_one(SIM, last + 1, "kept")?
+                std.sim.Disk.crash(seed)
+                assert last_on_disk()? == last + 1
+            }
+        }
+    }
+}
+
+test "a failed write stops the store until it is opened again" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        first_session()?
+        let (s, _) = open(SIM, b"earth")?
+        defer Store.close(move s)
+        let _ = std.sim.Disk.run(.Cut { at: 1, before: true })?
+        assert (try { s.append(3, "lost")?; false } catch { std.sys.IoError { .. } => true, e => fail e })
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        assert (try { s.append(3, "again")?; false } catch { Error.Poisoned => true, e => fail e })
+        assert (try { s.checkpoint([])?; false } catch { Error.Poisoned => true, e => fail e })
+        assert reopened(SIM)? == "1|1=a1,2=b1|2=two"
+    }
+}

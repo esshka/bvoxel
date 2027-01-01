@@ -1,0 +1,36 @@
+namespace mpm
+
+/// Elastic Hencky strain and irreversible history after return mapping.
+/// Off-diagonal entries follow (yz, zx, xy). For sand log_plastic records
+/// open volume. For snow it is log Jp. Flow is accumulated, dimensionless.
+@derive(Copy) pub struct PlasticState {
+    pub diagonal: [f32; 3]
+    pub off: [f32; 3]
+    pub log_plastic: f32
+    pub flow: f32
+}
+
+pub fn Plan.unpack_plastic(p: Plan, data: [f32]) -> Vec<PlasticState> fails { Invalid } {
+    let count = p.opt.particles.to_u64()
+    if p.opt.material is .Water || data.len() != 8 * count {
+        fail Invalid { message: "expected two vec4 records per solid particle" }
+    }
+    let result: Vec<PlasticState> = Vec.with_capacity(count)
+    for i in 0..count {
+        let j = 8 * i
+        for axis in 0..7u64 {
+            if !(data[j + axis].abs() <= 0.501) {
+                fail Invalid { message: "out-of-range material state for particle $i" }
+            }
+        }
+        let flow = data[j+7]
+        if !flow.is_finite() || flow < 0.0 {
+            fail Invalid { message: "invalid plastic strain for particle $i" }
+        }
+        result.push(PlasticState {
+            diagonal: [data[j], data[j+1], data[j+2]], log_plastic: data[j+3],
+            off: [data[j+4], data[j+5], data[j+6]], flow,
+        })
+    }
+    result
+}

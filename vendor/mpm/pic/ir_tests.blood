@@ -1,0 +1,230 @@
+/// Serial evaluator for the small IR subset emitted here, only for tiny fixtures.
+/// All test indices and integer accumulators fit exactly into f32. The validator
+/// checks types separately. This does not model parallelism or driver behaviour.
+namespace mpm
+
+@derive(Copy) priv struct Reg {
+    x: f32 = 0.0
+    slot: u64 = 0
+}
+
+priv fn read_reg(r: Vec<Reg>, id: bnaga.ExprId) -> f32 { r[id.ix.to_u64()].x }
+
+priv fn evaluate(e: bnaga.Expr, r: Vec<Reg>, buffers: Vec<Vec<f32>>) -> Reg {
+    match e {
+        .AccessIndex { base, index } => {
+            assert index == 0
+            Reg { x: read_reg(r, base) }
+        }
+        .Access { base, index } => Reg { slot: r[base.ix.to_u64()].slot, x: read_reg(r, index) }
+        .Load { pointer } => {
+            let p = r[pointer.ix.to_u64()]
+            Reg { x: buffers[p.slot][p.x.to_u64()] }
+        }
+        .As { expr, target: _ } => Reg { x: read_reg(r, expr) }
+        .Select { condition, accept, reject } => {
+            let branch = if read_reg(r, condition) != 0.0 { accept } else { reject }
+            Reg { x: read_reg(r, branch) }
+        }
+        .Binary { op, left, right } => {
+            let x = read_reg(r, left)
+            let y = read_reg(r, right)
+            let v: f32 = match op {
+                .Add => x + y
+                .Subtract => x - y
+                .Multiply => x * y
+                .Divide => {
+                    assert y != 0.0
+                    x / y
+                }
+                .Greater => if x > y { 1.0 } else { 0.0 }
+                .GreaterEqual => if x >= y { 1.0 } else { 0.0 }
+                _ => {
+                    assert false
+                    0.0f32
+                }
+            }
+            Reg { x: v }
+        }
+        .Math { fun, arg, arg1, arg2, arg3: _ } => {
+            let x = read_reg(r, arg)
+            let v: f32 = match fun {
+                .Floor => x.floor()
+                .Round => x.round_ties_even()
+                .Clamp => {
+                    let .Some(a) = arg1 else {
+                        assert false
+                        return Reg {}
+                    }
+                    let .Some(b) = arg2 else {
+                        assert false
+                        return Reg {}
+                    }
+                    std.f32.clamp(x, read_reg(r, a), read_reg(r, b))
+                }
+                _ => {
+                    assert false
+                    0.0f32
+                }
+            }
+            Reg { x: v }
+        }
+        _ => {
+            assert false
+            Reg {}
+        }
+    }
+}
+
+priv fn invoke(m: bnaga.Module, lane: u32, mut buffers: Vec<Vec<f32>>) {
+    run_lane(m.entry_points[0].function, lane, mut buffers)
+}
+
+priv fn run_lane(f: bnaga.Function, lane: u32, mut buffers: Vec<Vec<f32>>) {
+    let r: Vec<Reg> = []
+    for e in f.exprs.items {
+        let v = match e {
+            .Literal(.F32(x)) => Reg { x }
+            .Literal(.U32(x)) => Reg { x: x.to_f32() }
+            .GlobalVariable(id) => Reg { slot: id.ix.to_u64() }
+            .FunctionArgument(0) => Reg { x: lane.to_f32() }
+            _ => Reg {}
+        }
+        r.push(v)
+    }
+    for j in 0..f.body.root.len {
+        let ix = f.body.lists[(f.body.root.start + j).to_u64()]
+        match f.body.stmts[ix.to_u64()] {
+            .Emit { start, end } => {
+                for i in start..end {
+                    let value = evaluate(f.exprs.items[i.to_u64()], r, buffers)
+                    r[i.to_u64()] = value
+                }
+            }
+            .If { condition, accept, reject } => {
+                assert accept.len == 1 && reject.len == 0
+                let idx = f.body.lists[accept.start.to_u64()]
+                let .Return { value: .None } = f.body.stmts[idx.to_u64()] else { return assert false }
+                if read_reg(r, condition) != 0.0 { return }
+            }
+            .Atomic { pointer, fun: .Add, value, result: .None } => {
+                let p = r[pointer.ix.to_u64()]
+                buffers[p.slot][p.x.to_u64()] += read_reg(r, value)
+            }
+            .Store { pointer, value } => {
+                let p = r[pointer.ix.to_u64()]
+                buffers[p.slot][p.x.to_u64()] = read_reg(r, value)
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+priv fn zeros(size: u32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _ in 0..size { v.push(0.0) }
+    v
+}
+
+priv fn near(x: f32, y: f32) -> bool { (x - y).abs() < 0.00001 }
+
+priv fn centre_node(c: u32) -> u32 {
+    4 + c % 2 + SIDE * (5 + (c / 2) % 2 + SIDE * (6 + c / 4))
+}
+
+test "two particles share eight nodes and fall together" {
+    let a = p2g()
+    let b = grid_update()
+    let c = g2p()
+    let src: Vec<f32> = [4.5, 5.5, 6.5, 1.0, 2.0, 0.0, 0.0, 0.0,
+                         4.5, 5.5, 6.5, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let p: Vec<Vec<f32>> = [src.clone(), zeros(NODES * 4)]
+    invoke(a, 0, mut p)
+    invoke(a, 1, mut p)
+    let grid: Vec<Vec<f32>> = [p[1].clone(), zeros(NODES * 3)]
+    for i in 0..8u32 {
+        let node = centre_node(i)
+        let at = (4 * node).to_u64()
+        assert p[1][at] == SCALE / 4.0
+        assert p[1][at + 1] == SCALE / 4.0
+        assert p[1][at + 2] == 0.0 && p[1][at + 3] == 0.0
+        invoke(b, node, mut grid)
+    }
+    grid[1][1] = 123.0
+    invoke(b, 0, mut grid)
+    assert grid[1][1] == 0.0
+    let g: Vec<Vec<f32>> = [src, grid[1].clone(), zeros(16)]
+    invoke(c, 0, mut g)
+    invoke(c, 1, mut g)
+    for base in 0..2u64 {
+        let i = 8 * base
+        assert near(g[2][i], 4.5 + DT)
+        assert near(g[2][i + 1], 5.5 + GRAVITY * DT * DT)
+        assert near(g[2][i + 2], 6.5)
+        assert near(g[2][i + 3], 1.0)
+        assert near(g[2][i + 4], 1.0)
+        assert near(g[2][i + 5], GRAVITY * DT)
+        assert near(g[2][i + 6], 0.0)
+    }
+}
+
+test "compression produces outward impulses and increasing volume" {
+    let src: Vec<f32> = [4.5, 5.5, 6.5, 0.75, 0.0, 0.0, 0.0, 0.0]
+    let p: Vec<Vec<f32>> = [src.clone(), zeros(NODES * 4)]
+    invoke(p2g(), 0, mut p)
+    let grid: Vec<Vec<f32>> = [p[1].clone(), zeros(NODES * 3)]
+    let b = grid_update()
+    for i in 0..8u32 {
+        let n = centre_node(i)
+        let j = (4 * n).to_u64()
+        // dt * K * (1-J) * J * (1/4) * SCALE = 640.
+        assert p[1][j + 1] == (if i % 2 == 0 { -640.0 } else { 640.0 })
+        assert p[1][j + 2] == (if (i / 2) % 2 == 0 { -640.0 } else { 640.0 })
+        assert p[1][j + 3] == (if i / 4 == 0 { -640.0 } else { 640.0 })
+        invoke(b, n, mut grid)
+    }
+    let g: Vec<Vec<f32>> = [src, grid[1].clone(), zeros(8)]
+    invoke(g2p(), 0, mut g)
+    assert near(g[2][3], 0.75 * (1.0 + DT * 0.9375))
+    assert near(g[2][4], 0.0)
+    assert near(g[2][5], GRAVITY * DT)
+}
+
+test "extra lanes return before touching any buffer" {
+    let empty: Vec<Vec<f32>> = []
+    invoke(p2g(), PARTICLES, mut empty)
+    invoke(grid_update(), NODES, mut empty)
+    invoke(g2p(), PARTICLES + 23, mut empty)
+}
+
+test "off-centre weights preserve mass and signed momentum" {
+    let src: Vec<f32> = [4.25, 5.5, 6.75, 1.0, 0.0, 0.0, -2.0, 0.0]
+    let p: Vec<Vec<f32>> = [src, zeros(NODES * 4)]
+    invoke(p2g(), 0, mut p)
+    let total = 0.0f32
+    for i in 0..8u32 {
+        let j = (4 * centre_node(i)).to_u64()
+        let x = if i % 2 == 0 { 3.0f32 } else { 1.0f32 }
+        let z = if i / 4 == 0 { 1.0f32 } else { 3.0f32 }
+        let expected = 1024.0 * x * z
+        assert p[1][j] == expected
+        assert p[1][j + 3] == -2.0 * expected
+        total += p[1][j]
+    }
+    assert total == SCALE
+}
+
+test "clipping at the wall stops only normal motion" {
+    let src: Vec<f32> = [0.001, 5.5, 6.75, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let vel = zeros(NODES * 3)
+    for n in 0..NODES {
+        let j = (3 * n).to_u64()
+        vel[j] = -1.0
+        vel[j + 2] = 2.0
+    }
+    let g: Vec<Vec<f32>> = [src, vel, zeros(8)]
+    invoke(g2p(), 0, mut g)
+    assert g[2][0] == 0.0 && g[2][4] == 0.0
+    assert near(g[2][2], 6.75 + 2.0 * DT)
+    assert near(g[2][6], 2.0)
+}

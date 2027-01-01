@@ -1,0 +1,245 @@
+namespace bvoxel.store
+
+priv const WORLD: str = "saves/world"
+
+priv fn snap(x: i64, data: str) -> Snapshot { Snapshot { key: [x, -x, 7], data: std.bytes.of_str(data) } }
+
+/// "checkpoint|x=data,..|revision=payload,.." with regions sorted.
+priv fn describe(l: Loaded) -> str {
+    let regions = ["${s.key[0]}=${std.text.from_utf8_lossy(s.data)}" for s in l.regions]
+    regions.sort()
+    let tail = ["${e.revision}=${std.text.from_utf8_lossy(e.payload)}" for e in l.tail]
+    "${l.revision}|${std.text.join(regions, ",")}|${std.text.join(tail, ",")}"
+}
+
+priv fn reopened(dir: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, loaded) = open(dir, b"earth")?
+    Store.close(move s)
+    describe(loaded)
+}
+
+priv fn append_one(dir: str, revision: u64, payload: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, _) = open(dir, b"earth")?
+    defer Store.close(move s)
+    s.append(revision, payload)?
+}
+
+priv fn checkpoint_one(dir: str, changed: Snapshot) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, _) = open(dir, b"earth")?
+    defer Store.close(move s)
+    s.checkpoint([changed.clone()])?
+}
+
+/// Generations 1 to 3, the newest checkpoint at revision 2, revision 3 in the journal tail.
+priv fn two_checkpoints(dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (s, _) = open(dir, b"earth")?
+    defer Store.close(move s)
+    s.append(1, "one")?
+    s.checkpoint([snap(1, "a1"), snap(2, "b1")])?
+    s.append(2, "two")?
+    s.checkpoint([snap(1, "a2")])?
+    s.append(3, "three")?
+}
+
+priv fn refusal(dir: str) -> Option<Error> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = reopened(dir) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        e => return .Some(e)
+    }
+    .None
+}
+
+priv fn flipped(bytes: [u8], at: u64) -> Vec<u8> {
+    let out = bytes.to_vec()
+    out[at] = out[at] ^ 0x10
+    out
+}
+
+priv fn in_world(name: str) -> str { std.path.join(WORLD, name) }
+
+test "a world survives reopening on the real disk" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bvoxel-store")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("new/world")?
+        assert reopened(dir)? == "0||"
+        two_checkpoints(dir)?
+        assert reopened(dir)? == "2|1=a2,2=b1|3=three"
+        let (s, loaded) = open(dir, b"earth")?
+        defer Store.close(move s)
+        assert loaded.regions[0].key == [2, -2, 7]
+        s.append(4, "")?
+        s.checkpoint([])?
+        assert reopened(dir)? == "4|1=a2,2=b1|"
+    }
+}
+
+test "revisions are contiguous and keys are unique" {
+    provide { std.sys.MemFs } {
+        let (s, _) = open(WORLD, b"earth")?
+        defer Store.close(move s)
+        for revision in [0u64, 2, std.u64.MAX] {
+            assert (try { s.append(revision, "x")?; false } catch {
+                Error.NotNext { last, got } => last == 0 && got == revision
+                e => fail e
+            })
+        }
+        assert (try { s.checkpoint([snap(1, "a"), snap(1, "b")])?; false } catch {
+            Error.DuplicateRegion { key } => key == [1, -1, 7]
+            e => fail e
+        })
+        s.append(1, "one")?
+        assert reopened(WORLD)? == "0||1=one"
+    }
+}
+
+test "a cut at every byte of the last record drops only that record" {
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        let journal = in_world("journal-3.bvs")
+        append_one(WORLD, 4, "a last record with a longer payload")?
+        let bytes = std.sys.Fs.read(journal)?
+        let start = JOURNAL_HEADER + RECORD_OVERHEAD + 5
+        for cut in start..bytes.len() {
+            for damaged in [bytes[0..cut].to_vec(), flipped(bytes, cut)] {
+                std.sys.Fs.write(journal, damaged)?
+                assert reopened(WORLD)? == "2|1=a2,2=b1|3=three"
+                append_one(WORLD, 4, "x")?
+                assert reopened(WORLD)? == "2|1=a2,2=b1|3=three,4=x"
+            }
+        }
+    }
+}
+
+test "damage before a valid record is an error" {
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        append_one(WORLD, 4, "four")?
+        let journal = in_world("journal-3.bvs")
+        let bytes = std.sys.Fs.read(journal)?
+        for at in 0..JOURNAL_HEADER + RECORD_OVERHEAD + 5 {
+            std.sys.Fs.write(journal, flipped(bytes, at))?
+            let expected = if at < JOURNAL_HEADER { 0 } else { JOURNAL_HEADER }
+            assert refusal(WORLD)? == .Some(.Corrupt { file: "journal-3.bvs", at: expected })
+        }
+    }
+}
+
+test "a damaged newest manifest falls back and replays to the latest revision" {
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        let path = in_world("manifest-3.bvs")
+        let bytes = std.sys.Fs.read(path)?
+        for at in 0..bytes.len() {
+            for damaged in [bytes[0..at].to_vec(), flipped(bytes, at)] {
+                std.sys.Fs.write(path, damaged)?
+                assert reopened(WORLD)? == "1|1=a1,2=b1|2=two,3=three"
+            }
+        }
+        checkpoint_one(WORLD, snap(1, "a3"))?
+        assert !std.sys.Fs.exists(path)?
+        assert reopened(WORLD)? == "3|1=a3,2=b1|"
+        std.sys.Fs.write(in_world("manifest-4.bvs"), [])?
+        assert reopened(WORLD)? == "1|1=a1,2=b1|2=two,3=three"
+    }
+}
+
+test "a damaged or missing region falls back" {
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        let path = in_world("region-3-0.bvs")
+        for damaged in [b"a3".to_vec(), b"a".to_vec(), b"a2+".to_vec(), []] {
+            std.sys.Fs.write(path, damaged)?
+            assert reopened(WORLD)? == "1|1=a1,2=b1|2=two,3=three"
+        }
+        std.sys.Fs.remove(path)?
+        assert reopened(WORLD)? == "1|1=a1,2=b1|2=two,3=three"
+    }
+}
+
+test "lost history is an error, not an empty world" {
+    for name in ["journal-2.bvs", "journal-3.bvs"] {
+        provide { std.sys.MemFs } {
+            two_checkpoints(WORLD)?
+            std.sys.Fs.write(in_world("manifest-3.bvs"), [])?
+            std.sys.Fs.remove(in_world(name))?
+            assert refusal(WORLD)? == .Some(.Corrupt { file: name.clone(), at: 0 })
+        }
+    }
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        std.sys.Fs.write(in_world("manifest-3.bvs"), [])?
+        std.sys.Fs.write(in_world("journal-2.bvs"), encode_journal(1))?
+        assert refusal(WORLD)? == .Some(.Corrupt { file: "journal-3.bvs", at: 0 })
+    }
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        for name in ["manifest-3.bvs", "manifest-2.bvs"] { std.sys.Fs.write(in_world(name), [])? }
+        assert refusal(WORLD)? == .Some(.Corrupt { file: "manifest-3.bvs", at: 0 })
+        for name in ["manifest-3.bvs", "manifest-2.bvs"] { std.sys.Fs.remove(in_world(name))? }
+        assert refusal(WORLD)? is .Some(.Corrupt { .. })
+    }
+}
+
+test "another identity is refused" {
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        for identity in ["", "eart", "earth2", "mars!"] {
+            assert (try {
+                let (s, _) = open(WORLD, identity)?
+                Store.close(move s)
+                false
+            } catch {
+                Error.IdentityMismatch => true
+                e => fail e
+            })
+        }
+        assert reopened(WORLD)? == "2|1=a2,2=b1|3=three"
+    }
+}
+
+test "checkpoints carry regions over and remove only their own unneeded files" {
+    provide { std.sys.MemFs } {
+        let (s, _) = open(WORLD, b"earth")?
+        defer Store.close(move s)
+        let foreign = ["region-1.bvs", "region-1-0.bvs.bak", "manifest-01.bvs", "journal-+1.bvs", "notes.txt", "region-1-0-0.bvs"]
+        for name in foreign { std.sys.Fs.write(in_world(name), b"mine")? }
+        std.sys.Fs.make_dir_all(in_world("journal-0.bvs"))?
+        std.sys.Fs.write(in_world("publish.bvs.tmp"), b"left by a crash")?
+        s.checkpoint([snap(1, "a1"), snap(2, "b1")])?
+        s.checkpoint([snap(1, "a2")])?
+        s.checkpoint([snap(1, "a3")])?
+        let names = [e.name.clone() for e in std.sys.Fs.list(WORLD)?]
+        let expected: Vec<str> = ["journal-0.bvs", "journal-3.bvs", "journal-4.bvs", "manifest-3.bvs", "manifest-4.bvs",
+            "region-2-1.bvs", "region-3-0.bvs", "region-4-0.bvs"]
+        for name in foreign { expected.push(name.clone()) }
+        names.sort()
+        expected.sort()
+        assert names == expected
+        assert reopened(WORLD)? == "0|1=a3,2=b1|"
+    }
+}
+
+test "crafted lengths are refused without a trap" {
+    provide { std.sys.MemFs } {
+        two_checkpoints(WORLD)?
+        let path = in_world("manifest-3.bvs")
+        let valid = std.sys.Fs.read(path)?
+        let body = valid[0..valid.len() - 8]
+        for at in 0..body.len() - 7 {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(body)
+            b.put_u64_le(at, std.u64.MAX)
+            std.sys.Fs.write(path, sealed(move b))?
+            let _ = refusal(WORLD)?
+        }
+        std.sys.Fs.write(path, valid)?
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(encode_journal(2))
+        b.push_u64_le(std.u64.MAX)
+        b.push_u64_le(3)
+        b.push_u64_le(0)
+        std.sys.Fs.write(in_world("journal-3.bvs"), std.bytes.Bytes.into_vec(move b))?
+        assert reopened(WORLD)? == "2|1=a2,2=b1|"
+    }
+}

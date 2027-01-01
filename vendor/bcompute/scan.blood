@@ -1,0 +1,31 @@
+namespace bcompute
+
+/// Workgroup-wide inclusive sum along X. Every lane must participate.
+/// Two arrays let the barrier after each write protect both the new input
+/// and the previous round's reads before its array is reused.
+pub fn Kernel.inclusive_sum(mut k: Kernel, value: U32) -> U32 {
+    assert k.stage is .Compute && k.depth == 0 && !k.can_exit
+    let lane = k.local_lane()
+    let zero = k.u(0)
+    let width = k.width
+    let a = k.shared_u("prefix_a", width)
+    let b = k.shared_u("prefix_b", width)
+    let total = value
+    let step = 1u32
+    let use_a = true
+    while step < width {
+        let shared = if use_a { a } else { b }
+        k.store_u(shared.output, lane, total)
+        k.barrier()
+        let distance = k.u(step)
+        let valid = k.at_least(lane, distance)
+        let prev = k.minus(lane, distance)
+        let safe = k.choose_u(valid, prev, zero)
+        let item = k.load_u(shared.input, safe)
+        let addend = k.choose_u(valid, item, zero)
+        total = k.plus(total, addend)
+        use_a = !use_a
+        step *= 2
+    }
+    total
+}

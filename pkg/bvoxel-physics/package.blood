@@ -1,0 +1,12 @@
+Package {
+    name: "bvoxel_physics"
+    src: "."
+    deps: [
+        Dep { name: "bvoxel" }
+        Dep { name: "bplanet", caps: [.Scheduler] }
+        Dep { name: "bphysics", caps: [.Scheduler] }
+        Dep { name: "bbox3d", caps: [.Scheduler] }
+        Dep { name: "mpm", caps: [.Scheduler] }
+    ]
+    caps: [.Scheduler]
+}

@@ -1,0 +1,67 @@
+namespace bplanet
+
+priv fn pick(rng: u64, i: u64, span: i64) -> i64 { (mix(rng, i) % (2 * span + 1).to_u64()).to_i64() - span }
+
+test "bounds hold for every sample of cubes at all depths and levels" {
+    for p in [Planet { seed: 7 }, Planet { seed: 9, radius_m: 300.0, relief_m: 20.0 }] {
+        let useful = 0u64
+        for i in 0..1500u64 {
+            let (x, y, z) = (pick(1, i, 1000).to_f64(), pick(2, i, 1000).to_f64(), pick(3, i, 1000).to_f64())
+            let r = (x * x + y * y + z * z).sqrt() + 1.0
+            let deep = p.radius_m + p.height_m(x, y, z) + pick(4, i, 260).to_f64()
+            let f = 4.0 * deep / r
+            let level = (mix(5, i) % 9).to_u32()
+            let at = bvoxel.Point.new((x * f).to_i64(), (y * f).to_i64(), (z * f).to_i64()).div_floor(8i64 << level.to_i64())
+            let box = bvoxel.Node { level, at }.samples()
+            let b = p.bounds(box)
+            if !b.surface() { useful += 1 }
+            let side = 8i64 << level.to_i64()
+            for k in 0..40u64 {
+                let s = box.lo.add(bvoxel.Point.new((mix(i, 3 * k) % (side + 1).to_u64()).to_i64(),
+                    (mix(i, 3 * k + 1) % (side + 1).to_u64()).to_i64(), (mix(i, 3 * k + 2) % (side + 1).to_u64()).to_i64()))
+                let q = p.sample(s)
+                assert q >= b.lo && q <= b.hi
+            }
+        }
+        // Useless limits would also be correct.
+        assert useful > 300
+    }
+}
+
+test "the generator is pinned to its version" {
+    let p = Planet { seed: 20270101 }
+    let sum = 0u64
+    for i in 0..2000u64 {
+        let s = bvoxel.Point.new(25480000 + pick(1, i, 20000), pick(2, i, 400000), pick(3, i, 400000))
+        sum = mix(sum, p.sample(s).to_i64().cast_unsigned() ^ p.material(s).to_u64())
+    }
+    assert GENERATOR_VERSION == 1 && sum == 1689077727271209284
+}
+
+test "a dig through a region corner reads back the same from all regions" {
+    provide { std.tasks.PoolTasks } {
+        let planet = Planet { seed: 3, radius_m: 1000.0, relief_m: 10.0 }
+        let t = Terrain.new(planet)
+        // The corner (3, 1, 1) * 1024 samples lies inside of this planet.
+        let c = bvoxel.Point.new(3072, 1024, 1024).scale(256)
+        let d = bvoxel.Dig { from: c.add(bvoxel.Point.new(-2000, -1500, -900)), to: c.add(bvoxel.Point.new(2000, 1700, 1100)), radius: 900 }
+        assert t.dig(d).len() == 8
+        assert t.dig(d).len() == 0
+        for s in d.reach().cells(1) {
+            let old = std.num.clamp(planet.sample(s), -32768, 32767)
+            assert t.sample(s) >= old
+        }
+        assert t.sample(bvoxel.Point.new(3072, 1024, 1024)) > 0
+        // Each region alone survives a round trip through its snapshot.
+        let copy = Terrain.new(planet)
+        for id in t.regions() {
+            let .Some(r) = t.region(id) else { return assert false }
+            let .Some((back, rev)) = bvoxel.Region.decode(r.encode(5)) else { return assert false }
+            assert rev == 5
+            copy.restore(id, back)
+            // A loaded region must not count as edited from wall to wall.
+            assert !copy.edited(bvoxel.Box { lo: id.scale(1024).add(bvoxel.Point.new(400, 400, 400)), hi: id.scale(1024).add(bvoxel.Point.new(600, 600, 600)) })
+        }
+        for s in d.reach().cells(1) { assert copy.sample(s) == t.sample(s) && copy.material(s) == t.material(s) }
+    }
+}

@@ -1,0 +1,133 @@
+/// Driver boundary for single-entry bcompute modules.
+namespace bcompute.gpu
+
+@derive(Copy) priv struct Slot {
+    bytes: u64
+    usage: u64
+    writable: bool
+}
+
+/// The caller owns the bgpu.Scope supplied at creation and binding.
+pub struct Pipeline {
+    priv name: str
+    priv handle: bgpu.ComputePipeline
+    priv layout: bgpu.BindGroupLayout
+    priv slots: Vec<Slot>
+    priv width: u32
+    priv max_groups: u32
+}
+
+@derive(Copy) pub struct Dispatch {
+    priv pipeline: bgpu.ComputePipeline
+    priv group: bgpu.BindGroup
+    priv groups: u32
+}
+
+priv fn invalid(message: str) -> bgpu.Error {
+    bgpu.Error { kind: .Validation, message: message.clone() }
+}
+
+priv fn reflect(m: bnaga.Module, limits: bgpu_types.Limits) -> Vec<Slot> fails { bgpu.Error } {
+    if m.entry_points.len() != 1 || !(m.entry_points[0].stage is .Compute) {
+        fail invalid("expected a single compute entry point")
+    }
+    let size = m.entry_points[0].workgroup_size
+    if size.y != 1 || size.z != 1 || size.x == 0 ||
+       size.x > limits.max_compute_workgroup_size_x || size.x > limits.max_compute_invocations_per_workgroup {
+        fail invalid("unsupported workgroup size")
+    }
+    let slots: Vec<Slot> = []
+    let uniforms = 0u64
+    for g in m.globals {
+        if g.space is .WorkGroup { continue }
+        let (usage, maximum, writable) = match g.space {
+            .Storage { access } => (bgpu_types.BufferUsages.STORAGE, limits.max_storage_buffer_binding_size,
+                                    access & bnaga.ACCESS_STORE != 0)
+            .Uniform => {
+                uniforms += 1
+                (bgpu_types.BufferUsages.UNIFORM, limits.max_uniform_buffer_binding_size, false)
+            }
+            _ => fail invalid("expected a uniform or storage buffer")
+        }
+        let .Some(binding) = g.binding else { fail invalid("unbound buffer") }
+        if binding.group != 0 || binding.binding.to_u64() != slots.len() {
+            fail invalid("buffer slots must be consecutive in group 0")
+        }
+        if g.ty.ix.to_u64() >= m.types.items.len() { fail invalid("unknown buffer type") }
+        let .Array { base: _, size: .Constant(n), stride } = m.types.inner(g.ty) else {
+            fail invalid("expected a constant-sized array")
+        }
+        let bytes = n.to_u64() * stride.to_u64()
+        if bytes == 0 || bytes > maximum {
+            fail invalid("binding ${binding.binding} exceeds buffer limits")
+        }
+        slots.push(Slot { bytes, usage, writable })
+    }
+    if slots.is_empty() || slots.len() - uniforms > limits.max_storage_buffers_per_shader_stage.to_u64() ||
+       uniforms > limits.max_uniform_buffers_per_shader_stage.to_u64() {
+        fail invalid("invalid buffer slot count")
+    }
+    slots
+}
+
+/// Use ByKernel only if every shared slot is written before the first barrier.
+@derive(Copy) pub enum SharedInit { Zero, ByKernel }
+
+pub fn Pipeline.compile(d: bgpu.Device, mut scope: bgpu.Scope, move module: bnaga.Module,
+                        init: SharedInit = .Zero) -> Pipeline
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let limits = d.limits()
+    let slots = reflect(module, limits)?
+    let name = module.entry_points[0].name.clone()
+    let width = module.entry_points[0].workgroup_size.x
+    let validation = d.push_error_scope(.Validation)
+    let shader = d.create_shader_module_from_naga(name, move module)
+    defer d.drop(shader)
+    if validation.pop(d) is .Some(e) { fail e }
+    let errors = d.push_error_scope(.Validation)
+    let handle = scope.keep(d.create_compute_pipeline(label: name.clone(), module: shader,
+        entry_point: name.clone(), zero_initialize_workgroup_memory: init is .Zero))
+    if errors.pop(d) is .Some(e) { fail e }
+    let layout = scope.keep(d.get_bind_group_layout(handle, 0))
+    Pipeline { name, handle, layout, slots, width, max_groups: limits.max_compute_workgroups_per_dimension }
+}
+
+/// 'count' is the logical invocation count. Kernels must guard a partial final group.
+pub fn Pipeline.bind(p: Pipeline, d: bgpu.Device, mut scope: bgpu.Scope, buffers: [bgpu.Buffer],
+                     count: u32) -> Dispatch needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    if count == 0 || (count - 1) / p.width >= p.max_groups { fail invalid("${p.name} exceeds dispatch limits") }
+    if p.slots.len() != buffers.len() { fail invalid("${p.name} expects ${p.slots.len()} buffers") }
+    let entries: Vec<bgpu.BindGroupEntry> = Vec.with_capacity(buffers.len())
+    for i in 0..buffers.len() {
+        let b = buffers[i]
+        let slot = p.slots[i]
+        if b.usage() & slot.usage == 0 || b.size() < slot.bytes {
+            let kind = if slot.usage == bgpu_types.BufferUsages.STORAGE { "storage" } else { "uniform" }
+            fail invalid("${p.name} slot $i needs ${slot.bytes} bytes of $kind data")
+        }
+        for j in 0..i {
+            if b == buffers[j] && (slot.writable || p.slots[j].writable) {
+                fail invalid("${p.name} slots $j and $i alias writable storage")
+            }
+        }
+        entries.push(.{ binding: i.to_u32(), resource: .Buffer(.{ buffer: b, size: .Some(slot.bytes) }) })
+    }
+    let errors = d.push_error_scope(.Validation)
+    let group = scope.keep(d.create_bind_group(label: p.name.clone(), layout: p.layout, entries: entries))
+    if errors.pop(d) is .Some(e) { fail e }
+    Dispatch { pipeline: p.handle, group, groups: 1 + (count - 1) / p.width }
+}
+
+pub fn Dispatch.record(x: Dispatch, mut pass: bgpu.ComputePass) {
+    x.record_groups(mut pass, x.groups)
+}
+
+/// Dispatch a prefix of the workgroups validated at bind time, e.g. a
+/// compact list of occupied tiles. A zero-length prefix records nothing.
+pub fn Dispatch.record_groups(x: Dispatch, mut pass: bgpu.ComputePass, groups: u32) {
+    assert groups <= x.groups
+    if groups == 0 { return }
+    pass.set_pipeline(x.pipeline)
+    pass.set_bind_group(0, x.group)
+    pass.dispatch_workgroups(groups)
+}

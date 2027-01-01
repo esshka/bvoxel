@@ -1,0 +1,63 @@
+/// A fixed piece of the planet with +Y up, where f32 metres are precise.
+namespace bvoxel.physics
+
+pub struct Frame {
+    /// Planet metres of the local origin, then the local axes in planet space.
+    pub origin: [f64; 3]
+    pub x: [f64; 3]
+    pub y: [f64; 3]
+    pub z: [f64; 3]
+}
+
+priv fn unit(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Up is away from the centre of the planet.
+pub fn Frame.at(origin: [f64; 3]) -> Frame requires origin[0] != 0.0 || origin[1] != 0.0 || origin[2] != 0.0 {
+    let y = unit(origin)
+    // The planet axis that is farthest from up.
+    let (a, b, c) = (y[0].abs(), y[1].abs(), y[2].abs())
+    let side: [f64; 3] = if a <= b && a <= c { [1.0, 0.0, 0.0] } else if b <= c { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let z = unit(cross(side, y))
+    Frame { origin, x: cross(y, z), y, z }
+}
+
+pub fn Frame.to_planet(f: Frame, x: f64, y: f64, z: f64) -> [f64; 3] {
+    let out = f.origin
+    for i in 0..3u64 { out[i] += x * f.x[i] + y * f.y[i] + z * f.z[i] }
+    out
+}
+
+pub fn Frame.to_local(f: Frame, p: [f64; 3]) -> [f64; 3] {
+    let d: [f64; 3] = [p[0] - f.origin[0], p[1] - f.origin[1], p[2] - f.origin[2]]
+    [d[0] * f.x[0] + d[1] * f.x[1] + d[2] * f.x[2],
+     d[0] * f.y[0] + d[1] * f.y[1] + d[2] * f.y[2],
+     d[0] * f.z[0] + d[1] * f.z[1] + d[2] * f.z[2]]
+}
+
+/// Local metres of a lattice position. Fractions of a cell are allowed.
+pub fn Frame.cell_to_local(f: Frame, x: f64, y: f64, z: f64) -> bbox3d.Vec3 {
+    let p = f.to_local([0.25 * x, 0.25 * y, 0.25 * z])
+    bbox3d.Vec3.new(p[0].to_f32(), p[1].to_f32(), p[2].to_f32())
+}
+
+priv fn to_quanta(m: f64) -> i64 { (m * 1024.0).round_ties_even().to_i64() }
+
+/// Planet point in quanta, for an edit.
+pub fn Frame.quanta(f: Frame, x: f64, y: f64, z: f64) -> bvoxel.Point {
+    let p = f.to_planet(x, y, z)
+    bvoxel.Point.new(to_quanta(p[0]), to_quanta(p[1]), to_quanta(p[2]))
+}
+
+/// A planet direction in local axes.
+pub fn Frame.turn(f: Frame, v: [f32; 3]) -> [f32; 3] {
+    let d: [f64; 3] = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+    [(d[0] * f.x[0] + d[1] * f.x[1] + d[2] * f.x[2]).to_f32(), (d[0] * f.y[0] + d[1] * f.y[1] + d[2] * f.y[2]).to_f32(),
+     (d[0] * f.z[0] + d[1] * f.z[1] + d[2] * f.z[2]).to_f32()]
+}

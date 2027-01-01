@@ -1,0 +1,55 @@
+namespace mpm
+
+priv struct Weights {
+    base: bcompute.U32
+    t: bcompute.F32
+    w: [bcompute.F32; 3]
+}
+
+priv struct Stencil {
+    x: Weights
+    y: Weights
+    z: Weights
+    first: bcompute.U32
+}
+
+priv fn weights(mut k: bcompute.Kernel, value: bcompute.F32) -> Weights {
+    let half = k.f(0.5)
+    let shifted = k.sub(value, half)
+    let whole = k.floor(shifted)
+    let base = k.index(whole)
+    let one = k.f(1.0)
+    let centre = k.add(whole, one)
+    let t = k.sub(value, centre)
+    let a = k.sub(half, t)
+    let b = k.add(half, t)
+    let aa = k.mul(a, a)
+    let bb = k.mul(b, b)
+    let tt = k.mul(t, t)
+    let three_quarters = k.f(0.75)
+    let left = k.mul(half, aa)
+    let middle = k.sub(three_quarters, tt)
+    let right = k.mul(half, bb)
+    Weights { base, t, w: [left, middle, right] }
+}
+
+priv fn linear_index(mut k: bcompute.Kernel, side: u32, x: bcompute.U32,
+                     y: bcompute.U32, z: bcompute.U32) -> bcompute.U32 {
+    let plane = scaled(mut k, z, side)
+    let row = k.plus(y, plane)
+    let start = scaled(mut k, row, side)
+    k.plus(x, start)
+}
+
+// All positions have already been projected into [1, side-2]. Even an
+// exactly integral coordinate therefore has its complete 3x3x3 support.
+priv fn stencil(mut k: bcompute.Kernel, side: u32, pos: bcompute.Vec3) -> Stencil {
+    let px = k.element(pos, 0)
+    let py = k.element(pos, 1)
+    let pz = k.element(pos, 2)
+    let x = weights(mut k, px)
+    let y = weights(mut k, py)
+    let z = weights(mut k, pz)
+    let first = linear_index(mut k, side, x.base, y.base, z.base)
+    Stencil { x, y, z, first }
+}

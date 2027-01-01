@@ -1,0 +1,50 @@
+namespace bvoxel
+
+priv fn rock() -> Vec<u32> { Vec.filled(512, word(-5000, 7)) }
+
+test "a dig across a region corner gives both sides the same distances" {
+    let d = Dig { from: Point.new(-900, -700, 300), to: Point.new(1100, 800, -500), radius: 700 }
+    let checked = 0u32
+    // The same sample computed from the brick at hand and from a shifted frame.
+    for brick in d.reach().cells(8) {
+        let .Some(v) = d.carve(brick, rock()) else { continue }
+        let shift = Point.new(1024, -2048, 4096)
+        let moved = Dig { from: d.from.add(shift.scale(CELL_QUANTA)), to: d.to.add(shift.scale(CELL_QUANTA)), radius: d.radius }
+        assert moved.carve(brick.add(shift.div_floor(8)), rock()) == .Some(v)
+        checked += 1
+    }
+    assert checked > 8
+}
+
+test "nothing outside the reach changes" {
+    let d = Dig { from: Point.new(0, 0, 0), to: Point.new(3000, 1000, 0), radius: 600 }
+    let reach = d.reach()
+    let near = d.bricks()
+    let checked = 0u32
+    for brick in reach.grow(8).cells(8) {
+        let .Some(v) = d.carve(brick, rock()) else { continue }
+        assert near.contains(brick)
+        checked += 1
+        for i in 0..512u64 {
+            if v[i] == word(-5000, 7) { continue }
+            let p = brick.scale(8).add(Point.new((i % 8).to_i64(), ((i / 8) % 8).to_i64(), (i / 64).to_i64()))
+            assert reach.touches(Box { lo: p, hi: p })
+        }
+    }
+    assert checked > 8
+}
+
+test "digging twice changes nothing and deep inside stays distinct air" {
+    let d = Dig { from: Point.new(900, 900, 900), to: Point.new(900, 900, 900), radius: 2000 }
+    let .Some(once) = d.carve(Point.new(0, 0, 0), rock()) else { return assert false }
+    assert d.carve(Point.new(0, 0, 0), once) is .None
+    let big = Dig { from: Point.new(900, 900, 900), to: Point.new(900, 900, 900), radius: MAX_RADIUS }
+    assert big.carve(Point.new(0, 0, 0), rock()).map({ move v => v.len() }) == .Some(512)
+}
+
+test "a journal record of a dig round trips and bad ones are refused" {
+    let d = Dig { from: Point.new(-6523000123, 7, -9), to: Point.new(1, -2, 6523000123), radius: 640 }
+    assert Dig.decode(d.encode()) == .Some(d)
+    assert Dig.decode(d.encode()[0..51]) is .None
+    assert Dig.decode(Dig { radius: 0, ..d }.encode()) is .None
+}

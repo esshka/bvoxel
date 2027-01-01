@@ -1,0 +1,151 @@
+/// The L0 samples around one fluid domain. Colliders and fluid read the same
+/// copy, so they cannot disagree about the rock.
+namespace bvoxel.physics
+
+/// Cells per side of a collider, 8 m.
+pub const CHUNK: i64 = 32
+
+pub struct Site {
+    priv frame: Frame
+    /// Collider chunks that cover the domain.
+    priv chunks: bvoxel.Box
+    priv box: bvoxel.Box
+    priv values: Vec<i32>
+    priv origin: bbox3d.Pos
+    priv cell_m: f32
+    priv side: u32
+}
+
+/// The fluid domain is placed in the frame by its own origin.
+pub fn Site.open(t: bplanet.Terrain, frame: Frame, water: bphysics.Water) -> Site needs { std.tasks.Tasks } {
+    let size = (water.cell_m * water.side.to_f32()).to_f64()
+    let o = water.origin
+    let lo: [f64; 3] = [std.f64.INFINITY; 3]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    for c in 0..8u32 {
+        let p = frame.to_planet(o.x.to_f64() + size * (c & 1).to_f64(), o.y.to_f64() + size * ((c >> 1) & 1).to_f64(),
+                                o.z.to_f64() + size * (c >> 2).to_f64())
+        for a in 0..3u64 {
+            lo[a] = std.f64.min(lo[a], 4.0 * p[a])
+            hi[a] = std.f64.max(hi[a], 4.0 * p[a])
+        }
+    }
+    let first = bvoxel.Point.new(lo[0].to_i64() - 2, lo[1].to_i64() - 2, lo[2].to_i64() - 2).div_floor(CHUNK)
+    let last = bvoxel.Point.new(hi[0].to_i64() + 2, hi[1].to_i64() + 2, hi[2].to_i64() + 2).div_floor(CHUNK)
+    let all = bvoxel.Box { lo: first.scale(CHUNK), hi: last.add(bvoxel.Point.new(1, 1, 1)).scale(CHUNK) }.grow(2)
+    let s = Site { frame: frame.clone(), chunks: bvoxel.Box { lo: first, hi: last }, box: all, values: [], origin: o, cell_m: water.cell_m, side: water.side }
+    s.values = read(t, all)
+    s
+}
+
+priv fn read(t: bplanet.Terrain, box: bvoxel.Box) -> Vec<i32> needs { std.tasks.Tasks } {
+    let planes: Vec<i64> = []
+    for z in box.lo.z..=box.hi.z { planes.push(z) }
+    let edited = t.edited(box)
+    let parts = std.tasks.par_map_dynamic(planes, 2, { z =>
+        let out: Vec<i32> = []
+        for y in box.lo.y..=box.hi.y {
+            for x in box.lo.x..=box.hi.x {
+                let p = bvoxel.Point.new(x, y, z)
+                out.push(if edited { t.sample(p) } else { t.planet().sample(p) })
+            }
+        }
+        out
+    })
+    let all: Vec<i32> = []
+    for p in parts { all.append_copy(p) }
+    all
+}
+
+priv fn Site.index(s: Site, x: i64, y: i64, z: i64) -> u64 {
+    let nx = s.box.hi.x - s.box.lo.x + 1
+    let ny = s.box.hi.y - s.box.lo.y + 1
+    (x - s.box.lo.x + nx * (y - s.box.lo.y + ny * (z - s.box.lo.z))).to_u64()
+}
+
+priv fn sample_at(s: Site, x: i64, y: i64, z: i64) -> i32 { s.values[s.index(x, y, z)] }
+
+pub fn Site.covers(s: Site, b: bvoxel.Box) -> bool { s.box.touches(b) }
+
+priv fn overlap(a: bvoxel.Box, b: bvoxel.Box) -> bvoxel.Box requires a.touches(b) {
+    bvoxel.Box {
+        lo: bvoxel.Point.new(std.num.max(a.lo.x, b.lo.x), std.num.max(a.lo.y, b.lo.y), std.num.max(a.lo.z, b.lo.z)),
+        hi: bvoxel.Point.new(std.num.min(a.hi.x, b.hi.x), std.num.min(a.hi.y, b.hi.y), std.num.min(a.hi.z, b.hi.z)),
+    }
+}
+
+/// Read changed rock again. Then update the colliders and the fluid field.
+pub fn Site.refresh(mut s: Site, t: bplanet.Terrain, changed: bvoxel.Box) needs { std.tasks.Tasks } {
+    if !s.box.touches(changed) { return }
+    let part = overlap(s.box, changed)
+    let fresh = read(t, part)
+    let i = 0u64
+    for z in part.lo.z..=part.hi.z {
+        for y in part.lo.y..=part.hi.y {
+            for x in part.lo.x..=part.hi.x {
+                s.values[s.index(x, y, z)] = fresh[i]
+                i += 1
+            }
+        }
+    }
+}
+
+/// Signed distance in metres at local metres, trilinear between samples.
+pub fn Site.distance_m(s: Site, x: f64, y: f64, z: f64) -> f64 {
+    let p = s.frame.to_planet(x, y, z)
+    let base: [i64; 3] = [0; 3]
+    let t: [f64; 3] = [0.0; 3]
+    let lo: [i64; 3] = [s.box.lo.x, s.box.lo.y, s.box.lo.z]
+    let hi: [i64; 3] = [s.box.hi.x, s.box.hi.y, s.box.hi.z]
+    for a in 0..3u64 {
+        let g = std.f64.clamp(4.0 * p[a], lo[a].to_f64(), hi[a].to_f64() - 0.000001)
+        base[a] = g.floor().to_i64()
+        t[a] = g - g.floor()
+    }
+    let i = s.index(base[0], base[1], base[2])
+    let dy = (s.box.hi.x - s.box.lo.x + 1).to_u64()
+    let dz = dy * (s.box.hi.y - s.box.lo.y + 1).to_u64()
+    let rows: [f64; 4] = [0.0; 4]
+    for r in 0..4u64 {
+        let at = i + dy * (r % 2) + dz * (r / 2)
+        rows[r] = s.values[at].to_f64() + t[0] * (s.values[at + 1] - s.values[at]).to_f64()
+    }
+    let near = rows[0] + t[1] * (rows[1] - rows[0])
+    let far = rows[2] + t[1] * (rows[3] - rows[2])
+    (near + t[2] * (far - near)) / 1024.0
+}
+
+/// In cells of the fluid grid.
+impl mpm.Rock for Site {
+    fn distance(s: Site, x: f32, y: f32, z: f32) -> f32 {
+        let c = s.cell_m.to_f64()
+        (s.distance_m(s.origin.x.to_f64() + c * x.to_f64(), s.origin.y.to_f64() + c * y.to_f64(),
+                      s.origin.z.to_f64() + c * z.to_f64()) / c).to_f32()
+    }
+}
+
+/// The contact field for a solver, ready for later updates.
+pub fn Site.field(s: Site, liquid: bphysics.Liquid) -> mpm.Field needs { std.tasks.Tasks } fails { mpm.Invalid } {
+    mpm.Field.live(liquid.plan(), s)?
+}
+
+/// Bring the field up to date after refresh. Pass the result to
+/// System.patch_terrain before the next tick.
+pub fn Site.update_field(s: Site, mut f: mpm.Field, changed: bvoxel.Box) -> Vec<mpm.FieldBrick>
+    needs { std.tasks.Tasks } fails { mpm.Invalid } {
+    let lo: [f32; 3] = [std.f32.INFINITY; 3]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY; 3]
+    let b = changed.grow(1)
+    for c in 0..8u32 {
+        let x = if c & 1 == 0 { b.lo.x } else { b.hi.x }
+        let y = if c & 2 == 0 { b.lo.y } else { b.hi.y }
+        let z = if c & 4 == 0 { b.lo.z } else { b.hi.z }
+        let p = s.frame.cell_to_local(x.to_f64(), y.to_f64(), z.to_f64())
+        let g: [f32; 3] = [(p.x - s.origin.x) / s.cell_m, (p.y - s.origin.y) / s.cell_m, (p.z - s.origin.z) / s.cell_m]
+        for a in 0..3u64 {
+            lo[a] = std.f32.min(lo[a], g[a])
+            hi[a] = std.f32.max(hi[a], g[a])
+        }
+    }
+    f.update(lo, hi, s)?
+}

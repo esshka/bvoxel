@@ -1,0 +1,98 @@
+/// The authoritative rock: the generator, and the bricks which edits replaced.
+namespace bplanet
+
+pub struct Terrain {
+    priv planet: Planet
+    priv regions: Map<bvoxel.Point, bvoxel.Region>
+    /// Limits of all edits in a region, in L0 samples.
+    priv edits: Map<bvoxel.Point, bvoxel.Box>
+}
+
+priv const REGION: i64 = 1024
+
+pub fn Terrain.new(planet: Planet) -> Terrain requires planet.valid() {
+    Terrain { planet, regions: Map.new(), edits: Map.new() }
+}
+
+pub fn Terrain.planet(t: Terrain) -> Planet { t.planet }
+pub fn Terrain.regions(t: Terrain) -> [bvoxel.Point] from { t } { t.regions.keys_view() }
+pub fn Terrain.region(t: Terrain, id: bvoxel.Point) -> Option<view bvoxel.Region> { t.regions.get_view(id) }
+
+/// Whole region from a snapshot.
+pub fn Terrain.restore(mut t: Terrain, id: bvoxel.Point, move r: bvoxel.Region) {
+    let .Some(b) = r.limits() else { return }
+    let lo = id.scale(REGION).add(b.lo.scale(8))
+    let hi = id.scale(REGION).add(b.hi.scale(8)).add(bvoxel.Point.new(7, 7, 7))
+    t.edits.insert(id, bvoxel.Box { lo, hi })
+    t.regions.insert(id, r)
+}
+
+/// False only if no sample in the box was ever edited.
+pub fn Terrain.edited(t: Terrain, box: bvoxel.Box) -> bool {
+    for id in t.edits.keys_view() {
+        if t.edits.get_view(id) is .Some(b) { if b.touches(box) { return true } }
+    }
+    false
+}
+
+priv fn Terrain.stored(t: Terrain, s: bvoxel.Point) -> Option<u32> {
+    if t.regions.is_empty() { return .None }
+    let at = bvoxel.locate(s)
+    let .Some(r) = t.regions.get_view(at.region_id) else { return .None }
+    r.read(at.brick, at.sample)
+}
+
+/// Signed distance at an L0 lattice point, in quanta. Coarse levels read the
+/// same points, so they meet the fine ones exactly.
+pub fn Terrain.sample(t: Terrain, s: bvoxel.Point) -> i32 {
+    if t.stored(s) is .Some(w) { return bvoxel.distance_q(w) }
+    t.planet.sample(s)
+}
+
+/// See Planet.material for slack_m.
+pub fn Terrain.material(t: Terrain, s: bvoxel.Point, slack_m: f64 = 0.0) -> u16 {
+    if t.stored(s) is .Some(w) { return bvoxel.material(w) }
+    t.planet.material(s, slack_m)
+}
+
+/// The 512 words of a brick, from edits or from the generator.
+pub fn Terrain.brick(t: Terrain, brick: bvoxel.Point) -> Vec<u32> {
+    let first = brick.scale(8)
+    let at = bvoxel.locate(first)
+    if t.regions.get_view(at.region_id) is .Some(r) {
+        if r.brick(at.brick) is .Some(v) { return if v.len() == 1 { Vec.filled(512, v[0]) } else { v.to_vec() } }
+    }
+    let out: Vec<u32> = Vec.with_capacity(512)
+    for s in (bvoxel.Box { lo: first, hi: first.add(bvoxel.Point.new(7, 7, 7)) }).cells(1) {
+        let q = std.num.clamp(t.planet.sample(s), -32768, 32767)
+        out.push(bvoxel.word(q, if q < 0 { t.planet.material(s) } else { 0u16 }))
+    }
+    out
+}
+
+/// Limits of the surface test for one cube of the view.
+pub fn Terrain.has_surface(t: Terrain, n: bvoxel.Node) -> bool {
+    let box = n.samples()
+    t.planet.bounds(box).surface() || t.edited(box)
+}
+
+/// Apply one dig to all regions it crosses. Returns the regions it changed.
+pub fn Terrain.dig(mut t: Terrain, d: bvoxel.Dig) -> Vec<bvoxel.Point> needs { std.tasks.Tasks } requires d.valid() {
+    let bricks = d.bricks()
+    let old: view Terrain = t
+    let results = std.tasks.par_map_dynamic(bricks, 4, { b => d.carve(b, old.brick(b)) })
+    let touched: Vec<bvoxel.Point> = []
+    for i in 0..bricks.len() {
+        if results[i] is .Some(words) {
+            let first = bricks[i].scale(8)
+            let at = bvoxel.locate(first)
+            let slot = t.regions.ensure(at.region_id, bvoxel.Region.new())
+            t.regions.with_value_mut(slot) { mut r => r.put(at.brick, words) }
+            let box = bvoxel.Box { lo: first, hi: first.add(bvoxel.Point.new(7, 7, 7)) }
+            let all = if t.edits.lookup(at.region_id) is .Some(b) { b.join(box) } else { box }
+            t.edits.insert(at.region_id, all)
+            if !touched.contains(at.region_id) { touched.push(at.region_id) }
+        }
+    }
+    touched
+}

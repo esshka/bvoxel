@@ -1,0 +1,124 @@
+namespace bvoxel
+
+// A lumpy ball with a thin tunnel, in quanta. Coordinates in finest cells.
+priv fn lump(x: i64, y: i64, z: i64) -> i32 {
+    let (fx, fy, fz) = (x.to_f64() - 31.3, y.to_f64() - 30.1, z.to_f64() - 32.7)
+    let r = (fx * fx + fy * fy + fz * fz).sqrt()
+    let ball = r - 21.0 - 1.5 * (((x * 7 + y * 3) % 5).to_f64() / 5.0) - 0.9 * ((z * 5 % 7).to_f64() / 7.0)
+    let bore = 2.3 - (fy * fy + fz * fz).sqrt()
+    (std.f64.max(ball, bore) * 256.0).round_ties_even().to_i32()
+}
+
+// Directed edges of a closed surface cancel once equal positions are merged.
+priv fn open_edges(parts: [Mesh], origins: [Point], scales: [i64]) -> u64 {
+    let ids: Map<Point, i64> = Map.new()
+    let sums: Map<Point, i64> = Map.new()
+    for m in 0..parts.len() {
+        let own: Vec<i64> = []
+        for v in parts[m].vertices {
+            let local = Point.new(v.at[0].to_i64(), v.at[1].to_i64(), v.at[2].to_i64())
+            let p = origins[m].scale(UNIT.to_i64()).add(local.scale(scales[m]))
+            if !ids.contains(p) { ids.insert(p, ids.len().to_i64()) }
+            own.push(ids.lookup(p).unwrap_or(-1))
+        }
+        for t in 0..parts[m].indices.len() / 3 {
+            for e in 0..3u64 {
+                let a = own[parts[m].indices[3 * t + e].to_u64()]
+                let b = own[parts[m].indices[3 * t + (e + 1) % 3].to_u64()]
+                if a == b { continue }
+                let key = if a < b { Point.new(a, b, 0) } else { Point.new(b, a, 0) }
+                let sign = if a < b { 1i64 } else { -1i64 }
+                sums.insert(key, sums.lookup(key).unwrap_or(0) + sign)
+            }
+        }
+    }
+    let open = 0u64
+    sums.for_each { _k, v => if v != 0 { open += 1 } }
+    open
+}
+
+priv fn part(o: Point, scale: i64, seams: u8) -> Mesh {
+    mesh(8, seams, { x, y, z =>
+        lump(o.x + x.to_i64() * scale / 2, o.y + y.to_i64() * scale / 2, o.z + z.to_i64() * scale / 2)
+    }) { _x, _y, _z => 3 }
+}
+
+priv fn cells(v: Vertex, axis: u64) -> f64 { v.at[axis].to_f64() / 1024.0 }
+
+priv fn volume(m: Mesh) -> f64 {
+    let sum = 0.0f64
+    for t in 0..m.indices.len() / 3 {
+        let a = m.vertices[m.indices[3 * t].to_u64()]
+        let b = m.vertices[m.indices[3 * t + 1].to_u64()]
+        let c = m.vertices[m.indices[3 * t + 2].to_u64()]
+        sum += cells(a, 0) * (cells(b, 1) * cells(c, 2) - cells(b, 2) * cells(c, 1))
+        sum += cells(a, 1) * (cells(b, 2) * cells(c, 0) - cells(b, 0) * cells(c, 2))
+        sum += cells(a, 2) * (cells(b, 0) * cells(c, 1) - cells(b, 1) * cells(c, 0))
+    }
+    sum / 6.0
+}
+
+test "one level is closed and faces the air" {
+    let m = mesh(64, 0, { x, y, z => lump((x / 2).to_i64(), (y / 2).to_i64(), (z / 2).to_i64()) }) { _x, _y, _z => 3 }
+    assert m.indices.len() > 30000
+    // Positive only if triangles turn left seen from the air.
+    let v = volume(m)
+    assert v > 30000.0 && v < 50000.0
+    assert open_edges([m], [Point.new(0, 0, 0)], [1]) == 0
+}
+
+priv struct Part { mesh: Mesh, origin: Point, scale: i64 }
+
+priv fn coarse_origin(i: u32) -> Point { Point.new((i % 4).to_i64(), (i / 4 % 4).to_i64(), (i / 16).to_i64()).scale(16) }
+
+// Coarse block i is fine if its octant has a bit in the mix.
+priv fn is_fine(mix: u32, i: u32) -> bool { (mix >> (i % 4 / 2 + 2 * (i / 4 % 4 / 2) + 4 * (i / 32))) & 1 == 1 }
+
+priv fn finer_faces(mix: u32, i: u32) -> u8 {
+    let seams = 0u32
+    for f in 0..6u32 {
+        let stride = [1u32, 4, 16][(f / 2).to_u64()]
+        let c = i / stride % 4
+        if (if f % 2 == 1 { c == 3 } else { c == 0 }) { continue }
+        if is_fine(mix, if f % 2 == 1 { i + stride } else { i - stride }) { seams |= 1u32 << f }
+    }
+    seams.to_u8()
+}
+
+priv fn closed(mix: u32, fine: [Part]) -> bool {
+    let parts: Vec<Mesh> = []
+    let origins: Vec<Point> = []
+    let scales: Vec<i64> = []
+    for i in 0..64u32 {
+        if is_fine(mix, i) {
+            for k in 0..8u64 {
+                let piece = fine[i.to_u64() * 8 + k]
+                if piece.mesh.indices.is_empty() { continue }
+                parts.push(piece.mesh.clone())
+                origins.push(piece.origin)
+                scales.push(piece.scale)
+            }
+        } else {
+            parts.push(part(coarse_origin(i), 2, finer_faces(mix, i)))
+            origins.push(coarse_origin(i))
+            scales.push(2)
+        }
+    }
+    open_edges(parts, origins, scales) == 0
+}
+
+// The 256 mixes of fine and coarse octants have all seam faces, edges and
+// corners between them.
+test "seams close every mix of two levels" {
+    provide { std.tasks.PoolTasks } {
+        let places: Vec<u32> = []
+        for i in 0..512u32 { places.push(i) }
+        let fine = std.tasks.par_map(places, { i =>
+            let k = i % 8
+            let o = coarse_origin(i / 8).add(Point.new((k & 1).to_i64(), ((k >> 1) & 1).to_i64(), (k >> 2).to_i64()).scale(8))
+            Part { mesh: part(o, 1, 0), origin: o, scale: 1 }
+        })
+        let good = std.tasks.par_map_dynamic(places[0..256], 4, { mix => closed(mix, fine) })
+        for ok in good { assert ok }
+    }
+}

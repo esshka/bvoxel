@@ -1,0 +1,100 @@
+/// Removal of rock. The arithmetic here is part of the world format: bump
+/// EDIT_VERSION with any change, or saved journals replay differently.
+namespace bvoxel
+
+pub const EDIT_VERSION: u32 = 1
+pub const QUANTA: i64 = 1024
+pub const CELL_QUANTA: i64 = 256
+/// How deep into the rock an edit corrects distances. Wide enough for the
+/// gradient at L0 and for the contact band of the fluid.
+pub const BAND: i64 = 1024
+pub const MAX_RADIUS: u32 = 32768
+
+/// One move of a drill, a capsule. Coordinates in quanta from the planet
+/// centre, 1024 per metre and 256 per cell.
+@derive(Copy, Eq, Show) pub struct Dig {
+    pub from: Point
+    pub to: Point
+    pub radius: u32
+}
+
+/// The samples which the dig can change.
+pub fn Dig.reach(d: Dig) -> Box {
+    let by = d.radius.to_i64() + BAND
+    let q = Box { lo: d.from, hi: d.from }.join(Box { lo: d.to, hi: d.to }).grow(by)
+    Box { lo: q.lo.div_floor(CELL_QUANTA), hi: q.hi.div_floor(CELL_QUANTA).add(Point.new(1, 1, 1)) }
+}
+
+priv fn span(d: Dig, p: Point) -> f64 {
+    let along = d.to.add(d.from.scale(-1))
+    let (ax, ay, az) = (along.x.to_f64(), along.y.to_f64(), along.z.to_f64())
+    let q = p.add(d.from.scale(-1))
+    let (x, y, z) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64())
+    let length2 = ax * ax + ay * ay + az * az
+    let t = if length2 > 0.0 { std.f64.clamp((x * ax + y * ay + z * az) / length2, 0.0, 1.0) } else { 0.0f64 }
+    let (dx, dy, dz) = (x - t * ax, y - t * ay, z - t * az)
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Bricks near enough to change. Not all of them do.
+pub fn Dig.bricks(d: Dig) -> Vec<Point> {
+    let size = 8 * CELL_QUANTA
+    let limit = (d.radius.to_i64() + BAND + size).to_f64()
+    d.reach().cells(8).filter { b => span(d, b.scale(size).add(Point.new(size / 2, size / 2, size / 2))) < limit }
+}
+
+/// CSG difference max(old, radius - distance) on the 512 samples of a brick.
+/// Returns .None if nothing changes, and one word if the whole brick is air.
+pub fn Dig.carve(d: Dig, brick: Point, base: [u32]) -> Option<Vec<u32>> requires base.len() == 512 {
+    let first = brick.scale(8 * CELL_QUANTA)
+    let v = base.to_vec()
+    let changed = false
+    let air = true
+    for i in 0..512u64 {
+        let p = first.add(Point.new((i % 8).to_i64(), ((i / 8) % 8).to_i64(), (i / 64).to_i64()).scale(CELL_QUANTA))
+        let depth = d.radius.to_f64() - span(d, p)
+        if depth > -BAND.to_f64() {
+            let q = std.f64.min(depth, 32767.0).round_ties_even().to_i32()
+            if q > distance_q(v[i]) {
+                v[i] = word(q, if q >= 0 { 0u16 } else { material(v[i]) })
+                changed = true
+            }
+        }
+        if v[i] != AIR { air = false }
+    }
+    if !changed { return .None }
+    if air { return .Some([AIR]) }
+    .Some(v)
+}
+
+pub const DIG_BYTES: u64 = 52
+
+pub fn Dig.encode(d: Dig) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(DIG_BYTES)
+    for p in [d.from, d.to] {
+        for x in [p.x, p.y, p.z] { b.push_u64_le(x.cast_unsigned()) }
+    }
+    b.push_u32_le(d.radius)
+    b.into_vec()
+}
+
+pub fn Dig.decode(data: [u8]) -> Option<Dig> {
+    if data.len() != DIG_BYTES { return .None }
+    let b = std.bytes.Reader.new(data)
+    let c: [i64; 6] = [0; 6]
+    for i in 0..6u64 {
+        let .Some(x) = b.i64_le() else { return .None }
+        c[i] = x
+    }
+    let .Some(radius) = b.u32_le() else { return .None }
+    let d = Dig { from: Point.new(c[0], c[1], c[2]), to: Point.new(c[3], c[4], c[5]), radius }
+    if d.valid() { .Some(d) } else { .None }
+}
+
+/// 2^34 quanta is the edge of the largest planet cube.
+pub fn Dig.valid(d: Dig) -> bool {
+    for p in [d.from, d.to] {
+        for x in [p.x, p.y, p.z] { if x < -17179869184 || x > 17179869184 { return false } }
+    }
+    d.radius > 0 && d.radius <= MAX_RADIUS
+}

@@ -1,0 +1,81 @@
+namespace mpm
+
+/// Signed distance to static rock with the contract of Field.bake. A trait
+/// over shared data and not a closure, because baking runs in parallel.
+pub trait Rock { fn distance(r: Self, x: f32, y: f32, z: f32) -> f32 }
+
+/// Which samples of a field changed. One per 8^3 brick.
+@derive(Copy) pub struct FieldBrick {
+    pub first: u32
+    pub count: u32
+}
+
+/// A field that can change while a solver holds it. Every brick owns its slot
+/// from the start, so an update rewrites samples and never the page table.
+/// Costs 32 MiB at side 128. Distances are divided by the local slope, so an
+/// approximate one is good enough near the surface.
+pub fn Field.live<R: Rock + std.Shareable>(p: Plan, rock: R) -> Field needs { std.tasks.Tasks } fails { Invalid } {
+    let dim = brick_side(p.opt.side)
+    let bricks = dim * dim * dim
+    let table: Vec<u32> = []
+    for i in 0..bricks { table.push((i + 1) * SAMPLES) }
+    let f = Field { side: p.opt.side, reach: band(p), table, samples: Vec.filled((4 * SAMPLES * (bricks + 1)).to_u64(), 0.0f32) }
+    let last = (p.opt.side - 1).to_f32()
+    let _ = f.update([0.0, 0.0, 0.0], [last, last, last], rock)?
+    f
+}
+
+/// Sample again all bricks which touch the box, given in cells. Returns what
+/// to hand to Solver.patch_field. On failure the field must be discarded.
+pub fn Field.update<R: Rock + std.Shareable>(mut f: Field, lo: [f32; 3], hi: [f32; 3], rock: R) -> Vec<FieldBrick>
+    needs { std.tasks.Tasks } fails { Invalid } {
+    let dim = brick_side(f.side)
+    if f.table.len() != (dim * dim * dim).to_u64() || f.sample_count() != SAMPLES * (dim * dim * dim + 1) {
+        fail Invalid { message: "only a live field can change" }
+    }
+    let first: [u32; 3] = [0; 3]
+    let end: [u32; 3] = [0; 3]
+    for a in 0..3u64 {
+        // One cell more on both sides for the gradient.
+        if !(hi[a] >= lo[a]) || hi[a] < -1.0 || lo[a] > f.side.to_f32() { return [] }
+        first[a] = std.f32.max(lo[a] - 1.0, 0.0).to_u32() / BRICK
+        end[a] = std.num.min(std.f32.max(hi[a] + 1.0, 0.0).to_u32() / BRICK + 1, dim)
+    }
+    let bricks: Vec<[u32; 3]> = []
+    for z in first[2]..end[2] {
+        for y in first[1]..end[1] {
+            for x in first[0]..end[0] { bricks.push([x, y, z]) }
+        }
+    }
+    let baked = std.tasks.par_map_dynamic(bricks, 4, { b => bake_brick(b, rock) })
+    let out: Vec<FieldBrick> = []
+    for i in 0..bricks.len() {
+        let b = bricks[i]
+        let at = f.table[(b[0] + dim * (b[1] + dim * b[2])).to_u64()]
+        for x in baked[i] { if !x.is_finite() { fail Invalid { message: "non-finite SDF sample" } } }
+        f.samples.items.copy_from_slice(4 * at.to_u64(), baked[i], 0, baked[i].len())
+        out.push(FieldBrick { first: at, count: SAMPLES })
+    }
+    out
+}
+
+priv fn bake_brick<R: Rock + std.Shareable>(b: [u32; 3], rock: R) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity((4 * SAMPLES).to_u64())
+    for i in 0..SAMPLES {
+        let x = (b[0] * BRICK + i % BRICK).to_f32()
+        let y = (b[1] * BRICK + i / BRICK % BRICK).to_f32()
+        let z = (b[2] * BRICK + i / (BRICK * BRICK)).to_f32()
+        let d = rock.distance(x, y, z)
+        let dx = rock.distance(x + 0.5, y, z) - rock.distance(x - 0.5, y, z)
+        let dy = rock.distance(x, y + 0.5, z) - rock.distance(x, y - 0.5, z)
+        let dz = rock.distance(x, y, z + 0.5) - rock.distance(x, y, z - 0.5)
+        let norm = (dx * dx + dy * dy + dz * dz).sqrt()
+        let unit = if norm > 0.000001 { 1.0 / norm } else { 0.0f32 }
+        out.push(dx * unit)
+        out.push(dy * unit)
+        out.push(dz * unit)
+        // Limited, so a flat spot between two walls does not become far rock.
+        out.push(d / std.f32.clamp(norm, 0.5, 4.0))
+    }
+    out
+}

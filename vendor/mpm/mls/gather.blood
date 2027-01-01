@@ -1,0 +1,81 @@
+namespace mpm
+
+@derive(Copy) priv struct Motion {
+    velocity: bcompute.Vec3
+    affine: bcompute.Mat3
+}
+
+@derive(Copy) priv struct Average {
+    value: bcompute.Vec3
+    moment: bcompute.Vec3
+}
+
+@derive(Copy) priv struct Plane {
+    value: bcompute.Vec3
+    x: bcompute.Vec3
+    y: bcompute.Vec3
+}
+
+// Contract along X, then Y, then Z. Work in coordinates about the central
+// node so a first moment costs one subtraction of already weighted vectors.
+priv fn average(mut k: bcompute.Kernel, axis: Weights,
+                a: bcompute.Vec3, b: bcompute.Vec3, c: bcompute.Vec3) -> Average {
+    let left = k.scale3(a, axis.w[0])
+    let right = k.scale3(c, axis.w[2])
+    let edges = k.add3(left, right)
+    let value = k.madd3(edges, b, axis.w[1])
+    let moment = k.sub3(right, left)
+    Average { value, moment }
+}
+
+priv fn interpolate(mut k: bcompute.Kernel, axis: Weights,
+                    a: bcompute.Vec3, b: bcompute.Vec3, c: bcompute.Vec3) -> bcompute.Vec3 {
+    let left = k.scale3(a, axis.w[0])
+    let sum = k.madd3(left, b, axis.w[1])
+    k.madd3(sum, c, axis.w[2])
+}
+
+priv fn line(mut k: bcompute.Kernel, grid: bcompute.Read4, s: Stencil, start: u32) -> Average {
+    let a = offset(mut k, s.first, start)
+    let b = offset(mut k, s.first, start + 1)
+    let c = offset(mut k, s.first, start + 2)
+    let u = k.load4(grid, a)
+    let v = k.load4(grid, b)
+    let w = k.load4(grid, c)
+    let l = k.xyz(u)
+    let m = k.xyz(v)
+    let r = k.xyz(w)
+    average(mut k, s.x, l, m, r)
+}
+
+priv fn plane(mut k: bcompute.Kernel, grid: bcompute.Read4, s: Stencil, n: u32, z: u32) -> Plane {
+    let start = n * n * z
+    let a = line(mut k, grid, s, start)
+    let b = line(mut k, grid, s, start + n)
+    let c = line(mut k, grid, s, start + 2 * n)
+    let y = average(mut k, s.y, a.value, b.value, c.value)
+    let x = interpolate(mut k, s.y, a.moment, b.moment, c.moment)
+    Plane { value: y.value, x, y: y.moment }
+}
+
+// Shift the origin to the particle and apply D^-1 = 4 I.
+priv fn column(mut k: bcompute.Kernel, moment: bcompute.Vec3, v: bcompute.Vec3,
+               axis: Weights) -> bcompute.Vec3 {
+    let shift = k.scale3(v, axis.t)
+    let relative = k.sub3(moment, shift)
+    let four = k.f(4.0)
+    k.scale3(relative, four)
+}
+
+priv fn gather(mut k: bcompute.Kernel, grid: bcompute.Read4, s: Stencil, n: u32) -> Motion {
+    let a = plane(mut k, grid, s, n, 0)
+    let b = plane(mut k, grid, s, n, 1)
+    let c = plane(mut k, grid, s, n, 2)
+    let z = average(mut k, s.z, a.value, b.value, c.value)
+    let mx = interpolate(mut k, s.z, a.x, b.x, c.x)
+    let my = interpolate(mut k, s.z, a.y, b.y, c.y)
+    let x = column(mut k, mx, z.value, s.x)
+    let y = column(mut k, my, z.value, s.y)
+    let dz = column(mut k, z.moment, z.value, s.z)
+    Motion { velocity: z.value, affine: bcompute.Mat3 { x, y, z: dz } }
+}

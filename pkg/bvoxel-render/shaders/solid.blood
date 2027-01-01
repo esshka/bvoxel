@@ -1,0 +1,257 @@
+namespace bvoxel.render
+
+// Linear albedo and gloss by material id.
+priv const PALETTE: [[f32; 4]; 7] = [
+    [0.27, 0.25, 0.23, 0.0],
+    [0.085, 0.135, 0.04, 0.0],
+    [0.24, 0.145, 0.075, 0.0],
+    [0.28, 0.265, 0.245, 0.04],
+    [0.085, 0.085, 0.10, 0.06],
+    [0.50, 0.155, 0.055, 0.35],
+    [0.78, 0.84, 0.90, 0.25],
+]
+// Wavelength in metres and strength. Each octave shows only while its waves are larger than
+// a pixel and not much larger than the picture.
+priv const OCTAVES: [[f32; 2]; 6] = [[0.17, 0.20], [1.3, 0.20], [17.0, 0.30], [1900.0, 0.26], [90000.0, 0.34], [700000.0, 0.26]]
+
+@derive(Copy, Eq) priv enum Side { Outside, Inside }
+
+priv fn palette(mut k: bcompute.Kernel, material: bcompute.F32) -> bcompute.Vec4 {
+    let color = rgb(mut k, [PALETTE[0][0], PALETTE[0][1], PALETTE[0][2]])
+    let gloss = k.f(PALETTE[0][3])
+    for i in 1..PALETTE.len() {
+        let threshold = k.f(i.to_f32() - 0.5)
+        let reached = k.greater(material, threshold)
+        let next = rgb(mut k, [PALETTE[i][0], PALETTE[i][1], PALETTE[i][2]])
+        let shine = k.f(PALETTE[i][3])
+        color = k.choose3(reached, next, color)
+        gloss = k.choose(reached, shine, gloss)
+    }
+    k.vec4(color, gloss)
+}
+
+// The palette is read per vertex: an interpolated id would cross the materials between two ids.
+priv fn terrain_vertex() -> bnaga.Module {
+    let k = bcompute.Kernel.vertex("terrain")
+    let view_ = k.uniform4("view", UNIFORMS)
+    let place = k.attribute4(0)
+    let normal = k.attribute4(1)
+    let world = k.xyz(place)
+    let material = k.w(place)
+    let paint = palette(mut k, material)
+    let clip = project(mut k, view_, world)
+    let z = k.w(clip)
+    let position = k.vec4(world, z)
+    let n = k.xyz(normal)
+    let grain = k.f(1.0)
+    let facing = k.vec4(n, grain)
+    k.finish_vertex(clip, [position, facing, paint])
+}
+
+priv fn box_vertex() -> bnaga.Module {
+    let k = bcompute.Kernel.vertex("box")
+    let view_ = k.uniform4("view", UNIFORMS)
+    let place = k.attribute4(0)
+    let normal = k.attribute4(1)
+    let paint = k.attribute4(2)
+    let world = k.xyz(place)
+    let clip = project(mut k, view_, world)
+    let z = k.w(clip)
+    let position = k.vec4(world, z)
+    k.finish_vertex(clip, [position, normal, paint])
+}
+
+priv fn hash(mut k: bcompute.Kernel, cell: [bcompute.F32; 3]) -> bcompute.F32 {
+    let a = gain(mut k, cell[0], 0.1031)
+    let b = gain(mut k, cell[1], 0.1030)
+    let c = gain(mut k, cell[2], 0.0973)
+    let x = k.fract(a)
+    let y = k.fract(b)
+    let z = k.fract(c)
+    let p = k.vec3(x, y, z)
+    let turned = k.yzx(p)
+    let offset = rgb(mut k, [33.33, 33.33, 33.33])
+    let q = k.add3(turned, offset)
+    let d = k.dot(p, q)
+    let px = k.add(x, d)
+    let py = k.add(y, d)
+    let pz = k.add(z, d)
+    let sum = k.add(px, py)
+    let mixed = k.mul(sum, pz)
+    k.fract(mixed)
+}
+
+priv fn lerp(mut k: bcompute.Kernel, a: bcompute.F32, b: bcompute.F32, t: bcompute.F32) -> bcompute.F32 {
+    let d = k.sub(b, a)
+    let s = k.mul(d, t)
+    k.add(a, s)
+}
+
+priv fn value_noise(mut k: bcompute.Kernel, p: bcompute.Vec3) -> bcompute.F32 {
+    let low: Vec<bcompute.F32> = []
+    let high: Vec<bcompute.F32> = []
+    let blend: Vec<bcompute.F32> = []
+    for axis in 0..3 {
+        let x = k.element(p, axis.to_u32())
+        let cell = k.floor(x)
+        let t = k.sub(x, cell)
+        let tt = k.mul(t, t)
+        let twice = gain(mut k, t, -2.0)
+        let rest = bias(mut k, twice, 3.0)
+        low.push(cell)
+        high.push(bias(mut k, cell, 1.0))
+        blend.push(k.mul(tt, rest))
+    }
+    let values: Vec<bcompute.F32> = []
+    for corner in 0..8u64 {
+        let x = if corner % 2 == 0 { low[0] } else { high[0] }
+        let y = if corner / 2 % 2 == 0 { low[1] } else { high[1] }
+        let z = if corner / 4 == 0 { low[2] } else { high[2] }
+        values.push(hash(mut k, [x, y, z]))
+    }
+    for axis in 0..3 {
+        let halved: Vec<bcompute.F32> = []
+        for i in 0..(values.len() / 2) {
+            halved.push(lerp(mut k, values[2 * i], values[2 * i + 1], blend[axis]))
+        }
+        values = halved
+    }
+    values[0]
+}
+
+// Brightness factor around 1.
+priv fn variation(mut k: bcompute.Kernel, view_: bcompute.Read4, world: bcompute.Vec3, z: bcompute.F32) -> bcompute.F32 {
+    let angle = setting(mut k, view_, CENTRE, 3)
+    let footprint = k.mul(z, angle)
+    let sum = k.f(1.0)
+    for octave in OCTAVES {
+        let scale = k.f(1.0 / octave[0])
+        let p = k.scale3(world, scale)
+        let noise = value_noise(mut k, p)
+        let signed = bias(mut k, noise, -0.5)
+        let cells = k.mul(footprint, scale)
+        let blur = gain(mut k, cells, -2.5)
+        let sharp = bias(mut k, blur, 1.25)
+        let visible = saturate(mut k, sharp)
+        let extent = gain(mut k, cells, 1000.0)
+        let varying = saturate(mut k, extent)
+        let shown = k.mul(visible, varying)
+        let strength = gain(mut k, shown, octave[1] * 1.6)
+        let term = k.mul(signed, strength)
+        sum = k.add(sum, term)
+    }
+    k.clamp(sum, 0.35, 1.7)
+}
+
+priv struct Surface {
+    delta: bcompute.Vec3
+    normal: bcompute.Vec3
+    up: bcompute.Vec3
+    albedo: bcompute.Vec3
+    gloss: bcompute.F32
+}
+
+priv fn outside(mut k: bcompute.Kernel, view_: bcompute.Read4, s: Surface) -> bcompute.Vec3 {
+    let sun = row3(mut k, view_, SUN)
+    let day = daylight(mut k, view_, s.up)
+    let steep = k.dot(s.normal, s.up)
+    let slope = gain(mut k, steep, 1.6)
+    let flat_ = bias(mut k, slope, -0.25)
+    let level = saturate(mut k, flat_)
+    let worn = rgb(mut k, [0.80, 0.73, 0.68])
+    let eroded = k.mul3(s.albedo, worn)
+    let albedo = mix(mut k, eroded, s.albedo, level)
+    let half = gain(mut k, steep, 0.5)
+    let open = bias(mut k, half, 0.5)
+    let squared = k.mul(open, open)
+    let bounce = rgb(mut k, [0.085, 0.075, 0.07])
+    let blue = rgb(mut k, [0.36, 0.46, 0.62])
+    let ambient = mix(mut k, bounce, blue, squared)
+    let cosine = k.dot(s.normal, sun)
+    let diffuse = saturate(mut k, cosine)
+    let key = rgb(mut k, [2.5, 2.25, 1.9])
+    let light = k.madd3(ambient, key, diffuse)
+    let lit = k.mul3(albedo, light)
+    let dir = unit(mut k, s.delta)
+    let middle = k.sub3(sun, dir)
+    let h = unit(mut k, middle)
+    let glance = k.dot(s.normal, h)
+    let narrow = lobe(mut k, glance, 60.0)
+    let facing = k.mul(narrow, diffuse)
+    let shine = k.mul(facing, s.gloss)
+    let highlight = k.madd3(lit, key, shine)
+    k.scale3(highlight, day)
+}
+
+// From orbit the air shows as a blue rim at grazing angles.
+priv fn rimmed(mut k: bcompute.Kernel, view_: bcompute.Read4, s: Surface, color: bcompute.Vec3) -> bcompute.Vec3 {
+    let dir = unit(mut k, s.delta)
+    let cosine = k.dot(dir, s.up)
+    let grazing = bias(mut k, cosine, 1.0)
+    let edge = saturate(mut k, grazing)
+    let squared = k.mul(edge, edge)
+    let cubed = k.mul(squared, edge)
+    let thick = bias(mut k, cubed, 0.03)
+    let space = setting(mut k, view_, SUN, 3)
+    let amount = k.mul(thick, space)
+    let bounded = k.clamp(amount, 0.0, 0.9)
+    let day = daylight(mut k, view_, s.up)
+    let blue = rgb(mut k, [0.30, 0.55, 1.0])
+    let air = k.scale3(blue, day)
+    mix(mut k, color, air, bounded)
+}
+
+priv fn inside(mut k: bcompute.Kernel, s: Surface) -> bcompute.Vec3 {
+    let cut = rgb(mut k, [0.15, 0.125, 0.11])
+    let flipped = k.dot(s.normal, s.up)
+    let half = gain(mut k, flipped, -0.3)
+    let light = bias(mut k, half, 0.7)
+    k.scale3(cut, light)
+}
+
+priv fn solid_fragment(side: Side) -> bnaga.Module {
+    let k = bcompute.Kernel.fragment(if side == .Outside { "rock" } else { "cut_rock" })
+    let view_ = k.uniform4("view", UNIFORMS)
+    let place = k.attribute4(0)
+    let facing = k.attribute4(1)
+    let paint = k.attribute4(2)
+    let world = k.xyz(place)
+    let z = k.w(place)
+    let raw = k.xyz(facing)
+    let normal = unit(mut k, raw)
+    let grain = k.w(facing)
+    let eye = row3(mut k, view_, EYE)
+    let delta = k.sub3(world, eye)
+    let up = vertical(mut k, view_, world)
+    let noise = variation(mut k, view_, world, z)
+    let one = k.f(1.0)
+    let brightness = lerp(mut k, one, noise, grain)
+    let base = k.xyz(paint)
+    let gloss = k.w(paint)
+    let albedo = k.scale3(base, brightness)
+    let surface = Surface { delta, normal, up, albedo, gloss }
+    let color = if side == .Outside {
+        outside(mut k, view_, surface)
+    } else {
+        let cut = inside(mut k, surface)
+        k.scale3(cut, brightness)
+    }
+    let air = hazed(mut k, view_, color, delta)
+    let result = rimmed(mut k, view_, surface, air)
+    let output = k.vec4(result, z)
+    k.finish_fragment(output)
+}
+
+priv fn sky_fragment() -> bnaga.Module {
+    let k = bcompute.Kernel.fragment("sky")
+    let view_ = k.uniform4("view", UNIFORMS)
+    let coords = k.attribute4(0)
+    let u = component(mut k, coords, 0)
+    let v = component(mut k, coords, 1)
+    let ray = view_ray(mut k, view_, u, v)
+    let dir = unit(mut k, ray)
+    let color = sky(mut k, view_, dir, true)
+    let far = k.f(SKY_DISTANCE)
+    let output = k.vec4(color, far)
+    k.finish_fragment(output)
+}

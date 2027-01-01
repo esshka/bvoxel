@@ -1,0 +1,238 @@
+namespace bvoxel.store
+
+pub struct Entry { pub revision: u64, pub payload: Vec<u8> }
+
+/// `data` is one region's encoded bytes, opaque to the store.
+pub struct Snapshot { pub key: [i64; 3], pub data: Vec<u8> }
+
+/// `tail` holds the revisions after the checkpoint, up to the last durable one.
+pub struct Loaded { pub revision: u64, pub regions: Vec<Snapshot>, pub tail: Vec<Entry> }
+
+@derive(Eq, Show) pub enum Error {
+    IdentityMismatch
+    Corrupt { file: str, at: u64 }
+    NotNext { last: u64, got: u64 }
+    DuplicateRegion { key: [i64; 3] }
+    /// An earlier write failed, so the disk state is unknown until the next `open`.
+    Poisoned
+}
+
+/// Every flush is `.Stable`: F_FULLFSYNC on macOS (plain fsync does not empty the drive cache
+/// there), fsync on Linux. std falls back to fsync without a report on volumes that refuse
+/// F_FULLFSYNC, so a power loss can still take acknowledged records on those.
+pub linear struct Store {
+    priv dir: str
+    priv journal: std.os.Fd
+    priv end: u64
+    priv revision: u64
+    priv generation: u64
+    priv manifest: Manifest
+    priv poisoned: bool
+}
+
+priv fn path_of(dir: str, file: File) -> str { std.path.join(dir, file_name(file)) }
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+priv fn make_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(dir) catch { NotFound {} => return }
+    if !std.sys.Fs.exists(dir)? {
+        make_dir(parent)?
+        std.sys.Fs.create_dir(dir)?
+    }
+    sync_dir(parent)?
+}
+
+priv fn own_files(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<File> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind is .File && parse_file(entry.name) is .Some(file) { files.push(file) }
+    }
+    files
+}
+
+priv fn write_synced(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// The name is durable only after the next `sync_dir`.
+priv fn publish(dir: str, file: File, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = path_of(dir, .Temp)
+    write_synced(temp, bytes)?
+    std.sys.Fs.rename(temp, path_of(dir, file))?
+}
+
+priv fn commit(dir: str, m: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    publish(dir, .Journal { generation: m.generation }, encode_journal(m.revision))?
+    sync_dir(dir)?
+    publish(dir, .Manifest { generation: m.generation }, encode_manifest(m))?
+    sync_dir(dir)?
+}
+
+priv fn initialize(dir: str, identity: [u8], files: [File]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for file in files {
+        let interrupted = match file {
+            .Temp => true,
+            .Journal { generation } =>
+                generation == 1 && std.sys.Fs.stat(path_of(dir, file))?.len == JOURNAL_HEADER,
+            .Manifest { .. } | .Region { .. } => false,
+        }
+        if !interrupted { fail .Corrupt { file: file_name(file), at: 0 } }
+    }
+    commit(dir, Manifest { generation: 1, revision: 0, identity: identity.to_vec(), regions: [] })?
+}
+
+priv fn load_regions(dir: str, m: Manifest) -> Option<Vec<Snapshot>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Snapshot> = []
+    for entry in m.regions {
+        let path = path_of(dir, .Region { generation: entry.generation, index: entry.index })
+        let data = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, entry.length)?)
+        if data.len() != entry.length || checksum(data) != entry.checksum { return .None }
+        out.push(Snapshot { key: entry.key, data })
+    }
+    .Some(out)
+}
+
+priv fn load_manifest(dir: str, generation: u64, identity: [u8]) -> Option<(Manifest, Vec<Snapshot>)>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path_of(dir, .Manifest { generation }))?
+    let .Some(m) = decode_manifest(bytes) else { return .None }
+    if m.generation != generation { return .None }
+    if m.identity != identity.to_vec() { fail .IdentityMismatch }
+    let .Some(regions) = load_regions(dir, m)? else { return .None }
+    .Some((m, regions))
+}
+
+priv fn newest_valid(dir: str, generations: [u64], identity: [u8]) -> (Manifest, Vec<Snapshot>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let unreadable: Option<std.sys.IoError> = .None
+    for i in 0..generations.len() {
+        let found = load_manifest(dir, generations[generations.len() - 1 - i], identity) catch {
+            std.sys.IoError { kind, path } => {
+                unreadable = .Some(std.sys.IoError { kind, path })
+                .None
+            }
+            e => fail e
+        }
+        if move found is .Some(loaded) { return loaded }
+    }
+    if move unreadable is .Some(e) { fail e }
+    fail .Corrupt { file: file_name(.Manifest { generation: generations[generations.len() - 1] }), at: 0 }
+}
+
+/// `identity` is the opaque world header. A second open of the same directory while a `Store` is live is not detected.
+pub fn open(dir: str, identity: [u8]) -> (Store, Loaded) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    make_dir(dir)?
+    let files = own_files(dir)?
+    if !(files.any { f => f is .Manifest { .. } }) {
+        initialize(dir, identity, files)?
+        files = own_files(dir)?
+    }
+    let manifests = [generation for f in files if f is .Manifest { generation }]
+    manifests.sort()
+    let (manifest, regions) = newest_valid(dir, manifests, identity)?
+    let segments = [generation for f in files if f is .Journal { generation } && generation >= manifest.generation]
+    segments.sort()
+    for generation in manifests {
+        // A journal segment is always published before its manifest.
+        if generation >= manifest.generation && !segments.contains(generation) {
+            fail .Corrupt { file: file_name(.Journal { generation }), at: 0 }
+        }
+    }
+    let tail: Vec<Entry> = []
+    let end: u64 = 0
+    for generation in segments {
+        let file: File = .Journal { generation }
+        let bytes = std.sys.Fs.read(path_of(dir, file))?
+        end = replay(file_name(file), bytes, last_revision(manifest.revision, tail), mut tail)?
+    }
+    let newest = segments[segments.len() - 1]
+    let journal = std.sys.Fs.open(path_of(dir, .Journal { generation: newest }), .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move journal)
+    // A killed process may have left the last record and names visible but not yet durable.
+    std.sys.Fs.truncate(journal, end)?
+    std.sys.Fs.sync(journal, .Stable)?
+    sync_dir(dir)?
+    let store = Store {
+        dir: dir.clone()
+        journal: move journal
+        end
+        revision: last_revision(manifest.revision, tail)
+        generation: std.num.max(newest, manifests[manifests.len() - 1])
+        manifest
+        poisoned: false
+    }
+    (move store, Loaded { revision: store.manifest.revision, regions, tail })
+}
+
+priv fn last_revision(checkpoint: u64, tail: [Entry]) -> u64 {
+    if tail.is_empty() { checkpoint } else { tail[tail.len() - 1].revision }
+}
+
+/// Returns after the record is durable. `revision` must be the last one plus 1.
+pub fn Store.append(mut s: Store, revision: u64, payload: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.poisoned { fail .Poisoned }
+    if revision == 0 || revision - 1 != s.revision { fail .NotNext { last: s.revision, got: revision } }
+    let record = encode_record(revision, payload)
+    s.poisoned = true
+    let _ = std.sys.Fs.write_at(s.journal, s.end, record)?
+    std.sys.Fs.sync(s.journal, .Stable)?
+    s.poisoned = false
+    s.end += record.len()
+    s.revision = revision
+}
+
+priv fn key_of(k: [i64; 3]) -> (i64, i64, i64) { (k[0], k[1], k[2]) }
+
+/// `changed` must hold every region that a revision after the last checkpoint touched, including
+/// the ones in `Loaded.tail`.
+pub fn Store.checkpoint(mut s: Store, changed: [Snapshot]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.poisoned { fail .Poisoned }
+    let keys: Set<(i64, i64, i64)> = Set.new()
+    for snapshot in changed {
+        if !keys.insert(key_of(snapshot.key)) { fail .DuplicateRegion { key: snapshot.key } }
+    }
+    let generation = s.generation + 1
+    let regions = [r for r in s.manifest.regions if !keys.contains(key_of(r.key))]
+    s.poisoned = true
+    for i in 0..changed.len() {
+        let data = changed[i].data.view_of()
+        publish(s.dir, .Region { generation, index: i }, data)?
+        regions.push(Region { key: changed[i].key, generation, index: i, length: data.len(), checksum: checksum(data) })
+    }
+    let next = Manifest { generation, revision: s.revision, identity: s.manifest.identity.clone(), regions }
+    commit(s.dir, next)?
+    let journal = std.sys.Fs.open(path_of(s.dir, .Journal { generation }), .ReadWrite)?
+    std.sys.Fs.close_quiet(std.mem.replace(mut s.journal, move journal))
+    let previous = std.mem.replace(mut s.manifest, move next)
+    s.end = JOURNAL_HEADER
+    s.generation = generation
+    s.poisoned = false
+    remove_unneeded(s.dir, previous, s.manifest)?
+}
+
+priv fn add_references(mut needed: Set<str>, m: Manifest) {
+    let _ = needed.insert(file_name(.Manifest { generation: m.generation }))
+    for r in m.regions { let _ = needed.insert(file_name(.Region { generation: r.generation, index: r.index })) }
+}
+
+priv fn remove_unneeded(dir: str, previous: Manifest, current: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let needed: Set<str> = Set.new()
+    add_references(mut needed, previous)
+    add_references(mut needed, current)
+    for file in own_files(dir)? {
+        let name = file_name(file)
+        let replayable = file is .Journal { generation } && generation >= previous.generation
+        if !replayable && !needed.contains(name) { std.sys.Fs.remove(path_of(dir, file))? }
+    }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { journal, .. } = move s
+    std.sys.Fs.close_quiet(move journal)
+}

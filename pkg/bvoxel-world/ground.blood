@@ -1,0 +1,35 @@
+/// The near zone: rigid bodies and fluid on one revision of the rock.
+namespace bvoxel.world
+
+pub struct Ground {
+    priv site: bvoxel.physics.Site
+    priv colliders: bvoxel.physics.Colliders
+    priv field: mpm.Field
+    priv revision: u64
+}
+
+pub fn Ground.open(w: World, mut bodies: bbox3d.World, frame: bvoxel.physics.Frame, liquid: bphysics.Liquid) -> Ground
+    needs { std.tasks.Tasks } fails { mpm.Invalid, bbox3d.WorldError } {
+    let site = bvoxel.physics.Site.open(w.terrain(), frame, liquid.options())
+    let colliders = bvoxel.physics.Colliders.open(mut bodies, site)?
+    let field = site.field(liquid)?
+    Ground { site, colliders, field, revision: w.revision() }
+}
+
+/// For System.open and System.patch_terrain.
+pub fn Ground.field(g: Ground) -> view mpm.Field from { g } { g.field }
+pub fn Ground.site(g: Ground) -> view bvoxel.physics.Site from { g } { g.site }
+pub fn Ground.revision(g: Ground) -> u64 { g.revision }
+
+/// Apply a change to both solvers between two ticks. Hand the bricks to
+/// System.patch_terrain before the next System.advance, or the water and the
+/// bodies see different rock.
+pub fn Ground.publish(mut g: Ground, w: World, mut bodies: bbox3d.World, c: Change) -> Vec<mpm.FieldBrick>
+    needs { std.tasks.Tasks } fails { mpm.Invalid, bbox3d.WorldError }
+    requires c.revision == g.revision + 1 && w.revision() == c.revision {
+    g.revision = c.revision
+    if !g.site.covers(c.box) { return [] }
+    g.site.refresh(w.terrain(), c.box)
+    g.colliders.update(mut bodies, g.site, c.box)?
+    g.site.update_field(mut g.field, c.box)?
+}

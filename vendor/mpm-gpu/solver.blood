@@ -1,0 +1,275 @@
+namespace mpm.gpu
+
+priv const STORAGE: u64 = bgpu_types.BufferUsages.STORAGE
+priv const SRC: u64 = bgpu_types.BufferUsages.COPY_SRC
+priv const DST: u64 = bgpu_types.BufferUsages.COPY_DST
+
+/// Optional integration features. A single-law replay needs no other
+/// material pipelines or plastic history for water.
+@derive(Copy) pub struct Integration {
+    pub keep_mass: bool = false
+    pub cache_initial: bool = false
+}
+
+/// Owns all pipelines and buffers until close. The adapter may outlive this solver.
+pub linear struct Solver {
+    priv device: bgpu.Device
+    priv resources: bgpu.Scope
+    priv programs: Vec<Program>
+    priv current: u64 = 0
+    priv particles: bgpu.Buffer
+    priv momentum: bgpu.Buffer
+    priv velocity: bgpu.Buffer
+    priv original: Option<bgpu.Buffer>
+    priv history: Option<bgpu.Buffer>
+    priv bins: Option<Bins>
+    priv samples: Option<bgpu.Buffer>
+    priv until_rebin: u32
+}
+
+/// Set switchable to prepare all three programs and cache the initial
+/// particles on the GPU for replay. A normal solver only pays for one law.
+pub fn Solver.open(d: bgpu.Device, plan: mpm.Plan, initial: [mpm.Particle],
+                   field: Option<view mpm.Field> = .None, switchable: bool = false,
+                   integration: Integration = Integration {}) -> Solver
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error, mpm.Invalid } {
+    Solver.open_configured(d, plan, initial, field, switchable, integration, .None)?
+}
+
+/// Configure a single material with an optional generated transport boundary.
+pub fn Solver.open_configured(d: bgpu.Device, plan: mpm.Plan, initial: [mpm.Particle],
+                              field: Option<view mpm.Field>, switchable: bool, integration: Integration,
+                              move custom: Option<CustomTransfer>) -> Solver
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error, mpm.Invalid } {
+    if switchable && custom.is_some() { fail mpm.Invalid { message: "custom transfer requires one material" } }
+    let opt = plan.options()
+    if !d.features().contains(required(opt.accumulation)) {
+        fail bgpu.Error { kind: .Unavailable, message: "device missing features for ${opt.accumulation}" }
+    }
+    if field is .Some(sdf) {
+        if !sdf.covers(plan) { fail mpm.Invalid { message: "SDF dimensions or contact band incompatible with plan" } }
+    }
+    let packed = plan.pack(initial)?
+    let resources = bgpu.Scope.new()
+    errdefer resources.close(d)
+    let bytes = plan.nodes().to_u64() * 16
+    let particles = resources.keep(d.create_buffer_init(label: "particles", contents: bgpu.bytes_of(packed),
+        usage: STORAGE | SRC | DST | bgpu_types.BufferUsages.VERTEX))
+    let momentum = resources.keep(d.create_buffer(label: "momentum", size: bytes, usage: STORAGE | DST | SRC))
+    let velocity = resources.keep(d.create_buffer(label: "velocity", size: bytes, usage: STORAGE))
+
+    let bins: Option<Bins> = if opt.rebin > 0 {
+        .Some(create_bins(d, mut resources, plan, particles)?)
+    } else { .None }
+    let seed_slots: Vec<bgpu.Buffer> = [particles, momentum]
+    if bins is .Some(b) { if plan.reads_order() { seed_slots.push(b.order) } }
+    let grid_slots: Vec<bgpu.Buffer> = [momentum, velocity]
+    let particle_slots: Vec<bgpu.Buffer> = [particles, velocity, momentum]
+    let contact: Option<bgpu.Buffer> = .None
+    if field is .Some(sdf) {
+        let pages = resources.keep(d.create_buffer_init(label: "pages", contents: bgpu.bytes_of(sdf.pages()), usage: STORAGE))
+        let samples = resources.keep(d.create_buffer_init(label: "samples", contents: bgpu.bytes_of(sdf.values()), usage: STORAGE | DST))
+        contact = .Some(samples)
+        for buffer in [pages, samples] {
+            grid_slots.push(buffer)
+            particle_slots.push(buffer)
+        }
+    }
+    if bins is .Some(b) { if plan.reads_order() { particle_slots.push(b.order) } }
+    if opt.accumulation.sparse() {
+        // Zero marks every block idle. Seeding marks the occupied ones.
+        let blocks = resources.keep(d.create_buffer(label: "grid blocks", size: 4 * plan.blocks().to_u64(), usage: STORAGE))
+        seed_slots.push(blocks)
+        grid_slots.push(blocks)
+        particle_slots.push(blocks)
+    }
+    let history: Option<bgpu.Buffer> = if switchable || !(opt.material is .Water) {
+        let length = plan.capacity().to_u64() * mpm.HISTORY_BYTES
+        .Some(resources.keep(d.create_buffer(label: "plasticity", size: length, usage: STORAGE | SRC)))
+    } else { .None }
+    let spares: Option<Spares> = .None
+    if plan.moves_records() {
+        if bins is .Some(b) {
+            let spare = resources.keep(d.create_buffer(label: "spare particles", size: particles.size(), usage: STORAGE))
+            let extra: Option<bgpu.Buffer> = .None
+            if history is .Some(h) {
+                extra = .Some(resources.keep(d.create_buffer(label: "spare plasticity", size: h.size(), usage: STORAGE)))
+            }
+            spares = .Some(Spares { particles, order: b.order, spare, spare_history: extra })
+        }
+    }
+    let slots = Slots { seed: seed_slots, grid: grid_slots, step: particle_slots, history, spares: move spares,
+                        keep_mass: integration.keep_mass }
+    let programs: Vec<Program> = [compile_program(d, mut resources, plan, field, slots, move custom)?]
+    let original: Option<bgpu.Buffer> = .None
+    if switchable || integration.cache_initial {
+        original = .Some(resources.keep(d.create_buffer(label: "initial particles", size: particles.size(), usage: SRC | DST)))
+    }
+    if switchable {
+        for material in [mpm.Material.Water, mpm.Material.Sand, mpm.Material.Snow] {
+            if material == opt.material { continue }
+            let next = opt
+            next.material = material
+            let variant = mpm.Plan.new(next)?
+            programs.push(compile_program(d, mut resources, variant, field, slots, .None)?)
+        }
+    }
+
+    // bgpu guarantees that a newly allocated storage buffer reads as zero.
+    let encoder = d.create_command_encoder()
+    if original is .Some(buffer) { encoder.copy_buffer_to_buffer(particles, 0, buffer, 0) }
+    let pass = encoder.begin_compute_pass()
+    programs[0].seed.record(mut pass)
+    pass.end(mut encoder)
+    let _ = bcompute.gpu.submit(d, move encoder)?
+    Solver { device: d.share(), resources: move resources, programs, particles, momentum, velocity, original, history,
+             bins: move bins, samples: contact, until_rebin: std.num.max(opt.rebin_delay, opt.rebin) }
+}
+
+pub fn Solver.close(move s: Solver) needs { bgpu.Gpu, std.Log } {
+    let Solver { device, resources, .. } = move s
+    resources.close(device)
+    device.close()
+}
+
+pub fn Solver.plan(s: Solver) -> mpm.Plan { s.programs[s.current].plan }
+
+/// Read-only use by the renderer. Draw only plan.options().particles instances.
+/// Packed plans reorder the records. There the last float of a record is
+/// -(ID + 1), otherwise it is zero and the index is the ID.
+pub fn Solver.particle_buffer(s: Solver) -> bgpu.Buffer { s.particles }
+
+/// Borrow for a grid pass in record_with_grid. One vec4 per node, xyz
+/// velocity, w mass in particle units if keep_mass is set, otherwise zero.
+/// The caller must preserve w and keep velocity components within ±SPEED.
+/// Leave nodes without mass alone. No particle reads them, and sparse plans
+/// do not zero them again on every step.
+pub fn Solver.velocity_buffer(s: Solver) -> bgpu.Buffer { s.velocity }
+
+/// Upload bricks returned by Field.update. Both contact passes of the next
+/// submission see all of them, earlier submissions see none. Call it between
+/// submissions, not while recording one.
+pub fn Solver.patch_field(s: Solver, field: mpm.Field, bricks: [mpm.FieldBrick])
+    needs { bgpu.Gpu, std.Log } fails { mpm.Invalid } {
+    let .Some(buffer) = s.samples else { fail mpm.Invalid { message: "the solver has no field" } }
+    let values = field.values()
+    if buffer.size() != values.len() * 4 { fail mpm.Invalid { message: "not the field of this solver" } }
+    for b in bricks {
+        let first = 4 * b.first.to_u64()
+        s.device.write_buffer(buffer, 4 * first, bgpu.bytes_of(values[first..first + 4 * b.count.to_u64()]))
+    }
+}
+
+/// Reuse allocations, bindings and pipelines, restoring the initial zero affine field.
+pub fn Solver.reset(mut s: Solver, initial: [mpm.Particle]) needs { bgpu.Gpu, std.Log }
+    fails { mpm.Invalid, bgpu.Error } {
+    let data = s.plan().pack(initial)?
+    s.device.write_buffer(s.particles, 0, bgpu.bytes_of(data))
+    restart(mut s, s.current, .None)?
+}
+
+/// Restore the geometry passed to open and start the chosen material
+/// without recompilation, CPU uploads or retaining any old stress.
+pub fn Solver.replay(mut s: Solver, material: mpm.Material) needs { bgpu.Gpu, std.Log }
+    fails { mpm.Invalid, bgpu.Error } {
+    if s.original.is_none() { fail mpm.Invalid { message: "replay requires an initial GPU copy" } }
+    for i in 0..s.programs.len() {
+        if s.programs[i].plan.options().material == material {
+            restart(mut s, i, s.original)?
+            return
+        }
+    }
+    fail mpm.Invalid { message: "unavailable material" }
+}
+
+priv fn restart(mut s: Solver, index: u64, source: Option<bgpu.Buffer>) needs { bgpu.Gpu, std.Log }
+    fails { bgpu.Error } {
+    let encoder = s.device.create_command_encoder()
+    if source is .Some(buffer) { encoder.copy_buffer_to_buffer(buffer, 0, s.particles, 0) }
+    encoder.clear_buffer(s.momentum)
+    let pass = encoder.begin_compute_pass()
+    s.programs[index].seed.record(mut pass)
+    pass.end(mut encoder)
+    let _ = bcompute.gpu.submit(s.device, move encoder)?
+    s.current = index
+    let opt = s.plan().options()
+    s.until_rebin = std.num.max(opt.rebin_delay, opt.rebin)
+}
+
+/// Regrouping age persists across command buffers. It affects locality only.
+pub fn Solver.record(mut s: Solver, mut pass: bgpu.ComputePass, steps: u32) {
+    s.record_phases(mut pass, steps) { mut _pass, _index, _phase => () }
+}
+
+/// Record additional grid dispatches after normalization and before
+/// interpolation. The substep index restarts at zero for each call.
+pub fn Solver.record_with_grid(mut s: Solver, mut pass: bgpu.ComputePass, steps: u32,
+                               edit: (mut bgpu.ComputePass, u32) -> ()) {
+    s.record_phases(mut pass, steps) { mut p, i, phase => if phase is .Grid { edit(mut p, i) } }
+}
+
+@derive(Copy, Eq) pub enum Phase { Rebin, Grid, Transfer }
+
+/// Call 'after' behind the last dispatch of every phase, e.g. for timestamps.
+/// Steps without regrouping still report an empty Rebin phase.
+pub fn Solver.record_phases(mut s: Solver, mut pass: bgpu.ComputePass, steps: u32,
+                            after: (mut bgpu.ComputePass, u32, Phase) -> ()) {
+    let interval = s.plan().options().rebin
+    let grid = s.programs[s.current].grid
+    let step = s.programs[s.current].step
+    for i in 0..steps {
+        if s.bins is .Some(b) {
+            if s.until_rebin == 0 {
+                b.count.record(mut pass)
+                b.allocate.record(mut pass)
+                b.scatter.record(mut pass)
+                s.until_rebin = interval
+                if s.programs[s.current].reorder is .Some(r) {
+                    r.collect.record(mut pass)
+                    r.settle.record(mut pass)
+                }
+            }
+            s.until_rebin -= 1
+        }
+        after(mut pass, i, .Rebin)
+        grid.record(mut pass)
+        after(mut pass, i, .Grid)
+        step.record(mut pass)
+        after(mut pass, i, .Transfer)
+    }
+}
+
+/// Convenience submission without a host wait. For frame loops use record.
+pub fn Solver.advance(mut s: Solver, steps: u32) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    if steps == 0 { return }
+    let encoder = s.device.create_command_encoder()
+    let pass = encoder.begin_compute_pass()
+    s.record(mut pass, steps)
+    pass.end(mut encoder)
+    let _ = bcompute.gpu.submit(s.device, move encoder)?
+}
+
+/// Explicit synchronization for inspection or export only.
+pub fn Solver.snapshot(s: Solver) -> Vec<mpm.Particle> needs { bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid } {
+    let size = s.plan().options().particles.to_u64() * mpm.PARTICLE_BYTES
+    let data = bgpu.to_f32s(s.device.download_buffer(s.particles, 0, .Some(size))?)
+    s.plan().unpack(s.plan().restore_order(data, data)?)?
+}
+
+/// Synchronized inspection only, in stable particle order. Water has no
+/// plastic state, even when a switchable solver has a spare history buffer.
+pub fn Solver.plastic_state(s: Solver) -> Vec<mpm.PlasticState> needs { bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid } {
+    let p = s.plan()
+    if p.options().material is .Water { return [] }
+    let .Some(buffer) = s.history else { fail mpm.Invalid { message: "missing plastic history" } }
+    let size = p.options().particles.to_u64() * mpm.HISTORY_BYTES
+    let data = bgpu.to_f32s(s.device.download_buffer(buffer, 0, .Some(size))?)
+    if p.moves_records() {
+        let records = s.plan().options().particles.to_u64() * mpm.PARTICLE_BYTES
+        let particles = bgpu.to_f32s(s.device.download_buffer(s.particles, 0, .Some(records))?)
+        data = p.restore_order(particles, data)?
+    }
+    p.unpack_plastic(data)?
+}

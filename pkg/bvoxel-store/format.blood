@@ -1,0 +1,168 @@
+namespace bvoxel.store
+
+priv const JOURNAL_MAGIC: u32 = 0x314a5642
+priv const MANIFEST_MAGIC: u32 = 0x314d5642
+priv const JOURNAL_HEADER: u64 = 20
+priv const RECORD_OVERHEAD: u64 = 24
+priv const REGION_BYTES: u64 = 56
+
+@derive(Eq, Copy) priv enum File {
+    Manifest { generation: u64 }
+    Journal { generation: u64 }
+    Region { generation: u64, index: u64 }
+    Temp
+}
+
+@derive(Copy) priv struct Region {
+    key: [i64; 3]
+    generation: u64
+    index: u64
+    length: u64
+    checksum: u64
+}
+
+priv struct Manifest {
+    generation: u64
+    revision: u64
+    identity: Vec<u8>
+    regions: Vec<Region>
+}
+
+@derive(Copy) priv struct Record {
+    revision: u64
+    payload: [u8]
+    end: u64
+}
+
+priv fn checksum(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
+
+priv fn sealed(move b: std.bytes.Bytes) -> Vec<u8> {
+    let sum = checksum(b.view_of())
+    b.push_u64_le(sum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn unsealed(bytes: [u8]) -> Option<[u8]> {
+    if bytes.len() < 8 { return .None }
+    let at = bytes.len() - 8
+    if std.bytes.load_u64_le(bytes, at) == checksum(bytes[0..at]) { .Some(bytes[0..at]) } else { .None }
+}
+
+priv fn file_name(f: File) -> str {
+    match f {
+        .Manifest { generation } => "manifest-${generation}.bvs",
+        .Journal { generation } => "journal-${generation}.bvs",
+        .Region { generation, index } => "region-${generation}-${index}.bvs",
+        .Temp => "publish.bvs.tmp",
+    }
+}
+
+priv fn parse_file(name: str) -> Option<File> {
+    if name == file_name(.Temp) { return .Some(.Temp) }
+    let stem = name.strip_suffix(".bvs") catch { NotFound {} => return .None }
+    let parts = stem.split("-")
+    let generation = std.num.parse_u64(parts.get_view(1)?) ?? 0
+    let file: File = match parts[0] {
+        "manifest" => .Manifest { generation },
+        "journal" => .Journal { generation },
+        "region" => .Region { generation, index: std.num.parse_u64(parts.get_view(2)?) ?? 0 },
+        _ => return .None,
+    }
+    // The round trip refuses "007", "+7", extra parts and failed parses. u64.MAX has no successor.
+    if generation < std.u64.MAX && file_name(file) == name { .Some(file) } else { .None }
+}
+
+priv fn encode_journal(revision: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(JOURNAL_MAGIC)
+    b.push_u64_le(revision)
+    sealed(move b)
+}
+
+priv fn encode_record(revision: u64, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(payload.len() + RECORD_OVERHEAD)
+    b.push_u64_le(payload.len())
+    b.push_u64_le(revision)
+    b.push_bytes(payload)
+    sealed(move b)
+}
+
+/// A valid record at `at` whose revision is in `expected ..= expected + slack`.
+priv fn record_at(bytes: [u8], at: u64, expected: u64, slack: u64) -> Option<Record> {
+    let r = std.bytes.Reader.new(bytes[at..bytes.len()])
+    let length = r.u64_le()?
+    let revision = r.u64_le()?
+    if revision.wrapping_sub(expected) > slack || r.remaining() < 8 || length > r.remaining() - 8 { return .None }
+    let end = at + RECORD_OVERHEAD + length
+    let body = unsealed(bytes[at..end])?
+    .Some(Record { revision, payload: body[16..body.len()], end })
+}
+
+priv fn record_follows(bytes: [u8], at: u64, expected: u64) -> bool {
+    let slack = bytes.len() / RECORD_OVERHEAD
+    for i in at..bytes.len() {
+        if record_at(bytes, i, expected, slack) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Appends the records after `revision` to `tail` and returns where the valid bytes end. A tear in an
+/// older segment shows up as a header mismatch in the next one.
+priv fn replay(file: str, bytes: [u8], revision: u64, mut tail: Vec<Entry>) -> u64 fails { Error } {
+    let header = encode_journal(revision)
+    if !bytes.starts_with(header) { fail .Corrupt { file: file.clone(), at: 0 } }
+    let at = JOURNAL_HEADER
+    let expected = revision.wrapping_add(1)
+    while at < bytes.len() {
+        let .Some(record) = record_at(bytes, at, expected, 0) else {
+            if record_follows(bytes, at + 1, expected) { fail .Corrupt { file: file.clone(), at } }
+            break
+        }
+        tail.push(Entry { revision: record.revision, payload: record.payload.to_vec() })
+        at = record.end
+        expected = expected.wrapping_add(1)
+    }
+    at
+}
+
+priv fn encode_manifest(m: Manifest) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MANIFEST_MAGIC)
+    b.push_u64_le(m.generation)
+    b.push_u64_le(m.revision)
+    b.push_u64_le(m.identity.len())
+    b.push_bytes(m.identity)
+    b.push_u64_le(m.regions.len())
+    for entry in m.regions {
+        for axis in entry.key { b.push_u64_le(axis.cast_unsigned()) }
+        b.push_u64_le(entry.generation)
+        b.push_u64_le(entry.index)
+        b.push_u64_le(entry.length)
+        b.push_u64_le(entry.checksum)
+    }
+    sealed(move b)
+}
+
+priv fn decode_region(mut r: std.bytes.Reader) -> Option<Region> {
+    .Some(Region {
+        key: [r.i64_le()?, r.i64_le()?, r.i64_le()?]
+        generation: r.u64_le()?
+        index: r.u64_le()?
+        length: r.u64_le()?
+        checksum: r.u64_le()?
+    })
+}
+
+priv fn decode_manifest(bytes: [u8]) -> Option<Manifest> {
+    let r = std.bytes.Reader.new(unsealed(bytes)?)
+    if r.u32_le()? != MANIFEST_MAGIC { return .None }
+    let generation = r.u64_le()?
+    let revision = r.u64_le()?
+    let identity_length = r.u64_le()?
+    let identity = r.take(identity_length)?.to_vec()
+    let count = r.u64_le()?
+    if r.remaining() % REGION_BYTES != 0 || count != r.remaining() / REGION_BYTES { return .None }
+    let regions: Vec<Region> = []
+    for _ in 0..count { regions.push(decode_region(mut r)?) }
+    .Some(Manifest { generation, revision, identity, regions })
+}

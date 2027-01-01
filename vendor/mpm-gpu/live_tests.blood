@@ -1,0 +1,59 @@
+namespace mpm.gpu
+
+@derive(Copy) priv struct Floor { hole: bool }
+
+impl mpm.Rock for Floor {
+    fn distance(f: Floor, x: f32, y: f32, z: f32) -> f32 {
+        let ground = y - 10.3
+        if !f.hole { return ground }
+        std.f32.max(ground, std.f32.min(4.0 - ((x - 16.0) * (x - 16.0) + (z - 16.0) * (z - 16.0)).sqrt(), y - 2.5))
+    }
+}
+
+// Drops a block of water on a floor. A patched floor gets its pit only after open.
+priv fn drop(d: bgpu.Device, pit: bool, patched: bool, steps: u32) -> Vec<mpm.Particle>
+    needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error, mpm.Invalid } {
+    let plan = mpm.Plan.new(side: 32, particles: 4096, accumulation: .Fixed)?
+    let start: Vec<mpm.Particle> = []
+    for i in 0..4096u32 {
+        let (x, y, z) = ((i % 16).to_f32(), (i / 16 % 16).to_f32(), (i / 256).to_f32())
+        start.push(mpm.Particle { x: 12.0 + 0.5 * x, y: 11.5 + 0.5 * y, z: 12.0 + 0.5 * z, vx: 0.0, vy: 0.0, vz: 0.0, volume: 1.0 })
+    }
+    let field = mpm.Field.live(plan, Floor { hole: pit && !patched })?
+    let s = Solver.open(d, plan, start, .Some(field))?
+    defer s.close()
+    if patched {
+        let bricks = field.update([12.0, 2.0, 12.0], [20.0, 11.0, 20.0], Floor { hole: pit })?
+        assert bricks.len() > 0 && bricks.len() < 64
+        s.patch_field(field, bricks)?
+    }
+    s.advance(steps)?
+    s.snapshot()?
+}
+
+priv fn under(all: [mpm.Particle], y: f32) -> u64 {
+    let n = 0u64
+    for p in all { if p.y < y { n += 1 } }
+    n
+}
+
+@tag("gpu")
+test "a patched floor is the same floor as one that was there from the start" {
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let d = adapter.request_device()?
+        defer d.close()
+        d.keep_errors()
+        let solid = drop(d, false, false, 400)?
+        let open = drop(d, true, false, 400)?
+        let patched = drop(d, true, true, 400)?
+        assert under(solid, 9.8) == 0
+        assert under(open, 9.8) > 400
+        for i in 0..open.len() {
+            assert open[i].x == patched[i].x && open[i].y == patched[i].y && open[i].z == patched[i].z
+        }
+    } }
+}

@@ -1,0 +1,249 @@
+/// Triangles of one cube of cells, with Transvoxel seams towards finer neighbours.
+namespace bvoxel
+
+/// Vertex positions are integers in 1/1024 of a cell, so shared vertices of
+/// neighbours are equal and not only close.
+pub const UNIT: i32 = 1024
+
+/// One bit per face, in the order -x +x -y +y -z +z.
+pub const FACES: u32 = 6
+
+@derive(Copy) pub struct Vertex {
+    pub at: [i32; 3]
+    pub normal: [f32; 3]
+    pub material: u16
+}
+
+pub struct Mesh {
+    pub vertices: Vec<Vertex> = []
+    /// Counterclockwise seen from the air.
+    pub indices: Vec<u32> = []
+}
+
+priv const NONE: u32 = 4294967295
+// Case bit i of a seam cell reads this sample of its 3x3 face.
+priv const SEAM_ORDER: [u64; 9] = [0, 1, 2, 5, 8, 7, 6, 3, 4]
+// Seam samples 9..12 are these corners of the same face.
+priv const COARSE: [u64; 4] = [0, 2, 6, 8]
+
+priv struct Builder {
+    n: u32
+    seams: u8
+    values: Vec<i32>
+    slots: Vec<u32>
+    mesh: Mesh
+}
+
+priv fn Builder.value(b: Builder, x: u32, y: u32, z: u32) -> i32 {
+    let s = b.n + 3
+    b.values[(x + 1 + s * (y + 1 + s * (z + 1))).to_u64()]
+}
+
+/// Where the surface crosses an edge, in 1/256 of it from the low end.
+priv fn crossing(low: i32, high: i32) -> i32 {
+    let a = low.to_i64().abs()
+    let span = a + high.to_i64().abs()
+    ((256 * a + span / 2) / span).to_i32()
+}
+
+priv fn has_seam(seams: u8, axis: u32, high: bool) -> bool {
+    (seams.to_u32() >> (2 * axis + (if high { 1u32 } else { 0u32 }))) & 1 != 0
+}
+
+/// Makes room for the seam cells. A vertex on a face without a seam belongs
+/// to the neighbour too and must stay.
+priv fn inset(p: [i32; 3], n: u32, seams: u8) -> [i32; 3] {
+    if seams == 0 { return p }
+    let size = n.to_i32() * UNIT
+    for a in 0..3u32 {
+        let x = p[a.to_u64()]
+        if x == 0 && !has_seam(seams, a, false) { return p }
+        if x == size && !has_seam(seams, a, true) { return p }
+    }
+    let out = p
+    for a in 0..3u32 {
+        let x = p[a.to_u64()]
+        if x < UNIT && has_seam(seams, a, false) { out[a.to_u64()] = x + (UNIT - x) / 4 }
+        if size - x < UNIT && has_seam(seams, a, true) { out[a.to_u64()] = x - (UNIT - size + x) / 4 }
+    }
+    out
+}
+
+priv fn blend_normal(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let x = a[0] + t * (b[0] - a[0])
+    let y = a[1] + t * (b[1] - a[1])
+    let z = a[2] + t * (b[2] - a[2])
+    let length = (x * x + y * y + z * z).sqrt()
+    if length < 0.000001 { return [0.0, 1.0, 0.0] }
+    [x / length, y / length, z / length]
+}
+
+priv fn Builder.gradient(b: Builder, x: u32, y: u32, z: u32) -> [f32; 3] {
+    let s = (b.n + 3).to_u64()
+    let i = (x + 1).to_u64() + s * ((y + 1).to_u64() + s * (z + 1).to_u64())
+    let v = b.values.view_of()
+    [(v[i + 1] - v[i - 1]).to_f32(), (v[i + s] - v[i - s]).to_f32(), (v[i + s * s] - v[i - s * s]).to_f32()]
+}
+
+/// The vertex on the edge from lattice point (x, y, z) along an axis.
+priv fn Builder.edge(mut b: Builder, x: u32, y: u32, z: u32, axis: u32,
+                     rock: (i32, i32, i32) -> u16) -> u32 {
+    let s = b.n + 1
+    let slot = (axis + 3 * (x + s * (y + s * z))).to_u64()
+    if b.slots[slot] != NONE { return b.slots[slot] }
+    let hx = x + (if axis == 0 { 1u32 } else { 0u32 })
+    let hy = y + (if axis == 1 { 1u32 } else { 0u32 })
+    let hz = z + (if axis == 2 { 1u32 } else { 0u32 })
+    let low = b.value(x, y, z)
+    let t = crossing(low, b.value(hx, hy, hz))
+    let at: [i32; 3] = [x.to_i32() * UNIT, y.to_i32() * UNIT, z.to_i32() * UNIT]
+    at[axis.to_u64()] += 4 * t
+    let normal = blend_normal(b.gradient(x, y, z), b.gradient(hx, hy, hz), t.to_f32() / 256.0)
+    let material = if low < 0 { rock(2 * x.to_i32(), 2 * y.to_i32(), 2 * z.to_i32()) } else {
+        rock(2 * hx.to_i32(), 2 * hy.to_i32(), 2 * hz.to_i32())
+    }
+    let id = b.mesh.vertices.len().to_u32()
+    b.mesh.vertices.push(Vertex { at: inset(at, b.n, b.seams), normal, material })
+    b.slots[slot] = id
+    id
+}
+
+priv fn Builder.triangle(mut b: Builder, i: u32, j: u32, k: u32, flip: bool) {
+    let p = b.mesh.vertices[i.to_u64()].at
+    let q = b.mesh.vertices[j.to_u64()].at
+    let r = b.mesh.vertices[k.to_u64()].at
+    if p == q || q == r || p == r { return }
+    b.mesh.indices.push(i)
+    b.mesh.indices.push(if flip { k } else { j })
+    b.mesh.indices.push(if flip { j } else { k })
+}
+
+priv fn Builder.cell(mut b: Builder, x: u32, y: u32, z: u32, rock: (i32, i32, i32) -> u16) {
+    let code = 0u32
+    for c in 0..8u32 {
+        if b.value(x + (c & 1), y + ((c >> 1) & 1), z + (c >> 2)) < 0 { code |= 1u32 << c }
+    }
+    if code == 0 || code == 255 { return }
+    let data = 16 * CELL_CLASS[code.to_u64()].to_u64()
+    let counts = CELL_DATA[data].to_u64()
+    let ids: [u32; 12] = [0; 12]
+    for i in 0..counts / 16 {
+        let pair = CELL_EDGES[12 * code.to_u64() + i].to_u32()
+        let c = pair / 16
+        // The two corners differ in one bit, the axis of the edge.
+        let axis = ((pair % 16) ^ c) / 2
+        ids[i] = b.edge(x + (c & 1), y + ((c >> 1) & 1), z + (c >> 2), axis, rock)
+    }
+    for t in 0..counts % 16 {
+        let d = data + 1 + 3 * t
+        b.triangle(ids[CELL_DATA[d].to_u64()], ids[CELL_DATA[d + 1].to_u64()], ids[CELL_DATA[d + 2].to_u64()], false)
+    }
+}
+
+/// A face of the cube with its own 2D coordinates, in half cells.
+@derive(Copy) priv struct Face { axis: u64, high: bool, depth: i32 }
+
+priv fn Face.at(f: Face, u: i32, v: i32) -> [i32; 3] {
+    let p: [i32; 3] = [f.depth; 3]
+    p[(f.axis + 1) % 3] = u
+    p[(f.axis + 2) % 3] = v
+    p
+}
+
+priv fn slope(p: [i32; 3], value: (i32, i32, i32) -> i32) -> [f32; 3] {
+    [(value(p[0] + 1, p[1], p[2]) - value(p[0] - 1, p[1], p[2])).to_f32(),
+     (value(p[0], p[1] + 1, p[2]) - value(p[0], p[1] - 1, p[2])).to_f32(),
+     (value(p[0], p[1], p[2] + 1) - value(p[0], p[1], p[2] - 1)).to_f32()]
+}
+
+priv fn Builder.fine_edge(mut b: Builder, p: [i32; 3], q: [i32; 3], low: i32, high: i32,
+                          value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) -> u32 {
+    let t = crossing(low, high)
+    let at: [i32; 3] = [0; 3]
+    for a in 0..3u64 { at[a] = p[a] * (UNIT / 2) + (q[a] - p[a]) * 2 * t }
+    let normal = blend_normal(slope(p, value), slope(q, value), t.to_f32() / 256.0)
+    let material = if low < 0 { rock(p[0], p[1], p[2]) } else { rock(q[0], q[1], q[2]) }
+    b.mesh.vertices.push(Vertex { at, normal, material })
+    b.mesh.vertices.len().to_u32() - 1
+}
+
+priv fn Builder.seam(mut b: Builder, f: Face, value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) {
+    let n = b.n.to_i32()
+    let side = (2 * n + 1).to_u64()
+    let samples: Vec<i32> = Vec.with_capacity(side * side)
+    for v in 0..=2 * n {
+        for u in 0..=2 * n {
+            let p = f.at(u, v)
+            samples.push(value(p[0], p[1], p[2]))
+        }
+    }
+    let slots = Vec.filled(2 * side * side, NONE)
+    for j in 0..b.n.to_u64() {
+        for i in 0..b.n.to_u64() {
+            let first = 2 * i + side * 2 * j
+            let code = 0u64
+            for c in 0..9u64 {
+                let k = SEAM_ORDER[c]
+                if samples[first + k % 3 + side * (k / 3)] < 0 { code |= 1u64 << c }
+            }
+            if code == 0 || code == 511 { continue }
+            let class = SEAM_CLASS[code].to_u64()
+            let data = 37 * (class & 127)
+            let counts = SEAM_DATA[data].to_u64()
+            let ids: [u32; 12] = [0; 12]
+            for e in 0..counts / 16 {
+                let pair = SEAM_EDGES[12 * code + e].to_u64()
+                let a = pair / 16
+                let c = pair % 16
+                if a >= 9 {
+                    let from = COARSE[a - 9]
+                    let p = f.at((2 * i + from % 3).to_i32(), (2 * j + from / 3).to_i32())
+                    let along = if COARSE[c - 9] - from == 2 { (f.axis + 1) % 3 } else { (f.axis + 2) % 3 }
+                    ids[e] = b.edge((p[0] / 2).to_u32(), (p[1] / 2).to_u32(), (p[2] / 2).to_u32(), along.to_u32(), rock)
+                    continue
+                }
+                let low = first + a % 3 + side * (a / 3)
+                let high = first + c % 3 + side * (c / 3)
+                let slot = 2 * low + (if c - a == 1 { 0u64 } else { 1u64 })
+                if slots[slot] == NONE {
+                    let p = f.at((low % side).to_i32(), (low / side).to_i32())
+                    let q = f.at((high % side).to_i32(), (high / side).to_i32())
+                    slots[slot] = b.fine_edge(p, q, samples[low], samples[high], value, rock)
+                }
+                ids[e] = slots[slot]
+            }
+            let flip = (class >= 128) != f.high
+            for t in 0..counts % 16 {
+                let d = data + 1 + 3 * t
+                b.triangle(ids[SEAM_DATA[d].to_u64()], ids[SEAM_DATA[d + 1].to_u64()], ids[SEAM_DATA[d + 2].to_u64()], flip)
+            }
+        }
+    }
+}
+
+/// Surface of n^3 cells. Both callbacks take HALF cells from the low corner.
+/// Odd coordinates are only read on seam faces, at most one step outside.
+/// value is the signed distance in quanta, negative in the rock.
+pub fn mesh(n: u32, seams: u8, value: (i32, i32, i32) -> i32, rock: (i32, i32, i32) -> u16) -> Mesh
+    requires n >= 1 && n <= 64 {
+    let values: Vec<i32> = Vec.with_capacity(((n + 3) * (n + 3) * (n + 3)).to_u64())
+    let last = n.to_i32() + 1
+    for z in -1..=last {
+        for y in -1..=last {
+            for x in -1..=last { values.push(value(2 * x, 2 * y, 2 * z)) }
+        }
+    }
+    let points = ((n + 1) * (n + 1) * (n + 1)).to_u64()
+    let b = Builder { n, seams, values: move values, slots: Vec.filled(3 * points, NONE), mesh: Mesh {} }
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n { b.cell(x, y, z, rock) }
+        }
+    }
+    for i in 0..FACES {
+        if (seams.to_u32() >> i) & 1 == 0 { continue }
+        let high = i % 2 == 1
+        b.seam(Face { axis: (i / 2).to_u64(), high, depth: if high { 2 * n.to_i32() } else { 0 } }, value, rock)
+    }
+    move b.mesh
+}

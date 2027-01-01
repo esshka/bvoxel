@@ -1,0 +1,121 @@
+/// Which cubes of the planet to draw, and where their seams go.
+namespace bvoxel
+
+/// 8^3 cells of 0.25 * 2^level m. `at` counts such cubes from the centre.
+@derive(Copy, Eq, Hash, Show) pub struct Node { pub level: u32, pub at: Point }
+
+pub fn Node.child(n: Node, i: u32) -> Node {
+    Node { level: n.level - 1, at: n.at.scale(2).add(Point.new((i & 1).to_i64(), ((i >> 1) & 1).to_i64(), (i >> 2).to_i64())) }
+}
+
+pub fn Node.parent(n: Node) -> Node { Node { level: n.level + 1, at: n.at.div_floor(2) } }
+
+pub fn Node.neighbour(n: Node, face: u32) -> Node {
+    let step = if face % 2 == 1 { 1i64 } else { -1i64 }
+    let d = match face / 2 {
+        0 => Point.new(step, 0, 0)
+        1 => Point.new(0, step, 0)
+        _ => Point.new(0, 0, step)
+    }
+    Node { level: n.level, at: n.at.add(d) }
+}
+
+/// L0 samples on and between the corners of the cube.
+pub fn Node.samples(n: Node) -> Box {
+    let size = 8i64 << n.level.to_i64()
+    let lo = n.at.scale(size)
+    Box { lo, hi: lo.add(Point.new(size, size, size)) }
+}
+
+pub fn Node.cell_m(n: Node) -> f64 { 0.25 * (1i64 << n.level.to_i64()).to_f64() }
+
+/// The eight cubes around the centre which hold a planet of this radius.
+pub fn roots(radius_m: f64) -> Vec<Node> {
+    let level = 0u32
+    while 2.0 * (1i64 << level.to_i64()).to_f64() < radius_m { level += 1 }
+    let out: Vec<Node> = []
+    for p in (Box { lo: Point.new(-1, -1, -1), hi: Point.new(0, 0, 0) }).cells(1) { out.push(Node { level, at: p }) }
+    out
+}
+
+/// Projected size of a surface error. Distance is to the bounds of the cube.
+pub fn error_px(error_m: f64, distance_m: f64, height_px: f64, fov_y: f64) -> f64 {
+    let half = std.f64.tan(0.5 * fov_y)
+    error_m * height_px / (2.0 * half * std.f64.max(distance_m, 0.01))
+}
+
+/// Split above 2 pixels, merge below 1.
+pub fn refines(error_px: f64, was_split: bool) -> bool { error_px > (if was_split { 1.0f64 } else { 2.0f64 }) }
+
+@derive(Copy, Eq) priv enum State { Leaf, Split, Empty }
+
+/// A cube to draw. Seams has a bit for each face with a finer neighbour.
+@derive(Copy, Eq, Hash, Show) pub struct Piece { pub node: Node, pub seams: u8 }
+
+priv struct Tree {
+    states: Map<Node, State>
+    levels: Vec<Vec<Node>>
+}
+
+priv fn Tree.add(mut t: Tree, n: Node, surface: (Node) -> bool) {
+    let some = surface(n)
+    t.states.insert(n, if some { .Leaf } else { .Empty })
+    if some { t.levels[n.level.to_u64()].push(n) }
+}
+
+priv fn Tree.split(mut t: Tree, n: Node, surface: (Node) -> bool) {
+    t.states.insert(n, .Split)
+    for i in 0..8u32 { t.add(n.child(i), surface) }
+}
+
+// Faces of neighbours may differ by one level only.
+priv fn Tree.balance(mut t: Tree, n: Node, surface: (Node) -> bool) {
+    for face in 0..FACES {
+        let wanted = n.neighbour(face).parent()
+        loop {
+            let a = wanted
+            let top = t.levels.len().to_u32() - 1
+            while a.level < top && !t.states.contains(a) { a = a.parent() }
+            if a.level == wanted.level || !(t.states.lookup(a) is .Some(.Leaf)) { break }
+            t.split(a, surface)
+        }
+    }
+}
+
+/// A complete set of cubes. `surface` must say yes whenever the cube, with
+/// its faces, can hold a surface. A wrong no makes a hole.
+pub fn cut(roots: [Node], split: (Node) -> bool, surface: (Node) -> bool) -> Vec<Piece> requires roots.len() > 0 {
+    let top = roots[0].level.to_u64()
+    let t = Tree { states: Map.new(), levels: Vec.filled(top + 1, []) }
+    for n in roots { t.add(n, surface) }
+    for down in 0..top {
+        let level = top - down
+        for i in 0..t.levels[level].len() {
+            let n = t.levels[level][i]
+            if split(n) { t.split(n, surface) }
+        }
+    }
+    for level in 0..top {
+        for i in 0..t.levels[level].len() {
+            let n = t.levels[level][i]
+            if t.states.lookup(n) is .Some(.Leaf) { t.balance(n, surface) }
+        }
+    }
+    let out: Vec<Piece> = []
+    for level in t.levels {
+        for n in level {
+            if !(t.states.lookup(n) is .Some(.Leaf)) { continue }
+            let seams = 0u32
+            for face in 0..FACES {
+                if t.states.lookup(n.neighbour(face)) is .Some(.Split) { seams |= 1u32 << face }
+            }
+            out.push(Piece { node: n, seams: seams.to_u8() })
+        }
+    }
+    out
+}
+
+/// Limits of the distance over a cube, in quanta.
+@derive(Copy, Show) pub struct Bounds { pub lo: i32, pub hi: i32 }
+
+pub fn Bounds.surface(b: Bounds) -> bool { b.lo < 0 && b.hi >= 0 }

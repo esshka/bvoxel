@@ -1,0 +1,118 @@
+/// Static triangle meshes for rigid bodies, one shape for each chunk.
+namespace bvoxel.physics
+
+pub struct Colliders {
+    priv body: bbox3d.BodyId
+    priv shapes: Map<bvoxel.Point, bbox3d.ShapeId>
+}
+
+// Vertices exactly on a lattice point come once from every edge there.
+priv fn joined(m: bvoxel.Mesh) -> Vec<u32> {
+    let seen: Map<bvoxel.Point, u32> = Map.new()
+    let ids: Vec<u32> = Vec.with_capacity(m.vertices.len())
+    for i in 0..m.vertices.len() {
+        let at = m.vertices[i].at
+        if at[0] % bvoxel.UNIT != 0 || at[1] % bvoxel.UNIT != 0 || at[2] % bvoxel.UNIT != 0 {
+            ids.push(i.to_u32())
+            continue
+        }
+        let p = bvoxel.Point.new(at[0].to_i64(), at[1].to_i64(), at[2].to_i64())
+        if !seen.contains(p) { seen.insert(p, i.to_u32()) }
+        ids.push(seen.lookup(p).unwrap_or(i.to_u32()))
+    }
+    ids
+}
+
+// Cells 1..=CHUNK are the chunk, 0 and CHUNK + 1 belong to neighbours.
+priv fn owns(m: bvoxel.Mesh, a: u32, b: u32, c: u32) -> bool {
+    for axis in 0..3u64 {
+        let sum = m.vertices[a.to_u64()].at[axis] + m.vertices[b.to_u64()].at[axis] + m.vertices[c.to_u64()].at[axis]
+        let cell = sum / (3 * bvoxel.UNIT)
+        if cell < 1 || cell > CHUNK.to_i32() { return false }
+    }
+    true
+}
+
+// bbox3d takes the rim of a mesh for a cliff, and bodies trip over it. So the
+// edges are learned with one more ring of cells, and then the ring goes.
+priv fn chunk_mesh(s: Site, chunk: bvoxel.Point) -> Option<bbox3d.Mesh> {
+    let first = chunk.scale(CHUNK).add(bvoxel.Point.new(-1, -1, -1))
+    let m = bvoxel.mesh(CHUNK.to_u32() + 2, 0, { x, y, z =>
+        sample_at(s, first.x + (x / 2).to_i64(), first.y + (y / 2).to_i64(), first.z + (z / 2).to_i64())
+    }) { _x, _y, _z => 0 }
+    let points: Vec<bbox3d.Vec3> = Vec.with_capacity(m.vertices.len())
+    for v in m.vertices {
+        points.push(s.frame.cell_to_local(first.x.to_f64() + v.at[0].to_f64() / 1024.0, first.y.to_f64() + v.at[1].to_f64() / 1024.0,
+                                          first.z.to_f64() + v.at[2].to_f64() / 1024.0))
+    }
+    let ids = joined(m)
+    let all: Vec<u32> = Vec.with_capacity(m.indices.len())
+    let own: Vec<u32> = []
+    for t in 0..m.indices.len() / 3 {
+        let (a, b, c) = (m.indices[3 * t], m.indices[3 * t + 1], m.indices[3 * t + 2])
+        let keep = owns(m, a, b, c)
+        for i in [a, b, c] {
+            all.push(ids[i.to_u64()])
+            if keep { own.push(ids[i.to_u64()]) }
+        }
+    }
+    let .Some(out) = bbox3d.Mesh.from_triangles(points, own, bbox3d.MeshOptions { use_median_split: true }) else { return .None }
+    let .Some(wide) = bbox3d.Mesh.from_triangles(points, all, bbox3d.MeshOptions { use_median_split: true, identify_edges: true }) else { return .None }
+    take_edges(mut out, move wide)
+    .Some(move out)
+}
+
+// Both meshes have the same vertices, and the triangles of one are in the other.
+priv fn take_edges(mut out: bbox3d.Mesh, move wide: bbox3d.Mesh) {
+    let places: Map<bvoxel.Point, u64> = Map.with_capacity(wide.triangles.len())
+    for i in 0..wide.triangles.len() {
+        let c = wide.triangles[i].corners
+        places.insert(bvoxel.Point.new(c[0].to_i64(), c[1].to_i64(), c[2].to_i64()), i)
+    }
+    out.edge_angles = Vec.with_capacity(3 * out.triangles.len())
+    for i in 0..out.triangles.len() {
+        let c = out.triangles[i].corners
+        let at = places.lookup(bvoxel.Point.new(c[0].to_i64(), c[1].to_i64(), c[2].to_i64())).unwrap_or(0)
+        out.flags[i] = wide.flags[at]
+        for k in 0..3u64 { out.edge_angles.push(wide.edge_angles[3 * at + k]) }
+    }
+    out.vertex_flags = move wide.vertex_flags
+    out.ring_starts = move wide.ring_starts
+    out.ring_cliffs = move wide.ring_cliffs
+    out.ring_codes = move wide.ring_codes
+}
+
+pub fn Colliders.open(mut world: bbox3d.World, s: Site) -> Colliders needs { std.tasks.Tasks } fails { bbox3d.WorldError } {
+    let body = world.create_body(bbox3d.BodyDef { name: "terrain" })?
+    let c = Colliders { body, shapes: Map.new() }
+    c.update(mut world, s, s.box)?
+    c
+}
+
+/// Rebuild the chunks which the change touches. Bodies that rest on them wake
+/// up. Call it between two world steps.
+pub fn Colliders.update(mut c: Colliders, mut world: bbox3d.World, s: Site, changed: bvoxel.Box)
+    needs { std.tasks.Tasks } fails { bbox3d.WorldError } {
+    let near = changed.grow(2)
+    let chunks = s.chunks.cells(1).filter { k =>
+        let lo = k.scale(CHUNK)
+        near.touches(bvoxel.Box { lo, hi: lo.add(bvoxel.Point.new(CHUNK, CHUNK, CHUNK)) })
+    }
+    let meshes = std.tasks.par_map_dynamic(chunks, 1, { k => chunk_mesh(s, k) })
+    for i in 0..chunks.len() {
+        let old = c.shapes.lookup(chunks[i])
+        match meshes[i] {
+            .Some(mesh) => {
+                if old is .Some(id) { world.set_mesh(id, mesh, bbox3d.Vec3.splat(1.0))? } else {
+                    c.shapes.insert(chunks[i], world.create_mesh(c.body, bbox3d.ShapeDef {}, mesh, bbox3d.Vec3.splat(1.0))?)
+                }
+            }
+            .None => if old is .Some(id) {
+                world.destroy_shape(id, false)?
+                let _ = c.shapes.remove(chunks[i])
+            }
+        }
+    }
+}
+
+pub fn Colliders.count(c: Colliders) -> u64 { c.shapes.len() }

@@ -1,0 +1,18 @@
+namespace bcompute.gpu
+
+/// Submit once per batch. No implicit wait.
+pub fn submit(d: bgpu.Device, move encoder: bgpu.CommandEncoder) -> u64
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    if d.submit([encoder.finish()]) is .Some(index) { return index }
+    let errors = d.take_errors()
+    if !errors.is_empty() { fail errors[0].clone() }
+    fail bgpu.Error { kind: .DeviceLost, message: "GPU submission failed" }
+}
+
+pub fn wait(d: bgpu.Device) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let _ = try { d.poll()? } catch { e =>
+        fail bgpu.Error { kind: .DeviceLost, message: e.text() }
+    }
+    let errors = d.take_errors()
+    if !errors.is_empty() { fail errors[0].clone() }
+}

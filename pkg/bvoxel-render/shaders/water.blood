@@ -1,0 +1,163 @@
+namespace bvoxel.render
+
+// The largest value that a 16-bit float keeps, about.
+priv const SKY_DISTANCE: f32 = 60000.0
+
+priv fn droplet_vertex() -> bnaga.Module {
+    let k = bcompute.Kernel.vertex("droplet")
+    let view_ = k.uniform4("view", UNIFORMS)
+    let point = k.attribute4(0)
+    let motion = k.attribute4(1)
+    let id = k.vertex_index()
+    let two = k.u(2)
+    let column = k.remainder(id, two)
+    let line = k.quotient(id, two)
+    let corner: Vec<bcompute.F32> = []
+    for index in [column, line] {
+        let bit = k.from_uint(index)
+        let twice = gain(mut k, bit, 2.0)
+        corner.push(bias(mut k, twice, -1.0))
+    }
+    let origin = row3(mut k, view_, GRID)
+    let cell = setting(mut k, view_, GRID, 3)
+    let cells = k.xyz(point)
+    let centre = k.madd3(origin, cells, cell)
+    let middle = project(mut k, view_, centre)
+    let z = k.w(middle)
+    let angle = setting(mut k, view_, CENTRE, 3)
+    let pixel = k.mul(z, angle)
+    let own = setting(mut k, view_, SCREEN, 2)
+    let radius = larger(mut k, own, pixel)
+    let right = row3(mut k, view_, RIGHT)
+    let up = row3(mut k, view_, UP)
+    let dx = k.mul(corner[0], radius)
+    let dy = k.mul(corner[1], radius)
+    let side = k.madd3(centre, right, dx)
+    let world = k.madd3(side, up, dy)
+    let clip = project(mut k, view_, world)
+    let velocity = k.xyz(motion)
+    let squared = k.dot(velocity, velocity)
+    let fast = gain(mut k, squared, 1.0 / 35.0)
+    let speed = saturate(mut k, fast)
+    let local = k.vec3(corner[0], corner[1], speed)
+    let shape = k.vec4(local, radius)
+    let depth = k.splat4(z)
+    k.finish_vertex(clip, [shape, depth])
+}
+
+priv fn droplet_fragment() -> bnaga.Module {
+    let k = bcompute.Kernel.fragment("water_distance")
+    let view_ = k.uniform4("view", UNIFORMS)
+    let shape = k.attribute4(0)
+    let depth = k.attribute4(1)
+    let x = component(mut k, shape, 0)
+    let y = component(mut k, shape, 1)
+    let speed = component(mut k, shape, 2)
+    let radius = k.w(shape)
+    let xx = k.mul(x, x)
+    let yy = k.mul(y, y)
+    let rr = k.add(xx, yy)
+    let one = k.f(1.0)
+    let outside_ = k.greater(rr, one)
+    k.discard_if(outside_)
+    let hh = k.sub(one, rr)
+    let h = k.sqrt(hh)
+    let lift = k.mul(h, radius)
+    let centre = k.w(depth)
+    let front = k.sub(centre, lift)
+    let near = setting(mut k, view_, FORWARD, 3)
+    let z = larger(mut k, front, near)
+    let zero = k.f(0.0)
+    let value = k.vec3(z, speed, zero)
+    let output = k.vec4(value, one)
+    let reversed = k.div(near, z)
+    k.finish_fragment(output, .Some(reversed))
+}
+
+@derive(Copy) priv struct Screen {
+    view_: bcompute.Read4
+    solid: bcompute.Texture2D
+    water: bcompute.Texture2D
+    nearest: bcompute.Sampler
+}
+
+priv fn screen(mut k: bcompute.Kernel) -> Screen {
+    let view_ = k.uniform4("view", UNIFORMS)
+    let solid = k.texture_2d("solid")
+    let water = k.texture_2d("water")
+    let nearest = k.sampler("nearest")
+    Screen { view_, solid, water, nearest }
+}
+
+@derive(Copy, Eq) priv enum Axis { X, Y }
+
+// Coarse taps follow the particle size on the screen. Fine taps are adjacent pixels,
+// and remove the comb that the gaps between coarse taps leave.
+@derive(Copy, Eq) priv enum Taps { Coarse, Fine }
+
+// Bilateral Gauss filter of the water distance.
+priv fn smooth_fragment(axis: Axis, taps: Taps) -> bnaga.Module {
+    let k = bcompute.Kernel.fragment(if axis == .X { "smooth_x" } else { "smooth_y" })
+    let s = screen(mut k)
+    let coords = k.attribute4(0)
+    let u = component(mut k, coords, 0)
+    let v = component(mut k, coords, 1)
+    let here = k.sample_base(s.water, s.nearest, u, v)
+    let z = component(mut k, here, 0)
+    let wet = k.positive(z)
+    let zero = k.f(0.0)
+    let one = k.f(1.0)
+    let far = k.f(1.0e9)
+    let distance = k.choose(wet, z, far)
+    let radius = setting(mut k, s.view_, SCREEN, 2)
+    let scale = setting(mut k, s.view_, if axis == .X { RIGHT } else { UP }, 3)
+    let size = k.mul(radius, scale)
+    let angle = k.div(size, distance)
+    let wide = gain(mut k, angle, 0.22)
+    let bounded = k.clamp(wide, 0.0, if taps == .Coarse { 0.012 } else { 0.0 })
+    // Whole pixels: the nearest texel would make unequal steps.
+    let pixel = setting(mut k, s.view_, SCREEN, if axis == .X { 0 } else { 1 })
+    let pixels = k.div(bounded, pixel)
+    let whole = k.floor(pixels)
+    let at_least = bias(mut k, whole, 1.0)
+    let step = k.mul(at_least, pixel)
+    let middle = bias(mut k, if axis == .X { u } else { v }, -0.5)
+    let off_centre = k.abs(middle)
+    let border = k.f(0.5)
+    let weight = one
+    let depth = zero
+    let speed = component(mut k, here, 1)
+    for i in -7i32..=7 {
+        if i == 0 { continue }
+        let offset = gain(mut k, step, i.to_f32())
+        let x = if axis == .X { k.add(u, offset) } else { u }
+        let y = if axis == .X { v } else { k.add(v, offset) }
+        let sample = k.sample_base(s.water, s.nearest, x, y)
+        let there = component(mut k, sample, 0)
+        let change = k.sub(there, z)
+        let relative = k.div(change, radius)
+        let squared = k.mul(relative, relative)
+        let falling = gain(mut k, squared, -0.015)
+        let range = bias(mut k, falling, 1.0)
+        let keep = saturate(mut k, range)
+        // Drops both taps of a pair when one is off the screen, or the border would tilt.
+        let length = k.abs(offset)
+        let reach = k.add(off_centre, length)
+        let off_screen = k.greater(reach, border)
+        let inside_ = k.choose(off_screen, zero, keep)
+        let amount = gain(mut k, inside_, (-0.045 * (i * i).to_f32()).exp())
+        let dz = k.mul(change, amount)
+        let flow = component(mut k, sample, 1)
+        let moving = k.mul(flow, amount)
+        weight = k.add(weight, amount)
+        depth = k.add(depth, dz)
+        speed = k.add(speed, moving)
+    }
+    let shift = k.div(depth, weight)
+    let front = k.add(z, shift)
+    let flow = k.div(speed, weight)
+    let value = k.vec3(front, flow, zero)
+    let smooth = k.choose3(wet, value, k.splat3(zero))
+    let output = k.vec4(smooth, one)
+    k.finish_fragment(output)
+}

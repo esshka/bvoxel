@@ -1,0 +1,58 @@
+/// One kernel for an ordered batch of dirty bricks. Each input tile has a
+/// positive halo, so 8^3 cells read 9^3 samples, including edges and corners.
+namespace bvoxel.gpu
+
+pub const TILE: u32 = 729
+pub const BATCH: u32 = 64
+pub const CELLS: u32 = BATCH * bvoxel.SAMPLES
+
+/// Corner number = dx + 2*dy + 4*dz. Permute when using a different table.
+pub fn mask_module() -> bnaga.Module {
+    let k = bcompute.Kernel.new("bvoxel_masks")
+    let input = k.indices("tiles", TILE * BATCH)
+    let output = k.output_u("masks", CELLS)
+    let i = k.lane()
+    let bound = k.u(CELLS)
+    let outside = k.at_least(i, bound)
+    k.return_if(outside)
+    let eight = k.u(8)
+    let nine = k.u(9)
+    let stride = k.u(TILE)
+    let x = k.remainder(i, eight)
+    let row = k.quotient(i, eight)
+    let y = k.remainder(row, eight)
+    let plane = k.quotient(row, eight)
+    let z = k.remainder(plane, eight)
+    let tile = k.quotient(plane, eight)
+    let start = k.times(tile, stride)
+    let sz = k.times(z, nine)
+    let yz = k.plus(y, sz)
+    let syz = k.times(yz, nine)
+    let local = k.plus(x, syz)
+    let base = k.plus(start, local)
+    let divisor = k.u(65536)
+    let threshold = k.u(bvoxel.ZERO)
+    let zero = k.u(0)
+    let mask = zero
+    for c in 0..8u32 {
+        let delta = k.u(c % 2 + 9 * ((c / 2) % 2 + 9 * (c / 4)))
+        let ix = k.plus(base, delta)
+        let word = k.load_u(input, ix)
+        let distance = k.remainder(word, divisor)
+        let solid = k.less(distance, threshold)
+        let weight = k.u(1u32 << c)
+        let bit = k.choose_u(solid, weight, zero)
+        mask = k.plus(mask, bit)
+    }
+    k.store_u(output, i, mask)
+    k.finish()
+}
+
+/// Allocate for the full batch. Fill unused tiles with AIR or ignore their
+/// output. Record the result into a compute pass via dispatch.record(mut pass).
+pub fn prepare(d: bgpu.Device, mut scope: bgpu.Scope, tiles: bgpu.Buffer,
+               masks: bgpu.Buffer) -> bcompute.gpu.Dispatch
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let p = bcompute.gpu.Pipeline.compile(d, mut scope, mask_module())?
+    p.bind(d, mut scope, [tiles, masks], CELLS)?
+}

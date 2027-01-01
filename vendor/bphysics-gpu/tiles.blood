@@ -1,0 +1,64 @@
+namespace bphysics.gpu
+
+// Each brick maps to a workgroup. Only one lane can write a particular
+// grid node, even where two independently moving shapes overlap.
+priv const TX: u32 = 8
+priv const TY: u32 = 4
+priv const TZ: u32 = 4
+priv const LANES: u32 = TX * TY * TZ
+priv const SKIN: f32 = 0.84
+
+priv struct Tiles {
+    side: u32
+    nx: u32
+    ny: u32
+    touched: Vec<u32> = []
+    lists: Vec<Vec<u32>>
+    packed: Vec<u32> = []
+}
+
+priv fn make_tiles(n: u32) -> Tiles {
+    let nx = (n + TX - 1) / TX
+    let ny = (n + TY - 1) / TY
+    let nz = (n + TZ - 1) / TZ
+    Tiles { side: n, nx, ny, lists: Vec.filled((nx * ny * nz).to_u64(), []) }
+}
+
+priv fn begin_tiles(mut t: Tiles) {
+    for key in t.touched { t.lists[key.to_u64()].clear() }
+    t.touched.clear()
+    t.packed.clear()
+}
+
+priv fn include_shape(mut t: Tiles, shape: u32, bounds: bbox3d.AABB) {
+    let last = (t.side - 1).to_f32()
+    let lo = bounds.lower_bound.max(bbox3d.Vec3.ZERO)
+    let hi = bounds.upper_bound.min(bbox3d.Vec3.splat(last))
+    if hi.x < lo.x || hi.y < lo.y || hi.z < lo.z { return }
+    for z in (lo.z.to_u32() / TZ)..=(hi.z.to_u32() / TZ) {
+        for y in (lo.y.to_u32() / TY)..=(hi.y.to_u32() / TY) {
+            let base = t.nx * (y + t.ny * z)
+            for x in (lo.x.to_u32() / TX)..=(hi.x.to_u32() / TX) {
+                let key = base + x
+                if t.lists[key.to_u64()].is_empty() { t.touched.push(key) }
+                t.lists[key.to_u64()].push(shape)
+            }
+        }
+    }
+}
+
+// First 3*n words: linear origin, inclusive start and exclusive end in
+// the same buffer. The tail contains one list of shape IDs per brick.
+priv fn pack_tiles(mut t: Tiles) {
+    let start = 3 * t.touched.len().to_u32()
+    for key in t.touched {
+        let x = key % t.nx * TX
+        let y = key / t.nx % t.ny * TY
+        let z = key / (t.nx * t.ny) * TZ
+        t.packed.push(x + t.side * (y + t.side * z))
+        t.packed.push(start)
+        start += t.lists[key.to_u64()].len().to_u32()
+        t.packed.push(start)
+    }
+    for key in t.touched { t.packed.append_copy(t.lists[key.to_u64()]) }
+}

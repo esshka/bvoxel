@@ -1,0 +1,142 @@
+namespace mpm
+
+// The driver's generic zeroing loop runs on lane zero. Stripe the stores
+// across all lanes and reuse the barrier that publishes the anchor.
+priv fn clear_words(mut k: bcompute.Kernel, local: bcompute.AtomicI, lane: bcompute.U32, width: u32, words: u32) {
+    let zero = k.i(0)
+    for j in 0..(words / width) {
+        let at = offset(mut k, lane, j * width)
+        k.atomic_store(local, at, zero)
+    }
+    if words % width != 0 {
+        let tail = k.u(words % width)
+        let valid = k.less(lane, tail)
+        k.when(valid) { mut b =>
+            let at = offset(mut b, lane, words - words % width)
+            b.atomic_store(local, at, zero)
+        }
+    }
+}
+
+@derive(Copy) priv struct Origin {
+    x: bcompute.U32
+    y: bcompute.U32
+    z: bcompute.U32
+    first: bcompute.U32
+}
+
+priv fn tile_origin(mut k: bcompute.Kernel, s: Stencil, plan: Plan, edge: u32,
+                    lane: bcompute.U32, active: bcompute.Flag) -> Origin {
+    let side = plan.opt.side
+    let anchor = k.shared4("anchor", 1)
+    let zero = k.u(0)
+    let first = k.equal(lane, zero)
+    let bx = k.from_uint(s.x.base)
+    let by = k.from_uint(s.y.base)
+    let bz = k.from_uint(s.z.base)
+    let candidate = k.vec3(bx, by, bz)
+    if plan.opt.accumulation is .Subgroup {
+        // Publish only lane zero's subgroup. No assumption about hardware
+        // subgroup width is necessary. Misses still take the direct path.
+        let end = k.f(side.to_f32())
+        let sentinel = k.splat3(end)
+        let valid = k.choose3(active, candidate, sentinel)
+        candidate = k.subgroup_min3(valid)
+    }
+    k.when(first) { mut b =>
+        let bounded = b.clamp3(candidate, 0.0, (side - edge).to_f32())
+        let pad = b.f(0.0)
+        let a = b.vec4(bounded, pad)
+        b.store4(anchor.output, zero, a)
+    }
+    k.barrier()
+    let record = k.load4(anchor.input, zero)
+    let xyz = k.xyz(record)
+    let ox = k.element(xyz, 0)
+    let oy = k.element(xyz, 1)
+    let oz = k.element(xyz, 2)
+    let x = k.index(ox)
+    let y = k.index(oy)
+    let z = k.index(oz)
+    let start = linear_index(mut k, side, x, y, z)
+    Origin { x, y, z, first: start }
+}
+
+priv fn flush_node(mut k: bcompute.Kernel, local: bcompute.AtomicI, global: bcompute.AtomicI,
+                   index: bcompute.U32, start: bcompute.U32, side: u32, edge: u32) {
+    let src = scaled(mut k, index, 4)
+    let a = offset(mut k, src, 1)
+    let b = offset(mut k, src, 2)
+    let c = offset(mut k, src, 3)
+    let x = k.atomic_load(local, src)
+    let y = k.atomic_load(local, a)
+    let z = k.atomic_load(local, b)
+    let m = k.atomic_load(local, c)
+    // Mass alone is insufficient. A tiny weight can round to zero and
+    // still carry one quantum of momentum.
+    let xy = k.bit_or(x, y)
+    let zm = k.bit_or(z, m)
+    let bits = k.bit_or(xy, zm)
+    let occupied = k.nonzero(bits)
+    k.when(occupied) { mut builder =>
+        let width = builder.u(edge)
+        let depth = builder.u(edge * edge)
+        let dx = builder.remainder(index, width)
+        let row = builder.quotient(index, width)
+        let dy = builder.remainder(row, width)
+        let dz = builder.quotient(index, depth)
+        let delta = linear_index(mut builder, side, dx, dy, dz)
+        let node = builder.plus(start, delta)
+        let base = scaled(mut builder, node, 4)
+        let values = [x, y, z, m]
+        for j in 0..4u32 {
+            let at = offset(mut builder, base, j)
+            builder.atomic_add(global, at, values[j.to_u64()])
+        }
+    }
+}
+
+// Spatial locality is an optimization only. A particle that no longer fits
+// in its group's tile deposits the exact same integers directly into storage.
+priv fn tiled(mut k: bcompute.Kernel, plan: Plan, p: Deposit, i: bcompute.U32, global: bcompute.AtomicI) {
+    let edge = plan.opt.tile + 2
+    let nodes = edge * edge * edge
+    let local = k.shared_accumulator("tile", 4 * nodes)
+    let lane = k.local_lane()
+    clear_words(mut k, local, lane, plan.opt.lanes, 4 * nodes)
+    let s = p.stencil
+    let count = k.u(plan.opt.particles)
+    let active = k.less(i, count)
+    let origin = tile_origin(mut k, s, plan, edge, lane, active)
+    k.when(active) { mut b =>
+        // Unsigned underflow puts an offset outside the small valid range.
+        let x = b.minus(s.x.base, origin.x)
+        let y = b.minus(s.y.base, origin.y)
+        let z = b.minus(s.z.base, origin.z)
+        let end = b.u(edge - 2)
+        let fit_x = b.less(x, end)
+        let fit_y = b.less(y, end)
+        let fit_z = b.less(z, end)
+        let fit_xy = b.both(fit_x, fit_y)
+        let fits = b.both(fit_xy, fit_z)
+        b.branch(fits, { mut inside =>
+            let first = linear_index(mut inside, edge, x, y, z)
+            scatter_nodes(mut inside, p, .Fixed(local), first, edge, plan.scale)
+        }, { mut outside =>
+            scatter_nodes(mut outside, p, .Fixed(global), s.first, plan.opt.side, plan.scale)
+        })
+    }
+    k.barrier()
+    let size = k.u(nodes)
+    for batch in 0..((nodes + plan.opt.lanes - 1) / plan.opt.lanes) {
+        let node = offset(mut k, lane, batch * plan.opt.lanes)
+        if (batch + 1) * plan.opt.lanes <= nodes {
+            flush_node(mut k, local, global, node, origin.first, plan.opt.side, edge)
+        } else {
+            let valid = k.less(node, size)
+            k.when(valid) { mut b =>
+                flush_node(mut b, local, global, node, origin.first, plan.opt.side, edge)
+            }
+        }
+    }
+}

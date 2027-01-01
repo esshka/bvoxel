@@ -1,0 +1,64 @@
+/// Where the mine is, and what is dug there. Local metres, +Y up.
+namespace mine
+
+priv const EARTH: bplanet.Planet = bplanet.Planet { seed: 20270101 }
+priv const BASIN_R: f64 = 3.2
+priv const WATER_TOP: f64 = -0.6
+priv const SPACING: f64 = 0.075
+
+/// The ground above a point where eight regions meet, 7 to 9 m down.
+priv fn find_corner() -> Option<(bvoxel.physics.Frame, f64)> {
+    for i in 0..4000i64 {
+        let y = 256.0 * (i % 61 - 30).to_f64()
+        let z = 256.0 * (i / 61 - 2500).to_f64()
+        let side = (EARTH.radius_m * EARTH.radius_m - y * y - z * z).sqrt()
+        let ground = EARTH.radius_m + EARTH.height_m(side, y, z)
+        let x = 256.0 * (((ground * ground - y * y - z * z).sqrt() - 8.0) / 256.0).round_ties_even()
+        let r = (x * x + y * y + z * z).sqrt()
+        let depth = EARTH.radius_m + EARTH.height_m(x, y, z) - r
+        // The cave noise must leave the rock around the mine whole.
+        if depth < 7.0 || depth > 9.0 { continue }
+        let up = (r + depth) / r
+        let frame = bvoxel.physics.Frame.at([x * up, y * up, z * up])
+        if whole(frame) { return .Some((frame, depth)) }
+    }
+    .None
+}
+
+priv fn whole(f: bvoxel.physics.Frame) -> bool {
+    for i in 0..1000u32 {
+        let p = f.to_planet(2.0 * (i % 10).to_f64() - 9.0, -14.0 + 1.1 * (i / 10 % 10).to_f64(), 2.0 * (i / 100).to_f64() - 9.0)
+        if EARTH.distance_m(p[0], p[1], p[2]) > -1.0 { return false }
+    }
+    true
+}
+
+priv fn bore(f: bvoxel.physics.Frame, a: [f64; 3], b: [f64; 3], radius_m: f64) -> bvoxel.Dig {
+    bvoxel.Dig { from: f.quanta(a[0], a[1], a[2]), to: f.quanta(b[0], b[1], b[2]), radius: (radius_m * 1024.0).to_u32() }
+}
+
+priv fn basin(f: bvoxel.physics.Frame) -> bvoxel.Dig { bore(f, [-4.0, 0.0, 0.0], [-4.0, 0.0, 0.0], BASIN_R) }
+
+/// The gallery runs through the corner itself, so this dig changes 8 regions.
+priv fn gallery(f: bvoxel.physics.Frame, depth: f64) -> bvoxel.Dig { bore(f, [-2.5, -depth - 0.5, 0.0], [5.0, -depth - 1.5, 0.5], 2.0) }
+priv fn shaft(f: bvoxel.physics.Frame, depth: f64) -> bvoxel.Dig { bore(f, [-4.0, -2.0, 0.0], [-2.0, -depth - 0.5, 0.0], 1.0) }
+priv fn alcove(f: bvoxel.physics.Frame, depth: f64) -> bvoxel.Dig { bore(f, [4.0, -depth - 1.0, 1.0], [5.0, -depth, 4.0], 1.3) }
+
+priv fn water_origin() -> bbox3d.Pos { bbox3d.Pos.new(-9.6, -13.5, -9.6) }
+
+/// Points on a grid that fill the basin.
+priv fn basin_points() -> Vec<bbox3d.Pos> {
+    let out: Vec<bbox3d.Pos> = []
+    let n = (2.0 * BASIN_R / SPACING).to_u32()
+    for k in 0..n {
+        for j in 0..n {
+            for i in 0..n {
+                let x = (i.to_f64() + 0.5) * SPACING - BASIN_R
+                let y = (j.to_f64() + 0.5) * SPACING - BASIN_R
+                let z = (k.to_f64() + 0.5) * SPACING - BASIN_R
+                if y < WATER_TOP && (x * x + y * y + z * z).sqrt() < BASIN_R - 0.1 { out.push(bbox3d.Pos.new((x - 4.0).to_f32(), y.to_f32(), z.to_f32())) }
+            }
+        }
+    }
+    out
+}

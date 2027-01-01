@@ -1,0 +1,52 @@
+namespace bphysics
+
+/// A box swept by a sphere, placed in a body's local space. Zero core
+/// dimensions give a sphere, one nonzero dimension gives a capsule.
+@derive(Copy) pub struct Collider {
+    pub body: bbox3d.BodyId
+    pub local: bbox3d.Transform = bbox3d.Transform.IDENTITY
+    pub half: bbox3d.Vec3 = bbox3d.Vec3.ZERO
+    pub radius: f32 = 0.0
+    pub friction: f32 = 0.0
+}
+
+pub fn Collider.valid(c: Collider) -> bool {
+    c.local.is_valid() && c.half.is_valid() && c.half.x >= 0.0 && c.half.y >= 0.0 && c.half.z >= 0.0 &&
+    c.radius.is_finite() && (c.radius > 0.0 || (c.radius == 0.0 && c.half.x > 0.0 && c.half.y > 0.0 && c.half.z > 0.0)) &&
+    c.friction.is_finite() && c.friction >= 0.0
+}
+
+/// World-space impulses accumulated during one physics tick in N·s and N·m·s.
+/// The angular component is about the centre of mass, not the body origin.
+@derive(Copy) pub struct Reaction {
+    pub linear: bbox3d.Vec3 = bbox3d.Vec3.ZERO
+    pub angular: bbox3d.Vec3 = bbox3d.Vec3.ZERO
+}
+
+pub fn Reaction.add(a: Reaction, b: Reaction) -> Reaction {
+    Reaction { linear: a.linear.add(b.linear), angular: a.angular.add(b.angular) }
+}
+
+pub fn Reaction.apply(r: Reaction, mut world: bbox3d.World, body: bbox3d.BodyId) fails { bbox3d.WorldError } {
+    if !(world.body_type(body)? is .Dynamic) { return }
+    if r.linear.length_squared() > 0.0 { world.apply_linear_impulse_to_center(body, r.linear, true)? }
+    if r.angular.length_squared() > 0.0 { world.apply_angular_impulse(body, r.angular, true)? }
+}
+
+@derive(Copy) pub struct Pose {
+    pub transform: bbox3d.WorldTransform
+    pub com: bbox3d.Pos
+}
+
+pub fn Pose.read(world: bbox3d.World, body: bbox3d.BodyId) -> Pose fails { bbox3d.WorldError } {
+    Pose { transform: world.body_transform(body)?, com: world.body_world_center(body)? }
+}
+
+/// Interpolate about the mass centre even for bodies with an offset origin.
+pub fn Pose.interpolate(a: Pose, b: Pose, t: f32) -> Pose {
+    let com = a.com.lerp(b.com, t)
+    let q = a.transform.q.nlerp(b.transform.q, t)
+    let offset = a.transform.inv_point(a.com)
+    let p = com.offset(q.rotate(offset).neg())
+    Pose { transform: bbox3d.WorldTransform { p, q }, com }
+}

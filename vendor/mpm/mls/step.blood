@@ -1,0 +1,145 @@
+namespace mpm
+
+/// Bootstrap only. The first deposit assumes a zero initial affine field.
+pub fn Plan.seed(p: Plan) -> bnaga.Module {
+    let k = bcompute.Kernel.new("seed", p.opt.lanes)
+    let src = k.input4("particles", p.capacity() * 2)
+    let grid = global_target(mut k, p)
+    let i = checked_lane(mut k, p.opt.particles)
+    if p.reads_order() {
+        let order = k.output_u("order", p.capacity())
+        k.store_u(order, i, i)
+    }
+    let blocks = bind_blocks(mut k, p)
+    let base = scaled(mut k, i, 2)
+    let next = offset(mut k, base, 1)
+    let a = k.load4(src, base)
+    let b = k.load4(src, next)
+    let pos = k.xyz(a)
+    let volume = k.w(a)
+    let v = k.xyz(b)
+    let zero = k.f(0.0)
+    let column_zero = k.splat3(zero)
+    let affine = bcompute.Mat3 { x: column_zero, y: column_zero, z: column_zero }
+    let (_, matrix) = response(mut k, p, base, volume, affine, true)
+    let d = deposit(mut k, p, pos, v, matrix)
+    scatter_nodes(mut k, d, grid, d.stencil.first, p.opt.side, p.scale)
+    mark_stencil(mut k, p, blocks, d.stencil)
+    k.finish()
+}
+
+priv fn stop_at_wall(mut k: bcompute.Kernel, next: bcompute.Vec3, bounded: bcompute.Vec3,
+                     velocity: bcompute.Vec3, dim: u32) -> bcompute.F32 {
+    let a = k.element(next, dim)
+    let b = k.element(bounded, dim)
+    let u = k.element(velocity, dim)
+    let lo = k.greater(a, b)
+    let hi = k.greater(b, a)
+    let hit = k.either(lo, hi)
+    let zero = k.f(0.0)
+    k.choose(hit, zero, u)
+}
+
+/// In-register state between advection and the next grid deposit. The
+/// matrix includes both velocity gradients and the stress impulse.
+pub struct Transfer {
+    pub position: bcompute.Vec3
+    pub velocity: bcompute.Vec3
+    pub volume: bcompute.F32
+    pub matrix: bcompute.Mat3
+}
+
+priv fn integrate(mut k: bcompute.Kernel, p: Plan, particles: bcompute.Buffer4, grid: bcompute.Read4,
+                  i: bcompute.U32, contact: Option<Contact>,
+                  edit: (mut bcompute.Kernel, bcompute.U32, Transfer) -> Transfer) -> Deposit {
+    let base = scaled(mut k, i, 2)
+    let source = k.load4(particles.input, base)
+    let old = k.xyz(source)
+    let j = k.w(source)
+    let s = stencil(mut k, p.opt.side, old)
+    let motion = gather(mut k, grid, s, p.opt.side)
+    let (volume, matrix) = response(mut k, p, base, j, motion.affine, false)
+    let dt = k.f(p.opt.dt)
+    let free = k.madd3(old, motion.velocity, dt)
+    let (next, projected) = if contact is .Some(field) {
+        contact_step(mut k, p, field, s, free, motion.velocity)
+    } else {
+        (free, motion.velocity)
+    }
+    let v = k.clamp3(projected, -SPEED, SPEED)
+    let pos = k.clamp3(next, 1.0, p.opt.side.to_f32() - 2.0)
+    let x = stop_at_wall(mut k, next, pos, v, 0)
+    let y = stop_at_wall(mut k, next, pos, v, 1)
+    let z = stop_at_wall(mut k, next, pos, v, 2)
+    let velocity = k.vec3(x, y, z)
+    // Records that move carry their ID next to the velocity.
+    let tag = if p.moves_records() {
+        let at = offset(mut k, base, 1)
+        let old = k.load4(particles.input, at)
+        k.w(old)
+    } else { k.f(0.0) }
+    let id = particle_id(mut k, p, i, tag)
+    let value = edit(mut k, id, Transfer { position: pos, velocity, volume, matrix })
+    let point = k.vec4(value.position, value.volume)
+    let speed = k.vec4(value.velocity, tag)
+    let second = offset(mut k, base, 1)
+    k.store4(particles.output, base, point)
+    k.store4(particles.output, second, speed)
+    deposit(mut k, p, value.position, value.velocity, value.matrix)
+}
+
+// The stable ID of a live record. Padding keeps its index, which is never
+// below the particle count.
+priv fn particle_id(mut k: bcompute.Kernel, p: Plan, i: bcompute.U32, tag: bcompute.F32) -> bcompute.U32 {
+    if !p.moves_records() { return i }
+    let count = k.u(p.opt.particles)
+    let one = k.f(1.0)
+    let live = k.less(i, count)
+    let minus = k.f(-1.0)
+    let stored = k.mul(tag, minus)
+    let shifted = k.sub(stored, one)
+    let positive = k.clamp(shifted, 0.0, p.opt.particles.to_f32())
+    let own = k.index(positive)
+    k.choose_u(live, own, i)
+}
+
+/// Finish this substep and prepare the next grid while C is still in registers.
+pub fn Plan.g2p2g(p: Plan, field: Option<view Field> = .None) -> bnaga.Module {
+    p.g2p2g_with(field) { mut _k, _id, value => value.clone() }
+}
+
+/// Define a boundary condition once while constructing the shader. Write
+/// and scatter the same projected state. The callback must retain safe
+/// positions and bounded velocity and stress. It receives the stable particle
+/// ID, also where records move. Skip side effects for padding, whose IDs are
+/// not below the particle count.
+pub fn Plan.g2p2g_with(p: Plan, field: Option<view Field>,
+                       edit: (mut bcompute.Kernel, bcompute.U32, Transfer) -> Transfer) -> bnaga.Module {
+    let k = bcompute.Kernel.new("g2p2g", p.opt.lanes)
+    let state = k.storage4("particles", p.capacity() * 2)
+    let velocity = k.input4("velocity", p.nodes())
+    let target = global_target(mut k, p)
+    let contact = bind_field(mut k, p, field)
+    let lane = if p.opt.accumulation.local() { k.lane() } else { checked_lane(mut k, p.opt.particles) }
+    let i = lane
+    if p.reads_order() {
+        let order = k.indices("order", p.capacity())
+        let sorted = k.load_u(order, lane)
+        let count = k.u(p.opt.particles)
+        let active = k.less(lane, count)
+        i = k.choose_u(active, sorted, lane)
+    }
+    let blocks = bind_blocks(mut k, p)
+    let d = integrate(mut k, p, state, velocity, i, contact, edit)
+    if p.opt.accumulation.local() {
+        let .Fixed(grid) = target else {
+            assert false
+            return k.finish()
+        }
+        if blocks is .Some(state) { packed(mut k, p, d, i, grid, state) } else { tiled(mut k, p, d, lane, grid) }
+    } else {
+        scatter_nodes(mut k, d, target, d.stencil.first, p.opt.side, p.scale)
+        mark_stencil(mut k, p, blocks, d.stencil)
+    }
+    k.finish()
+}

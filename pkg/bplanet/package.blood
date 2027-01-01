@@ -1,0 +1,6 @@
+Package {
+    name: "bplanet"
+    src: "."
+    deps: [Dep { name: "bvoxel" }]
+    caps: [.Scheduler]
+}

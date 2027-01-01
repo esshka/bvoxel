@@ -1,0 +1,130 @@
+namespace mpm.gpu
+
+// Packed transfers, block skipping and moving the records must only change
+// speed. Tiled plans evaluate the same expressions with plain 32-bit sums.
+priv struct Final {
+    particles: Vec<mpm.Particle>
+    history: Vec<mpm.PlasticState>
+}
+
+priv fn final_state(d: bgpu.Device, opt: mpm.Options, initial: [mpm.Particle], steps: u32) -> Final
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error, mpm.Invalid } {
+    let p = mpm.Plan.new(opt)?
+    let field = mpm.Field.sphere(p)?
+    let s = Solver.open(d, p, initial, .Some(field))?
+    defer s.close()
+    s.advance(steps)?
+    // A second run must not see blocks or momentum of the first one.
+    s.reset(initial)?
+    s.advance(steps)?
+    Final { particles: s.snapshot()?, history: s.plastic_state()? }
+}
+
+priv fn assert_same_history(a: [mpm.PlasticState], b: [mpm.PlasticState]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].diagonal == b[i].diagonal && a[i].off == b[i].off
+        assert a[i].log_plastic == b[i].log_plastic && a[i].flow == b[i].flow
+    }
+}
+
+priv fn assert_same(a: [mpm.Particle], b: [mpm.Particle]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        let p = a[i]
+        let q = b[i]
+        assert p.x == q.x && p.y == q.y && p.z == q.z && p.volume == q.volume
+        assert p.vx == q.vx && p.vy == q.vy && p.vz == q.vz
+    }
+}
+
+priv fn compare(opt: mpm.Options, steps: u32, rush: bool) needs { bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid } {
+    let instance = bgpu.Instance.new()
+    defer instance.close()
+    let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+    defer adapter.close()
+    let needed = required(.Packed)
+    if !adapter.features().contains(needed) { return }
+    let d = adapter.request_device(required_features: needed)?
+    defer d.close()
+    d.keep_errors()
+    let scene = mpm.Plan.new(opt)?.drop_scene()
+    if rush {
+        // Everything at the speed limit inside a few cells drives the sums
+        // of single nodes as close to their bounds as a scene can.
+        for i in 0..scene.len() {
+            let sign = if i % 64 < 32 { 1.0f32 } else { -1.0f32 }
+            let p = scene[i]
+            scene[i] = mpm.Particle { x: 12.0 + 0.08 * (p.x - 12.0), y: 20.0 + 0.08 * (p.y - 20.0),
+                                      z: 12.0 + 0.08 * (p.z - 12.0), vx: 8.0 * sign, vy: -8.0 * sign, vz: 8.0 * sign }
+        }
+    }
+    let reference = opt
+    reference.accumulation = .Tiled
+    let tested = opt
+    tested.accumulation = .Packed
+    let a = final_state(d, reference, scene, steps)?
+    let b = final_state(d, tested, scene, steps)?
+    assert_same(a.particles, b.particles)
+    assert_same_history(a.history, b.history)
+}
+
+@tag("gpu")
+test "packed replays restart from the original order" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let needed = required(.Packed)
+        if !adapter.features().contains(needed) { return }
+        let d = adapter.request_device(required_features: needed)?
+        defer d.close()
+        d.keep_errors()
+        let p = mpm.Plan.new(particles: 20003, rebin: 8, accumulation: .Packed)?
+        let s = Solver.open(d, p, p.drop_scene(), .None, true)?
+        defer s.close()
+        s.advance(200)?
+        let water = s.snapshot()?
+        s.replay(.Sand)?
+        s.advance(200)?
+        let sand = s.snapshot()?
+        let history = s.plastic_state()?
+        s.replay(.Water)?
+        s.advance(200)?
+        assert_same(water, s.snapshot()?)
+        s.replay(.Sand)?
+        s.advance(200)?
+        assert_same(sand, s.snapshot()?)
+        assert_same_history(history, s.plastic_state()?)
+    } }
+}
+
+@tag("gpu")
+test "packed transfers match tiled ones with a partial group" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        for material in [mpm.Material.Water, mpm.Material.Sand, mpm.Material.Snow] {
+            compare(mpm.Options { particles: 20003, side: 33, rebin: 8, material }, 400, false)?
+        }
+    } }
+}
+
+@tag("gpu")
+test "two sums per atomic match plain sums in large scenes" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        for material in [mpm.Material.Water, mpm.Material.Sand, mpm.Material.Snow] {
+            compare(mpm.Options { particles: 1000000, side: 64, rebin: 16, material }, 200, false)?
+        }
+        // Half the scale needs four copies of the tile.
+        compare(mpm.Options { particles: 500000, side: 64, rebin: 16 }, 200, false)?
+    } }
+}
+
+@tag("gpu")
+test "packed sums survive dense particles at the speed limit" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        compare(mpm.Options { particles: 1000000, side: 64, rebin: 16 }, 40, true)?
+        compare(mpm.Options { particles: 1000000, side: 64, rebin: 16, material: .Snow }, 40, true)?
+    } }
+}

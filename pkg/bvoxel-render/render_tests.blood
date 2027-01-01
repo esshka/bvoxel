@@ -1,0 +1,107 @@
+namespace bvoxel.render
+
+priv fn check_module(move m: bnaga.Module) fails { bnaga.ValidationError } {
+    let _ = bnaga.validate(m, bnaga.ValidationOptions {})?
+}
+
+test "every shader module validates" {
+    check_module(full_vertex())?
+    check_module(sky_fragment())?
+    check_module(terrain_vertex())?
+    check_module(box_vertex())?
+    for side in [Side.Outside, Side.Inside] { check_module(solid_fragment(side))? }
+    check_module(droplet_vertex())?
+    check_module(droplet_fragment())?
+    for taps in [Taps.Coarse, Taps.Fine] {
+        check_module(smooth_fragment(.X, taps))?
+        check_module(smooth_fragment(.Y, taps))?
+    }
+    check_module(composite_fragment())?
+}
+
+test "a PNG has the signature, the header, checked chunks and the pixels" {
+    let rgba: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 4]
+    let file = png(2, 2, rgba)
+    assert file[0..8] == [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    assert file[16..26] == [0u8, 0, 0, 2, 0, 0, 0, 2, 8, 6]
+    let crc = std.hash.crc32(file[12..29])
+    assert file[29..33] == [(crc >> 24).to_u8(), (crc >> 16 & 255).to_u8(), (crc >> 8 & 255).to_u8(), (crc & 255).to_u8()]
+    let end = file.len()
+    assert file[end - 8..end] == [0x49u8, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82][0..8]
+    let rows = std.compress.deflate.inflate_zlib(file[41..end - 16], .{})?
+    assert rows == [0u8, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 255, 1, 2, 3, 4]
+}
+
+test "a readback row is a multiple of 256 bytes" {
+    assert row_bytes(1) == 256
+    assert row_bytes(64) == 256
+    assert row_bytes(65) == 512
+}
+
+// A square of side 2 that faces +z.
+priv fn square(x: f32, y: f32, z: f32, material: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for c in [[-1.0f32, -1.0f32], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+        for f in [x + c[0], y + c[1], z, material, 0.0, 0.0, 1.0, 0.0] { out.push(f) }
+    }
+    out
+}
+
+priv fn pixel(image: [u8], width: u64, x: u64, y: u64) -> [u32; 3] {
+    let at = 4 * (y * width + x)
+    [image[at].to_u32(), image[at + 1].to_u32(), image[at + 2].to_u32()]
+}
+
+priv fn reddish(c: [u32; 3]) -> bool { c[0] > c[1] + 40 && c[0] > c[2] + 40 }
+priv fn greenish(c: [u32; 3]) -> bool { c[1] > c[0] + 10 && c[1] > c[2] + 20 }
+priv fn bluish(c: [u32; 3]) -> bool { c[2] > c[0] + 10 }
+
+@tag("gpu")
+test "a picture has the right way up and the nearer surface" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let d = adapter.request_device()?
+        defer d.close()
+        d.keep_errors()
+        let (w, h) = (90u32, 60u32)
+        let r = Renderer.open(d, w, h)?
+        defer r.close()
+        let camera = Camera { eye: [0.0, 0.0, 10.0], target: [0.0, 0.0, 0.0] }
+        let scene = Scene { sun: [0.9, 0.5, 0.7] }
+        let nothing = r.draw(camera, scene, [], .None)?
+        assert nothing.len() == 90 * 60 * 4
+        assert bluish(pixel(nothing, 90, 45, 30))
+
+        // Grass in the middle, drawn after the ore behind it and before the ore in front of its upper half.
+        let vertices = square(0.0, 0.0, -1.0, 5.0)
+        for more in [square(0.0, 0.0, 0.0, 1.0), square(0.0, 1.5, 1.0, 5.0)] { for f in more { vertices.push(f) } }
+        let indices: Vec<u32> = []
+        for s in 0..3u32 { for i in [0u32, 1, 2, 0, 2, 3] { indices.push(4 * s + i) } }
+        r.set_mesh(vertices, indices)?
+        let crate: [f32; 18] = [-3.0, -1.0, 0.0, 0.7, 0.7, 0.7, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.7, 0.05, 0.03]
+        let image = r.draw(camera, scene, crate, .None)?
+        assert greenish(pixel(image, 90, 45, 32))
+        assert reddish(pixel(image, 90, 45, 19))
+        assert reddish(pixel(image, 90, 26, 36))
+        assert bluish(pixel(image, 90, 64, 36))
+        assert bluish(pixel(image, 90, 45, 50))
+
+        // Seen from behind, the ore at the back wins and is dark cut rock.
+        let back = r.draw(Camera { eye: [0.0, 0.0, -10.0], target: [0.0, 0.0, 0.0] }, scene, [], .None)?
+        let cut = pixel(back, 90, 45, 32)
+        assert cut[0] < 130 && !greenish(cut)
+
+        // A layer of particles in front of the lower half hides the rock there only.
+        let drops: Vec<f32> = []
+        for x in 0..20 { for y in 0..8 { for f in [x.to_f32() * 0.5, y.to_f32() * 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0] { drops.push(f) } } }
+        let buffer = d.create_buffer_init(contents: bgpu.bytes_of(drops), usage: bgpu_types.BufferUsages.VERTEX)
+        defer d.drop(buffer)
+        let water = Water { buffer, count: 160, origin: [-2.5, -2.0, 4.0], cell_m: 0.5 }
+        let wet = r.draw(camera, scene, [], .Some(water))?
+        assert bluish(pixel(wet, 90, 45, 36))
+        assert reddish(pixel(wet, 90, 45, 19))
+    } }
+}

@@ -1,0 +1,164 @@
+/// Counting sort of particle IDs. Only contiguity within a bin matters.
+/// The order of bins across different workgroups is deliberately unspecified.
+namespace mpm
+
+priv const SCAN: u32 = 256
+// Four-cell parent containing eight 2^3 bins. Keeping siblings adjacent
+// lets a 32-lane group cross bin boundaries without necessarily spilling.
+priv const PARENT: u32 = 4
+
+/// Whether transfer lanes find their particles through the sorted IDs.
+pub fn Plan.reads_order(p: Plan) -> bool { p.opt.rebin > 0 && !p.moves_records() }
+
+priv fn parent_side(side: u32) -> u32 { (side + PARENT - 1) / PARENT }
+
+pub fn Plan.bins(p: Plan) -> u32 {
+    let dim = parent_side(p.opt.side)
+    let count = p.siblings() * dim * dim * dim
+    ((count + SCAN - 1) / SCAN) * SCAN
+}
+
+// Bins per parent. Packed plans sort by single cells instead of 2^3 cells.
+priv fn Plan.siblings(p: Plan) -> u32 { if p.opt.accumulation is .Packed { 64 } else { 8 } }
+
+// Position along a Hilbert curve through 4^3 cells. It enters at the origin
+// and leaves at the far end of X, next to the entry of the following parent.
+// Consecutive particles thus stay compact even where a group crosses cells.
+// Skilling's transform for two bits per axis.
+priv fn hilbert(mut k: bcompute.Kernel, x: bcompute.U32, y: bcompute.U32, z: bcompute.U32) -> bcompute.U32 {
+    let zero = k.u(0)
+    let one = k.u(1)
+    let two = k.u(2)
+    let axes = [x, y, z]
+    for i in 0..3u64 {
+        let high = k.at_least(axes[i], two)
+        let both = k.bit_xor_u(axes[0], axes[i])
+        let differ = k.remainder(both, two)
+        let flip = k.choose_u(high, one, differ)
+        let own = k.choose_u(high, zero, differ)
+        // Axis zero never differs from itself, so only the flip applies.
+        let first = k.bit_xor_u(axes[0], flip)
+        if i > 0 { axes[i] = k.bit_xor_u(axes[i], own) }
+        axes[0] = first
+    }
+    axes[1] = k.bit_xor_u(axes[1], axes[0])
+    axes[2] = k.bit_xor_u(axes[2], axes[1])
+    let odd = k.at_least(axes[2], two)
+    let turn = k.choose_u(odd, one, zero)
+    let rank = zero
+    let low = zero
+    for i in 0..3u64 {
+        let a = k.bit_xor_u(axes[i], turn)
+        let upper = k.quotient(a, two)
+        let lower = k.remainder(a, two)
+        rank = scaled(mut k, rank, 2)
+        rank = k.plus(rank, upper)
+        low = scaled(mut k, low, 2)
+        low = k.plus(low, lower)
+    }
+    let base = scaled(mut k, rank, 8)
+    k.plus(base, low)
+}
+
+priv fn bin_index(mut k: bcompute.Kernel, p: Plan, src: bcompute.Read4, i: bcompute.U32) -> bcompute.U32 {
+    let dim = parent_side(p.opt.side)
+    let base = scaled(mut k, i, 2)
+    let sample = k.load4(src, base)
+    let pos = k.xyz(sample)
+    let half = k.f(0.5)
+    let bias = k.splat3(half)
+    let shifted = k.sub3(pos, bias)
+    if p.siblings() == 64 {
+        let fx = k.element(shifted, 0)
+        let fy = k.element(shifted, 1)
+        let fz = k.element(shifted, 2)
+        let cx = k.index(fx)
+        let cy = k.index(fy)
+        let cz = k.index(fz)
+        let four = k.u(PARENT)
+        let qx = k.quotient(cx, four)
+        let qy = k.quotient(cy, four)
+        let qz = k.quotient(cz, four)
+        let parent = linear_index(mut k, dim, qx, qy, qz)
+        let base_key = scaled(mut k, parent, 64)
+        let rx = k.remainder(cx, four)
+        let ry = k.remainder(cy, four)
+        let rz = k.remainder(cz, four)
+        let rank = hilbert(mut k, rx, ry, rz)
+        return k.plus(base_key, rank)
+    }
+    let coords = k.scale3(shifted, half)
+    let x = k.element(coords, 0)
+    let y = k.element(coords, 1)
+    let z = k.element(coords, 2)
+    let bx = k.index(x)
+    let by = k.index(y)
+    let bz = k.index(z)
+    let two = k.u(2)
+    let px = k.quotient(bx, two)
+    let py = k.quotient(by, two)
+    let pz = k.quotient(bz, two)
+    let lx = k.remainder(bx, two)
+    let ly = k.remainder(by, two)
+    let lz = k.remainder(bz, two)
+    let parent = linear_index(mut k, dim, px, py, pz)
+    let base_key = scaled(mut k, parent, 8)
+    let child_key = linear_index(mut k, 2, lx, ly, lz)
+    k.plus(base_key, child_key)
+}
+
+pub fn Plan.histogram(p: Plan) -> bnaga.Module {
+    let k = bcompute.Kernel.new("histogram", GRID_LANES)
+    let state = k.input4("particles", 2 * p.capacity())
+    let counts = k.counter("counts", p.bins())
+    let cursor = k.output_u("cursor", 1)
+    let i = checked_lane(mut k, p.opt.particles)
+    let zero = k.u(0)
+    let one = k.u(1)
+    let leader = k.equal(i, zero)
+    k.when(leader) { mut b => b.store_u(cursor, zero, zero) }
+    let key = bin_index(mut k, p, state, i)
+    k.atomic_add_u(counts, key, one)
+    k.finish()
+}
+
+// Each block claims one contiguous range. No second scan over the block
+// totals is needed. All bin counts are reset for the next histogram.
+pub fn Plan.allocate_bins(p: Plan) -> bnaga.Module {
+    let k = bcompute.Kernel.new("allocate_bins", SCAN)
+    let counts = k.storage_u("counts", p.bins())
+    let cursor = k.counter("cursor", 1)
+    let offsets = k.output_u("offsets", p.bins())
+    let claim = k.shared_u("claim", 1)
+    let i = k.lane()
+    let lane = k.local_lane()
+    let zero = k.u(0)
+    let n = k.load_u(counts.input, i)
+    k.store_u(counts.output, i, zero)
+    let total = k.inclusive_sum(n)
+    let last = k.u(SCAN - 1)
+    let leader = k.equal(lane, last)
+    k.when(leader) { mut b =>
+        let start = b.fetch_add(cursor, zero, total)
+        b.store_u(claim.output, zero, start)
+    }
+    k.barrier()
+    let block = k.load_u(claim.input, zero)
+    let exclusive = k.minus(total, n)
+    let offset = k.plus(block, exclusive)
+    k.store_u(offsets, i, offset)
+    k.finish()
+}
+
+pub fn Plan.permute(p: Plan) -> bnaga.Module {
+    let k = bcompute.Kernel.new("permute", GRID_LANES)
+    let state = k.input4("particles", 2 * p.capacity())
+    let offsets = k.counter("offsets", p.bins())
+    let order = k.output_u("order", p.capacity())
+    let i = checked_lane(mut k, p.opt.particles)
+    let key = bin_index(mut k, p, state, i)
+    let one = k.u(1)
+    let slot = k.fetch_add(offsets, key, one)
+    k.store_u(order, slot, i)
+    k.finish()
+}

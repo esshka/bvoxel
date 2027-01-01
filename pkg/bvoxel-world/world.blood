@@ -1,0 +1,91 @@
+/// One planet with its journal. Every change is durable before it is visible.
+namespace bvoxel.world
+
+pub linear struct World {
+    priv store: bvoxel.store.Store
+    priv terrain: bplanet.Terrain
+    priv revision: u64
+    /// Regions changed since the last checkpoint.
+    priv dirty: Set<bvoxel.Point>
+}
+
+/// What a change touched, and the revision that has it. Hand it to every
+/// view of the rock before the next tick.
+@derive(Copy) pub struct Change {
+    pub revision: u64
+    pub box: bvoxel.Box
+}
+
+@derive(Copy, Eq, Show) pub enum Damage {
+    Region { x: i64, y: i64, z: i64 }
+    Edit { revision: u64 }
+}
+
+// A world only opens with the arithmetic it was saved with.
+priv fn identity(p: bplanet.Planet) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BVW1")
+    b.push_u32_le(bplanet.GENERATOR_VERSION)
+    b.push_u32_le(bvoxel.EDIT_VERSION)
+    b.push_u64_le(p.seed)
+    b.push_u64_le(p.radius_m.to_bits())
+    b.push_u64_le(p.relief_m.to_bits())
+    b.into_vec()
+}
+
+// The rock at the last durable revision, and the regions no checkpoint has yet.
+priv fn replay(planet: bplanet.Planet, loaded: bvoxel.store.Loaded) -> (bplanet.Terrain, Set<bvoxel.Point>)
+    needs { std.tasks.Tasks } fails { Damage } {
+    let t = bplanet.Terrain.new(planet)
+    for s in loaded.regions {
+        let (x, y, z) = (s.key[0], s.key[1], s.key[2])
+        let .Some((r, _)) = bvoxel.Region.decode(s.data) else { fail .Region { x, y, z } }
+        t.restore(bvoxel.Point.new(x, y, z), r)
+    }
+    let dirty: Set<bvoxel.Point> = Set.new()
+    for e in loaded.tail {
+        let .Some(d) = bvoxel.Dig.decode(e.payload) else { fail .Edit { revision: e.revision } }
+        for id in t.dig(d) { let _ = dirty.insert(id) }
+    }
+    (t, dirty)
+}
+
+/// A new world if the directory is empty, otherwise the last durable state.
+/// One process may open a directory at a time.
+pub fn World.open(dir: str, planet: bplanet.Planet) -> World needs { std.sys.Fs, std.tasks.Tasks }
+    fails { Damage, bvoxel.store.Error, std.sys.IoError } requires planet.valid() {
+    let (store, loaded) = bvoxel.store.open(dir, identity(planet))?
+    errdefer bvoxel.store.Store.close(move store)
+    let (terrain, dirty) = replay(planet, loaded)?
+    World { store: move store, terrain, revision: loaded.revision + loaded.tail.len(), dirty }
+}
+
+pub fn World.close(move w: World) needs { std.sys.Fs } {
+    let World { store, .. } = move w
+    store.close()
+}
+
+pub fn World.terrain(w: World) -> view bplanet.Terrain from { w } { w.terrain }
+pub fn World.revision(w: World) -> u64 { w.revision }
+
+/// Returns after the dig is on disk, a few milliseconds. On a failure the
+/// rock is unchanged, and the world must be closed and opened again.
+pub fn World.dig(mut w: World, d: bvoxel.Dig) -> Change needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bvoxel.store.Error, std.sys.IoError } requires d.valid() {
+    w.store.append(w.revision + 1, d.encode())?
+    w.revision += 1
+    for id in w.terrain.dig(d) { let _ = w.dirty.insert(id) }
+    Change { revision: w.revision, box: d.reach() }
+}
+
+/// Fold the journal into region snapshots, so the next open is fast.
+pub fn World.checkpoint(mut w: World) needs { std.sys.Fs } fails { bvoxel.store.Error, std.sys.IoError } {
+    let changed: Vec<bvoxel.store.Snapshot> = []
+    for id in w.dirty.items_view() {
+        if w.terrain.region(id) is .Some(r) {
+            changed.push(bvoxel.store.Snapshot { key: [id.x, id.y, id.z], data: r.encode(w.revision) })
+        }
+    }
+    w.store.checkpoint(changed)?
+    w.dirty.clear()
+}

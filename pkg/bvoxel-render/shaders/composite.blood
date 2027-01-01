@@ -1,0 +1,173 @@
+namespace bvoxel.render
+
+priv struct Pixel {
+    u: bcompute.F32
+    v: bcompute.F32
+    z: bcompute.F32
+    speed: bcompute.F32
+    ray: bcompute.Vec3
+}
+
+// Screen tangent of the water surface. A neighbour counts less the further it is in depth,
+// and the nearer one always counts a little: the other can be across a silhouette.
+priv fn tangent(mut k: bcompute.Kernel, s: Screen, p: Pixel, axis: Axis) -> bcompute.Vec3 {
+    let size = setting(mut k, s.view_, SCREEN, if axis == .X { 0 } else { 1 })
+    let radius = setting(mut k, s.view_, SCREEN, 2)
+    let here = k.scale3(p.ray, p.z)
+    let edges: Vec<bcompute.Vec3> = []
+    let gaps: Vec<bcompute.F32> = []
+    for direction in [1.0f32, -1.0f32] {
+        let offset = gain(mut k, size, direction)
+        let u = if axis == .X { k.add(p.u, offset) } else { p.u }
+        let v = if axis == .X { p.v } else { k.add(p.v, offset) }
+        let sample = k.sample_base(s.water, s.nearest, u, v)
+        let found = component(mut k, sample, 0)
+        let middle = bias(mut k, if axis == .X { u } else { v }, -0.5)
+        let reach = k.abs(middle)
+        let off_screen = k.greater(reach, k.f(0.5))
+        let z = k.choose(off_screen, k.f(0.0), found)
+        let ray = view_ray(mut k, s.view_, u, v)
+        let there = k.scale3(ray, z)
+        let edge = k.sub3(there, here)
+        let sign = k.f(direction)
+        edges.push(k.scale3(edge, sign))
+        let change = k.sub(z, p.z)
+        let gap = k.abs(change)
+        gaps.push(k.div(gap, radius))
+    }
+    let second = k.greater(gaps[0], gaps[1])
+    let nearer = k.choose3(second, edges[1], edges[0])
+    let little = k.f(0.01)
+    let sum = k.scale3(nearer, little)
+    for i in 0..2 {
+        let falling = gain(mut k, gaps[i], -0.15)
+        let range = bias(mut k, falling, 1.0)
+        let weight = saturate(mut k, range)
+        sum = k.madd3(sum, edges[i], weight)
+    }
+    sum
+}
+
+priv fn behind(mut k: bcompute.Kernel, s: Screen, p: Pixel, normal: bcompute.Vec3) -> bcompute.Vec4 {
+    let right = row3(mut k, s.view_, RIGHT)
+    let up = row3(mut k, s.view_, UP)
+    let nx = k.dot(normal, right)
+    let ny = k.dot(normal, up)
+    let du = gain(mut k, nx, -0.02)
+    let dv = gain(mut k, ny, 0.02)
+    let u = k.add(p.u, du)
+    let v = k.add(p.v, dv)
+    let bent = k.sample_base(s.solid, s.nearest, u, v)
+    let straight = k.sample_base(s.solid, s.nearest, p.u, p.v)
+    let bent_z = k.w(bent)
+    let straight_z = k.w(straight)
+    let valid = k.greater(bent_z, p.z)
+    let a = k.xyz(bent)
+    let b = k.xyz(straight)
+    let color = k.choose3(valid, a, b)
+    let z = k.choose(valid, bent_z, straight_z)
+    k.vec4(color, z)
+}
+
+priv fn absorbed(mut k: bcompute.Kernel, path: bcompute.F32) -> bcompute.Vec3 {
+    let channels: Vec<bcompute.F32> = []
+    for rate in [-0.95f32, -0.20, -0.13] {
+        let depth = gain(mut k, path, rate)
+        channels.push(k.exp(depth))
+    }
+    k.vec3(channels[0], channels[1], channels[2])
+}
+
+priv fn water_color(mut k: bcompute.Kernel, s: Screen, p: Pixel) -> bcompute.Vec3 {
+    let dx = tangent(mut k, s, p, .X)
+    let dy = tangent(mut k, s, p, .Y)
+    let across = k.cross(dy, dx)
+    let normal = unit(mut k, across)
+    let dir = unit(mut k, p.ray)
+    let scene = behind(mut k, s, p, normal)
+    let scene_z = k.w(scene)
+    let thickness = k.sub(scene_z, p.z)
+    let bounded = k.clamp(thickness, 0.0, 60.0)
+    let clear = absorbed(mut k, bounded)
+    let ground = k.xyz(scene)
+    let through = k.mul3(ground, clear)
+    let eye = row3(mut k, s.view_, EYE)
+    let up = vertical(mut k, s.view_, eye)
+    let day = daylight(mut k, s.view_, up)
+    let white = rgb(mut k, [1.0, 1.0, 1.0])
+    let lost = k.sub3(white, clear)
+    let deep = rgb(mut k, [0.012, 0.11, 0.17])
+    let glow = k.scale3(deep, day)
+    let body = k.madd3(through, k.mul3(glow, lost), k.f(1.0))
+    let facing = k.dot(dir, normal)
+    let grazing = bias(mut k, facing, 1.0)
+    let edge = saturate(mut k, grazing)
+    let two = k.mul(edge, edge)
+    let four = k.mul(two, two)
+    let five = k.mul(four, edge)
+    let scaled = gain(mut k, five, 0.75)
+    let fresnel = bias(mut k, scaled, 0.03)
+    let double = gain(mut k, facing, -2.0)
+    let mirrored = k.madd3(dir, normal, double)
+    let reflected = sky(mut k, s.view_, mirrored, false)
+    let glossy = mix(mut k, body, reflected, fresnel)
+    let sun = row3(mut k, s.view_, SUN)
+    let cosine = k.dot(mirrored, sun)
+    let spark = lobe(mut k, cosine, 350.0)
+    let sparkle = k.mul(spark, day)
+    let gold = rgb(mut k, [2.6, 2.3, 1.9])
+    let glinting = k.madd3(glossy, gold, sparkle)
+    let foam = gain(mut k, p.speed, 0.45)
+    let pale = rgb(mut k, [0.62, 0.76, 0.82])
+    let froth = k.scale3(pale, day)
+    let color = mix(mut k, glinting, froth, foam)
+    let delta = k.scale3(p.ray, p.z)
+    hazed(mut k, s.view_, color, delta)
+}
+
+// Fitted ACES curve by Narkowicz.
+priv fn tone_mapped(mut k: bcompute.Kernel, color: bcompute.Vec3) -> bcompute.Vec3 {
+    let exposure = k.f(0.62)
+    let exposed = k.scale3(color, exposure)
+    let channels: Vec<bcompute.F32> = []
+    for i in 0..3u32 {
+        let x = k.element(exposed, i)
+        let a = gain(mut k, x, 2.51)
+        let b = bias(mut k, a, 0.03)
+        let top = k.mul(x, b)
+        let c = gain(mut k, x, 2.43)
+        let d = bias(mut k, c, 0.59)
+        let e = k.mul(x, d)
+        let bottom = bias(mut k, e, 0.14)
+        let y = k.div(top, bottom)
+        channels.push(saturate(mut k, y))
+    }
+    k.vec3(channels[0], channels[1], channels[2])
+}
+
+priv fn composite_fragment() -> bnaga.Module {
+    let k = bcompute.Kernel.fragment("composite")
+    let s = screen(mut k)
+    let coords = k.attribute4(0)
+    let u = component(mut k, coords, 0)
+    let v = component(mut k, coords, 1)
+    let sample = k.sample_base(s.water, s.nearest, u, v)
+    let z = component(mut k, sample, 0)
+    let speed = component(mut k, sample, 1)
+    let solid = k.sample_base(s.solid, s.nearest, u, v)
+    let solid_z = k.w(solid)
+    let wet = k.positive(z)
+    // Particles overlap the rock that holds them by up to their radius.
+    let radius = setting(mut k, s.view_, SCREEN, 2)
+    let back = k.add(z, radius)
+    let in_front = k.greater(solid_z, back)
+    let visible = k.both(wet, in_front)
+    let ray = view_ray(mut k, s.view_, u, v)
+    let water = water_color(mut k, s, Pixel { u, v, z, speed, ray })
+    let dry = k.xyz(solid)
+    let color = k.choose3(visible, water, dry)
+    let mapped = tone_mapped(mut k, color)
+    let one = k.f(1.0)
+    let output = k.vec4(mapped, one)
+    k.finish_fragment(output)
+}

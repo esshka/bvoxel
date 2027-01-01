@@ -1,0 +1,151 @@
+/// The planet before any edit, as a function of seed and lattice point.
+namespace bplanet
+
+/// Bump with any change to this file or to noise.blood. Saved worlds keep the
+/// geology they started with.
+pub const GENERATOR_VERSION: u32 = 1
+
+/// 524 km in quanta. Farther distances only keep their sign. The difference
+/// of two samples still fits in i32.
+pub const FAR: i32 = 536870912
+
+priv const OCTAVES: u32 = 17
+priv const GAIN: f64 = 0.62
+priv const CAVE_SCALE: f64 = 70.0
+priv const CAVE_WIDTH: f64 = 2.6
+priv const CAVE_STEEP: f64 = 26.0
+priv const CAVE_DEPTH: f64 = 220.0
+
+/// Material numbers in the rock. Zero is air.
+pub const SOIL: u16 = 1
+pub const DIRT: u16 = 2
+pub const ROCK: u16 = 3
+pub const DEEP: u16 = 4
+pub const ORE: u16 = 5
+pub const SNOW: u16 = 6
+
+/// relief_m is the height of the largest octave, over a wavelength of half
+/// the radius. Each octave halves the wavelength.
+@derive(Copy, Eq) pub struct Planet {
+    pub seed: u64
+    pub radius_m: f64 = 6371000.0
+    pub relief_m: f64 = 4200.0
+}
+
+pub fn Planet.valid(p: Planet) -> bool {
+    p.radius_m >= 16.0 && p.radius_m + p.highest_m() < 16777216.0 && p.relief_m >= 0.0 && p.relief_m < 0.25 * p.radius_m
+}
+
+/// No ground is higher above the radius, or deeper below it, than this.
+pub fn Planet.highest_m(p: Planet) -> f64 { p.relief_m / (1.0 - GAIN) }
+
+/// Height of the ground over the radius, in the direction of a point.
+pub fn Planet.height_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
+    let r = (x * x + y * y + z * z).sqrt()
+    if r < 1.0 { return 0.0 }
+    let f = 2.0 / r
+    let (u, v, w) = (x * f, y * f, z * f)
+    let sum = 0.0f64
+    let scale = 1.0f64
+    let weight = p.relief_m
+    for k in 0..OCTAVES {
+        sum += weight * noise(mix(p.seed, k.to_u64()), u * scale, v * scale, w * scale)
+        weight *= GAIN
+        scale *= 2.0
+    }
+    sum
+}
+
+// Tunnels follow the lines where two noises are zero.
+priv fn Planet.cave_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
+    let (u, v, w) = (x / CAVE_SCALE, y / CAVE_SCALE, z / CAVE_SCALE)
+    let a = noise(mix(p.seed, 101), u, v, w)
+    let b = noise(mix(p.seed, 102), u, v, w)
+    CAVE_WIDTH - CAVE_STEEP * (a * a + b * b).sqrt()
+}
+
+// The caves fade out at CAVE_DEPTH, where their distance meets the rock's.
+priv fn hollow(ground: f64, cave: f64) -> f64 {
+    std.f64.max(ground, std.f64.min(cave, ground + CAVE_DEPTH))
+}
+
+/// Signed distance in metres, negative in the rock. Near the ground its slope
+/// is close to one, in caves it can be lower.
+pub fn Planet.distance_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
+    let ground = (x * x + y * y + z * z).sqrt() - p.radius_m - p.height_m(x, y, z)
+    if ground >= CAVE_WIDTH || ground <= -CAVE_DEPTH - CAVE_WIDTH { return ground }
+    hollow(ground, p.cave_m(x, y, z))
+}
+
+priv fn metres(s: bvoxel.Point) -> (f64, f64, f64) { (0.25 * s.x.to_f64(), 0.25 * s.y.to_f64(), 0.25 * s.z.to_f64()) }
+
+priv fn quanta(m: f64) -> i32 { std.f64.clamp(m * 1024.0, -FAR.to_f64(), FAR.to_f64()).round_ties_even().to_i32() }
+
+/// Distance at an L0 lattice point in quanta, limited to FAR.
+pub fn Planet.sample(p: Planet, s: bvoxel.Point) -> i32 {
+    let (x, y, z) = metres(s)
+    quanta(p.distance_m(x, y, z))
+}
+
+/// Material of a lattice point in the rock. The corner of a coarse cell lies
+/// below the ground it stands for, by up to slack_m.
+pub fn Planet.material(p: Planet, s: bvoxel.Point, slack_m: f64 = 0.0) -> u16 {
+    let (x, y, z) = metres(s)
+    let height = p.height_m(x, y, z)
+    let depth = p.radius_m + height - (x * x + y * y + z * z).sqrt() - slack_m
+    if depth < 0.6 { return if height > 0.55 * p.relief_m { SNOW } else { SOIL } }
+    if depth < 2.5 { return DIRT }
+    let vein = noise(mix(p.seed, 201), x / 7.0, y / 7.0, z / 7.0)
+    if vein > 0.62 { return ORE }
+    if depth < 60.0 { ROCK } else { DEEP }
+}
+
+// Limits of the distance to the ground alone, in metres, from the value in the
+// middle and the steepest slope.
+priv fn Planet.ground_limits(p: Planet, x: f64, y: f64, z: f64, reach: f64) -> (f64, f64) {
+    let r = (x * x + y * y + z * z).sqrt()
+    let least = r - reach
+    let highest = p.highest_m()
+    let low = least - p.radius_m - highest
+    let high = r + reach - p.radius_m + highest
+    if least <= 0.5 * p.radius_m || low >= CAVE_WIDTH || high <= -CAVE_DEPTH - CAVE_WIDTH { return (low, high) }
+    // A move of reach turns the direction by at most 2 * reach / least.
+    let turn = 2.0 * reach / least
+    let change = 0.0f64
+    let scale = 2.0f64
+    let weight = p.relief_m
+    for _ in 0..OCTAVES {
+        change += weight * std.f64.min(2.0, SLOPE * scale * turn)
+        weight *= GAIN
+        scale *= 2.0
+    }
+    let middle = r - p.radius_m - p.height_m(x, y, z)
+    (std.f64.max(low, middle - reach - change), std.f64.min(high, middle + reach + change))
+}
+
+priv fn middle(box: bvoxel.Box) -> (f64, f64, f64, f64) {
+    let (ax, ay, az) = metres(box.lo)
+    let (bx, by, bz) = metres(box.hi)
+    let (x, y, z) = (0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
+    (x, y, z, ((bx - x) * (bx - x) + (by - y) * (by - y) + (bz - z) * (bz - z)).sqrt())
+}
+
+/// Whether the box is under the ground, judged from its middle. Good enough to
+/// choose detail. Proofs about samples need bounds.
+pub fn Planet.buries(p: Planet, box: bvoxel.Box) -> bool {
+    let (x, y, z, reach) = middle(box)
+    (x * x + y * y + z * z).sqrt() - p.radius_m - p.height_m(x, y, z) < -1.2 * reach
+}
+
+/// Limits for every sample of the box, its faces included. Never from the
+/// corners, which cannot see a cave between them.
+pub fn Planet.bounds(p: Planet, box: bvoxel.Box) -> bvoxel.Bounds {
+    let (x, y, z, reach) = middle(box)
+    let (low, high) = p.ground_limits(x, y, z, reach)
+    let cave = CAVE_WIDTH
+    if high > -CAVE_DEPTH - CAVE_WIDTH && low < CAVE_WIDTH {
+        cave = std.f64.min(cave, p.cave_m(x, y, z) + CAVE_STEEP * 1.415 * SLOPE * reach / CAVE_SCALE)
+    }
+    // One quantum for the rounding.
+    bvoxel.Bounds { lo: quanta(low) - 1, hi: quanta(hollow(high, cave)) + 1 }
+}

@@ -1,0 +1,129 @@
+/// The first vertical slice, as a check with pictures: dig a mine through a
+/// corner of eight regions, open it under running water, save, leave, return.
+namespace mine
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+priv struct Wrong { what: str }
+
+priv fn check(ok: bool, what: str) needs { std.sys.Stdio } fails { Wrong, std.sys.IoError } {
+    if !ok {
+        say("WRONG $what")?
+        fail Wrong { what: what.clone() }
+    }
+    say("ok    $what")?
+}
+
+// Every sample of the mine and its surroundings.
+priv fn digest(t: bplanet.Terrain, d: [bvoxel.Dig]) -> u64 {
+    let sum = 0u64
+    for x in d {
+        for s in x.reach().cells(1) {
+            let v = t.sample(s).to_i64().cast_unsigned() ^ (t.material(s).to_u64() << 32)
+            sum = std.u64.wrapping_mul(sum ^ v, 0x9E3779B97F4A7C15)
+            sum ^= sum >> 29
+        }
+    }
+    sum
+}
+
+priv fn section(name: str) -> Shot { Shot { name: name.clone(), eye: [1.5, -3.0, 19.0], target: [-0.5, -5.2, 0.0], cut: .Some(0.3) } }
+
+priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+    fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let .Some((frame, depth)) = find_corner() else { fail Wrong { what: "no region corner under whole rock" } }
+    say("mine at ${frame.origin[0]} ${frame.origin[1]} ${frame.origin[2]} m, region corner $depth m down")?
+    let all = [basin(frame), gallery(frame, depth), shaft(frame, depth), alcove(frame, depth)]
+
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+    defer adapter.close()
+    let mode = mpm.gpu.preferred(adapter)
+    let d = adapter.request_device(required_features: mpm.gpu.required(mode))?
+    defer d.close()
+    d.keep_errors()
+    let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?
+    defer bvoxel.render.Renderer.close(move r)
+    let v = bvoxel.world.View.new()
+
+    let before = first_visit(d, mode, mut r, mut v, frame, all, dir, out)?
+    second_visit(d, mode, mut r, mut v, frame, all, dir, out, before)?
+}
+
+priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View,
+                    frame: bvoxel.physics.Frame, all: [bvoxel.Dig], dir: str, out: str) -> u64
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let w = bvoxel.world.World.open(dir, EARTH)?
+    defer bvoxel.world.World.close(move w)
+    check(w.revision() == 0, "the save directory is new")?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: true }, [], .None, 0, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "2-flight", eye: [-900.0, 420.0, 1400.0], target: [0.0, 0.0, 0.0], near: 1.0 }, [], .None, 0, out)?)?
+
+    for i in 0..2u64 { v.invalidate(w.dig(all[i])?) }
+    check(w.terrain().regions().len() == 8, "the gallery changed 8 regions")?
+    let clock = std.time.Timer.start()
+    let s = start(d, mode, w, frame)?
+    defer Session.close(move s)
+    say("ground ready in ${clock.elapsed_ms()} ms")?
+    s.run(150)?
+    let held = s.count()?
+    say(held.text())?
+    check(held.deep == 0 && held.in_rock * 1000 < held.total, "the basin holds its water")?
+    let drops = s.sim.particle_buffer()
+    let count = held.total.to_u32()
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "3-basin", eye: [3.5, 4.0, 7.0], target: [-3.8, -1.0, 0.0] }, s.boxes()?, .Some(drops), count, out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, section("4-closed"), s.boxes()?, .Some(drops), count, out)?)?
+
+    clock = std.time.Timer.start()
+    let change = w.dig(all[2])?
+    let saved = clock.elapsed_ms()
+    s.publish(w, change)?
+    v.invalidate(change)
+    say("live dig: saved and cut in $saved ms, colliders and water field in ${clock.elapsed_ms() - saved} ms")?
+    s.run(45)?
+    say(take(mut r, mut v, w.terrain(), frame, section("5-breakthrough"), s.boxes()?, .Some(drops), count, out)?)?
+    s.run(400)?
+    let fell = s.count()?
+    say(fell.text())?
+    check(fell.deep * 2 > fell.total, "most of the water went down the new shaft")?
+    check(fell.in_rock * 1000 < fell.total, "no water is in the rock")?
+    say(take(mut r, mut v, w.terrain(), frame, section("6-flooded"), s.boxes()?, .Some(drops), count, out)?)?
+
+    w.checkpoint()?
+    v.invalidate(w.dig(all[3])?)
+    digest(w.terrain(), all)
+}
+
+priv fn second_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render.Renderer, mut v: bvoxel.world.View,
+                     frame: bvoxel.physics.Frame, all: [bvoxel.Dig], dir: str, out: str, before: u64)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let clock = std.time.Timer.start()
+    let w = bvoxel.world.World.open(dir, EARTH)?
+    defer bvoxel.world.World.close(move w)
+    say("opened again in ${clock.elapsed_ms()} ms")?
+    check(w.revision() == 4 && digest(w.terrain(), all) == before, "every sample of the mine came back")?
+    let s = start(d, mode, w, frame)?
+    defer Session.close(move s)
+    s.run(450)?
+    let fell = s.count()?
+    say(fell.text())?
+    check(fell.deep * 2 > fell.total && fell.in_rock * 1000 < fell.total, "water runs through the saved mine")?
+    let drops = Option.Some(s.sim.particle_buffer())
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "7-inside", eye: [4.6, -8.0, 0.6], target: [-3.0, -9.6, 0.0] }, s.boxes()?, drops, fell.total.to_u32(), out)?)?
+    say(take(mut r, mut v, w.terrain(), frame, Shot { name: "8-leaving", eye: [0.0, 60.0, 90.0], target: [0.0, 0.0, 0.0], near: 0.5 }, s.boxes()?, drops, fell.total.to_u32(), out)?)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: mine NEW_SAVE_DIR PICTURE_DIR")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(args[1])?
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { bgpu.Gpu, std.Log.Null } { play(args[0], args[1])? } }
+    0
+}

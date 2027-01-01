@@ -1,0 +1,143 @@
+namespace mpm
+
+priv fn wall(mut k: bcompute.Kernel, coord: bcompute.U32, n: u32,
+             velocity: bcompute.Vec3, axis: u32) -> bcompute.F32 {
+    let v = k.element(velocity, axis)
+    let lo = k.u(2)
+    let hi = k.u(n - 2)
+    let zero = k.f(0.0)
+    let low = k.less(coord, lo)
+    let high = k.at_least(coord, hi)
+    let negative = k.greater(zero, v)
+    let positive = k.greater(v, zero)
+    let left = k.both(low, negative)
+    let right = k.both(high, positive)
+    let stop = k.either(left, right)
+    k.choose(stop, zero, v)
+}
+
+// This dispatch has one writer per node. Reinterpret the accumulator as
+// aligned vectors to read and clear it with one vector load/store each.
+@derive(Copy) priv enum Momentum {
+    Fixed(bcompute.BufferI4)
+    Float(bcompute.Buffer4)
+}
+
+priv fn bind_momentum(mut k: bcompute.Kernel, p: Plan) -> Momentum {
+    if p.opt.accumulation is .Float {
+        .Float(k.storage4("momentum", p.nodes()))
+    } else {
+        .Fixed(k.storage_i4("momentum", p.nodes()))
+    }
+}
+
+priv fn drain(mut k: bcompute.Kernel, momentum: Momentum, i: bcompute.U32) -> bcompute.Vec4 {
+    match momentum {
+        .Float(grid) => {
+            let value = k.load4(grid.input, i)
+            let zero = k.f(0.0)
+            let empty = k.splat4(zero)
+            k.store4(grid.output, i, empty)
+            value
+        }
+        .Fixed(grid) => {
+            let value = k.load_i4(grid, i)
+            let empty = k.zero_i4()
+            k.store_i4(grid, i, empty)
+            k.float4(value)
+        }
+    }
+}
+
+/// Normalize and clear momentum before any particle samples this grid.
+pub fn Plan.grid(p: Plan, field: Option<view Field> = .None, keep_mass: bool = false) -> bnaga.Module {
+    if p.opt.accumulation.sparse() { return p.sparse_grid(field, keep_mass) }
+    let k = bcompute.Kernel.new("grid", GRID_LANES)
+    let i = checked_lane(mut k, p.nodes())
+    let momentum = bind_momentum(mut k, p)
+    let packed = drain(mut k, momentum, i)
+    let output = k.output4("velocity", p.nodes())
+    let contact = bind_field(mut k, p, field)
+    update_node(mut k, p, packed, output, contact, i, keep_mass)
+    k.finish()
+}
+
+// One workgroup per block. Every lane must read the state before one resets it.
+priv fn Plan.sparse_grid(p: Plan, field: Option<view Field>, keep_mass: bool) -> bnaga.Module {
+    let k = bcompute.Kernel.new("grid", BLOCK_NODES)
+    let momentum = bind_momentum(mut k, p)
+    let output = k.output4("velocity", p.nodes())
+    let contact = bind_field(mut k, p, field)
+    let blocks = k.storage_u("blocks", p.blocks())
+    let lane = k.local_lane()
+    let global = k.lane()
+    let size = k.u(BLOCK_NODES)
+    let block = k.quotient(global, size)
+    let state = k.load_u(blocks.input, block)
+    k.storage_barrier()
+    let zero = k.u(0)
+    let one = k.u(1)
+    let used = k.at_least(state, one)
+    k.when(used) { mut b =>
+        let leader = b.equal(lane, zero)
+        b.when(leader) { mut first =>
+            let next = first.minus(state, one)
+            first.store_u(blocks.output, block, next)
+        }
+        let corner = cell(mut b, block, parent_side(p.opt.side))
+        let local = cell(mut b, lane, BLOCK)
+        let base = scaled_cell(mut b, corner, BLOCK)
+        let x = b.plus(base.x, local.x)
+        let y = b.plus(base.y, local.y)
+        let z = b.plus(base.z, local.z)
+        let side = b.u(p.opt.side)
+        let inside_x = b.less(x, side)
+        let inside_y = b.less(y, side)
+        let inside_z = b.less(z, side)
+        let inside_xy = b.both(inside_x, inside_y)
+        let inside = b.both(inside_xy, inside_z)
+        b.when(inside) { mut c =>
+            let node = linear_index(mut c, p.opt.side, x, y, z)
+            let packed = drain(mut c, momentum, node)
+            update_node(mut c, p, packed, output, contact, node, keep_mass)
+        }
+    }
+    k.finish()
+}
+
+priv fn update_node(mut k: bcompute.Kernel, p: Plan, packed: bcompute.Vec4, output: bcompute.Write4,
+                    contact: Option<Contact>, i: bcompute.U32, keep_mass: bool) {
+    let m = k.w(packed)
+    let occupied = k.positive(m)
+    let zero = k.f(0.0)
+    k.branch(occupied, { mut b =>
+        let one = b.f(1.0)
+        let inv = b.div(one, m)
+        let q = b.xyz(packed)
+        let gravity = b.f(p.opt.gravity * p.opt.dt)
+        let g = b.vec3(zero, gravity, zero)
+        let speed = b.madd3(g, q, inv)
+        let v = b.clamp3(speed, -SPEED, SPEED)
+        let c = cell(mut b, i, p.opt.side)
+        if contact is .Some(binding) {
+            let tangent = project(mut b, binding, c, p, v)
+            v = b.clamp3(tangent, -SPEED, SPEED)
+        }
+        let x = wall(mut b, c.x, p.opt.side, v, 0)
+        let y = wall(mut b, c.y, p.opt.side, v, 1)
+        let z = wall(mut b, c.z, p.opt.side, v, 2)
+        let tangent = b.vec3(x, y, z)
+        let velocity = friction(mut b, p.opt.material, v, tangent, false)
+        let mass = zero
+        if keep_mass {
+            let scale = if p.opt.accumulation is .Float { 1.0f32 } else { 1.0 / p.scale }
+            let factor = b.f(scale)
+            mass = b.mul(m, factor)
+        }
+        let result = b.vec4(velocity, mass)
+        b.store4(output, i, result)
+    }, { mut b =>
+        let empty = b.splat4(zero)
+        b.store4(output, i, empty)
+    })
+}

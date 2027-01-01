@@ -1,0 +1,56 @@
+namespace bvoxel
+
+// Distance from the centre of a 40 m ball to the nearest and farthest point of a cube.
+priv fn shell(n: Node) -> bool {
+    let b = n.samples()
+    let least = 0.0f64
+    let most = 0.0f64
+    for (lo, hi) in [(b.lo.x, b.hi.x), (b.lo.y, b.hi.y), (b.lo.z, b.hi.z)] {
+        let far = std.f64.max(lo.to_f64().abs(), hi.to_f64().abs())
+        let near = if lo <= 0 && hi >= 0 { 0.0f64 } else { std.f64.min(lo.to_f64().abs(), hi.to_f64().abs()) }
+        least += near * near
+        most += far * far
+    }
+    least.sqrt() <= 160.0 && most.sqrt() >= 160.0
+}
+
+priv fn near(n: Node, size: i64) -> bool {
+    n.level > 0 && n.samples().touches(Box { lo: Point.new(158, 0, 0), hi: Point.new(158, 0, 0) }.grow(size << n.level.to_i64()))
+}
+
+test "faces differ by one level at most and every surface cube is covered once" {
+    let pieces = cut(roots(64.0), { n => near(n, 1) }, shell)
+    let drawn: Set<Node> = Set.new()
+    let levels: Set<u32> = Set.new()
+    for p in pieces {
+        drawn.insert(p.node)
+        levels.insert(p.node.level)
+    }
+    assert levels.contains(0) && levels.len() >= 4
+    for p in pieces {
+        let up = p.node.parent()
+        while up.level <= 8 {
+            assert !drawn.contains(up)
+            up = up.parent()
+        }
+        for face in 0..FACES {
+            let other = p.node.neighbour(face).parent().parent()
+            while other.level <= 8 {
+                assert !drawn.contains(other)
+                other = other.parent()
+            }
+            let finer = false
+            for i in 0..8u32 {
+                if p.node.level > 0 && drawn.contains(p.node.neighbour(face).child(i)) { finer = true }
+            }
+            if finer { assert (p.seams.to_u32() >> face) & 1 == 1 }
+        }
+    }
+}
+
+test "the planet cube of the Earth has 23 levels and a stable refinement" {
+    let all = roots(6371000.0 + 9000.0)
+    assert all.len() == 8 && all[0].level == 22
+    assert !refines(1.5, false) && refines(1.5, true) && refines(2.5, false) && !refines(0.5, true)
+    assert (error_px(1.0, 100.0, 1000.0, 1.5707963) - 5.0).abs() < 0.001
+}

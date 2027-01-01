@@ -1,0 +1,7 @@
+Package {
+    name: "bvoxel_store"
+    src: "."
+    deps: []
+    caps: []
+    test_caps: [.Fs, .Env]
+}

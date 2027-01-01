@@ -1,0 +1,64 @@
+namespace bvoxel
+
+test "negative coordinates belong to the preceding region" {
+    assert split(-1) == Axis { region_id: -1, brick: 127, sample: 7 }
+    assert split(-1024) == Axis { region_id: -1, brick: 0, sample: 0 }
+    for i in 0..10000u64 {
+        let x = i.to_i64() - 5000
+        let a = split(x)
+        assert a.region_id * 1024 + a.brick.to_i64() * 8 + a.sample.to_i64() == x
+        assert a.brick < 128 && a.sample < 8
+    }
+}
+
+test "omitted, solid and explicitly empty are distinct after reload" {
+    let r = Region.new()
+    let last = key(127, 127, 127)
+    r.put(last, [word(-128, 2)])
+    assert r.branches() == 7
+    r.put(last, [AIR])
+    r.put(key(126, 127, 127), [word(-1, 9)])
+    assert r.branches() == 7 && r.blocks() == 2
+    let bytes = r.encode(45)
+    let .Some((restored, revision)) = Region.decode(bytes) else { return assert false }
+    assert revision == 45
+    assert restored.read(0, 0) is .None
+    assert restored.read(last, 511) == .Some(AIR)
+    assert restored.read(last - 1, 0) == .Some(word(-1, 9))
+}
+
+test "crater survives a complete region payload round trip" {
+    let original = Vec.filled(512, word(-500, 7))
+    let centre = Point.new(1024, 1024, 1024)
+    let .Some(cut) = Dig { from: centre, to: centre, radius: 512 }.carve(Point.new(0, 0, 0), original) else { return assert false }
+    let r = Region.new()
+    r.put(0, cut)
+    let bytes = r.encode(11)
+    let .Some((restored, rev)) = Region.decode(bytes) else { return assert false }
+    assert rev == 11 && restored.read(0, 292) == .Some(word(512, 0))
+    assert restored.read(0, 0) == .Some(word(-500, 7))
+    for i in 0..512u32 { assert restored.read(0, i) == .Some(cut[i.to_u64()]) }
+}
+
+test "truncated, duplicated and trailing data are rejected" {
+    let r = Region.new()
+    r.put(1, [AIR])
+    let bytes = r.encode(77)
+    for n in 0..bytes.len() { assert Region.decode(bytes.slice(0, n)) is .None }
+    let invalid = bytes.clone()
+    invalid.push(0)
+    assert Region.decode(invalid) is .None
+    let twice = bytes.clone()
+    twice[12] = 2
+    for i in 16..28u64 { twice.push(bytes[i]) }
+    assert Region.decode(twice) is .None
+}
+
+test "all sixteen-bit distance codes round trip" {
+    for i in 0..65536u32 {
+        let d = i.to_i32() - 32768
+        let u = word(d, i.to_u16())
+        assert distance_q(u) == d
+        assert material(u) == i.to_u16()
+    }
+}

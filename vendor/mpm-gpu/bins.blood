@@ -1,0 +1,26 @@
+namespace mpm.gpu
+
+priv struct Bins {
+    order: bgpu.Buffer
+    count: bcompute.gpu.Dispatch
+    allocate: bcompute.gpu.Dispatch
+    scatter: bcompute.gpu.Dispatch
+}
+
+priv fn create_bins(d: bgpu.Device, mut resources: bgpu.Scope, p: mpm.Plan,
+                    particles: bgpu.Buffer) -> Bins needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let size = 4 * p.bins().to_u64()
+    let n = p.options().particles
+    let order = resources.keep(d.create_buffer(label: "particle IDs", size: 4 * p.capacity().to_u64(), usage: STORAGE))
+    let counts = resources.keep(d.create_buffer(label: "bin counts", size: size, usage: STORAGE))
+    let offsets = resources.keep(d.create_buffer(label: "bin offsets", size: size, usage: STORAGE))
+    let cursor = resources.keep(d.create_buffer(label: "range allocator", size: 4, usage: STORAGE))
+
+    let histogram = bcompute.gpu.Pipeline.compile(d, mut resources, p.histogram())?
+    let scan = bcompute.gpu.Pipeline.compile(d, mut resources, p.allocate_bins(), .ByKernel)?
+    let permute = bcompute.gpu.Pipeline.compile(d, mut resources, p.permute())?
+    let count = histogram.bind(d, mut resources, [particles, counts, cursor], n)?
+    let allocate = scan.bind(d, mut resources, [counts, cursor, offsets], p.bins())?
+    let scatter = permute.bind(d, mut resources, [particles, offsets, order], n)?
+    Bins { order, count, allocate, scatter }
+}

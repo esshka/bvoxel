@@ -1,0 +1,70 @@
+namespace bvoxel.gpu
+
+test "mask kernel validates and exports a compute module" {
+    let m = mask_module()
+    let info = try { bnaga.validate(m, bnaga.ValidationOptions {})? } catch { _ => return assert false }
+    let words = try { bnaga.spv.write(m, info, bnaga.spv.Options {}, .None)? } catch { _ => return assert false }
+    assert words.len() > 5 && words[0] == 0x07230203
+    assert m.globals.len() == 2 && m.entry_points.len() == 1
+}
+
+// A cavity centred on the common face of two bricks, as tiles with a halo.
+priv fn cavity() -> Vec<u32> {
+    let centre = bvoxel.Point.new(2048, 1024, 1024)
+    let dig = bvoxel.Dig { from: centre, to: centre, radius: 640 }
+    let rock = Vec.filled(512, bvoxel.word(-1024, 7))
+    let bricks = [dig.carve(bvoxel.Point.new(x, 0, 0), rock) ?? rock.clone() for x in 0i64..2]
+    let data = Vec.filled((TILE * BATCH).to_u64(), bvoxel.AIR)
+    for b in 0..2u64 {
+        for i in 0..729u64 {
+            let (x, y, z) = (i % 9 + 8 * b, i / 9 % 9, i / 81)
+            data[b * 729 + i] = if x < 16 && y < 8 && z < 8 { bricks[x / 8][x % 8 + 8 * (y + 8 * z)] } else { rock[0] }
+        }
+    }
+    data
+}
+
+priv fn reference(data: [u32]) -> Vec<u32> {
+    let masks: Vec<u32> = []
+    for i in 0..CELLS {
+        let at = i / 512 * 729 + i % 8 + 9 * (i / 8 % 8 + 9 * (i / 64 % 8))
+        let mask = 0u32
+        for c in 0..8u32 {
+            let corner = at + c % 2 + 9 * (c / 2 % 2 + 9 * (c / 4))
+            if bvoxel.distance_q(data[corner.to_u64()]) < 0 { mask += 1u32 << c }
+        }
+        masks.push(mask)
+    }
+    masks
+}
+
+@tag("gpu")
+test "the GPU finds the same surface cells as the CPU" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let d = adapter.request_device()?
+        defer d.close()
+        d.keep_errors()
+        let scope = bgpu.Scope.new()
+        defer scope.close(d)
+        let data = cavity()
+        let usage = bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_SRC
+        let input = scope.keep(d.create_buffer_init(label: "tiles", contents: bgpu.bytes_of(data), usage: usage))
+        let output = scope.keep(d.create_buffer(label: "masks", size: 4 * CELLS.to_u64(), usage: usage))
+        let dispatch = prepare(d, mut scope, input, output)?
+        let encoder = d.create_command_encoder()
+        let pass = encoder.begin_compute_pass()
+        dispatch.record(mut pass)
+        pass.end(mut encoder)
+        let _ = bcompute.gpu.submit(d, move encoder)?
+        let masks = bgpu.to_u32s(d.download_buffer(output)?)
+        let expected = reference(data)
+        assert masks == expected
+        let surface = 0u64
+        for m in expected { if m != 0 && m != 255 { surface += 1 } }
+        assert surface == 128
+    } }
+}

@@ -1,0 +1,186 @@
+/// A PIC transfer with a volumetric stress. Cell size, mass and rest volume are 1.
+/// Coordinates in [0, SIDE-1) ensure that the +1 neighbour always exists.
+namespace mpm
+
+@derive(Copy) priv struct Axis {
+    position: bcompute.F32
+    base: bcompute.U32
+    low: bcompute.F32
+    high: bcompute.F32
+}
+priv struct PicPoint {
+    x: Axis
+    y: Axis
+    z: Axis
+    volume: bcompute.F32
+    first: bcompute.U32
+}
+priv struct Corner {
+    node: bcompute.U32
+    weight: bcompute.F32
+    gx: bcompute.F32
+    gy: bcompute.F32
+    gz: bcompute.F32
+}
+
+priv fn component(mut k: bcompute.Kernel, b: bcompute.ReadF, base: bcompute.U32, i: u32) -> bcompute.F32 {
+    let ix = offset(mut k, base, i)
+    k.load(b, ix)
+}
+
+priv fn axis_data(mut k: bcompute.Kernel, value: bcompute.F32) -> Axis {
+    let position = k.clamp(value, 0.0, SIDE.to_f32() - 1.001)
+    let whole = k.floor(position)
+    let base = k.index(whole)
+    let high = k.sub(position, whole)
+    let one = k.f(1.0)
+    let low = k.sub(one, high)
+    Axis { position, base, low, high }
+}
+
+priv fn read_particle(mut k: bcompute.Kernel, src: bcompute.ReadF, start: bcompute.U32) -> PicPoint {
+    let px = component(mut k, src, start, 0)
+    let py = component(mut k, src, start, 1)
+    let pz = component(mut k, src, start, 2)
+    let j = component(mut k, src, start, 3)
+    let x = axis_data(mut k, px)
+    let y = axis_data(mut k, py)
+    let z = axis_data(mut k, pz)
+    let volume = k.clamp(j, 0.5, 1.5)
+    let zs = scaled(mut k, z.base, SIDE)
+    let yz = k.plus(y.base, zs)
+    let row = scaled(mut k, yz, SIDE)
+    let first = k.plus(x.base, row)
+    PicPoint { x, y, z, volume, first }
+}
+
+/// c is a host integer. All choices depending on c disappear before GPU execution.
+priv fn corner(mut k: bcompute.Kernel, p: PicPoint, c: u32) -> Corner {
+    let dx = c % 2
+    let dy = (c / 2) % 2
+    let dz = c / 4
+    let node = offset(mut k, p.first, dx + SIDE * (dy + SIDE * dz))
+    let wx = if dx == 0 { p.x.low } else { p.x.high }
+    let wy = if dy == 0 { p.y.low } else { p.y.high }
+    let wz = if dz == 0 { p.z.low } else { p.z.high }
+    let sx = k.f(if dx == 0 { -1.0 } else { 1.0 })
+    let sy = k.f(if dy == 0 { -1.0 } else { 1.0 })
+    let sz = k.f(if dz == 0 { -1.0 } else { 1.0 })
+    let xy = k.mul(wx, wy)
+    let xz = k.mul(wx, wz)
+    let yz = k.mul(wy, wz)
+    let weight = k.mul(xy, wz)
+    let gx = k.mul(sx, yz)
+    let gy = k.mul(sy, xz)
+    let gz = k.mul(sz, xy)
+    Corner { node, weight, gx, gy, gz }
+}
+
+priv fn scatter(mut k: bcompute.Kernel, grid: bcompute.AtomicI, index: bcompute.U32,
+                w: bcompute.F32, v: bcompute.F32, impulse: bcompute.F32, grad: bcompute.F32) {
+    let advected = k.mul(w, v)
+    let force_dt = k.mul(impulse, grad)
+    let total = k.add(advected, force_dt)
+    let encoded = k.fixed(total, SCALE)
+    k.atomic_add(grid, index, encoded)
+}
+
+/// One invocation per particle. Clear the grid before every substep.
+pub fn p2g() -> bnaga.Module {
+    let k = bcompute.Kernel.new("p2g")
+    let src = k.input("particles", PARTICLES * 8)
+    let grid = k.accumulator("grid", NODES * 4)
+    let i = checked_lane(mut k, PARTICLES)
+    let base = scaled(mut k, i, 8)
+    let p = read_particle(mut k, src, base)
+    let ux = component(mut k, src, base, 4)
+    let uy = component(mut k, src, base, 5)
+    let uz = component(mut k, src, base, 6)
+    let vx = k.clamp(ux, -SPEED, SPEED)
+    let vy = k.clamp(uy, -SPEED, SPEED)
+    let vz = k.clamp(uz, -SPEED, SPEED)
+    // Cauchy stress = -pressure I. Internal impulse = dt * J * pressure * grad(w).
+    let one = k.f(1.0)
+    let compression = k.sub(one, p.volume)
+    let factor = k.f(DT * BULK)
+    let pressure_dt = k.mul(factor, compression)
+    let impulse = k.mul(pressure_dt, p.volume)
+    for c in 0..8u32 {
+        let a = corner(mut k, p, c)
+        let m = scaled(mut k, a.node, 4)
+        let mass = k.fixed(a.weight, SCALE)
+        k.atomic_add(grid, m, mass)
+        let mx = offset(mut k, m, 1)
+        let my = offset(mut k, m, 2)
+        let mz = offset(mut k, m, 3)
+        scatter(mut k, grid, mx, a.weight, vx, impulse, a.gx)
+        scatter(mut k, grid, my, a.weight, vy, impulse, a.gy)
+        scatter(mut k, grid, mz, a.weight, vz, impulse, a.gz)
+    }
+    k.finish()
+}
+
+priv fn sum_product(mut k: bcompute.Kernel, acc: bcompute.F32, a: bcompute.F32, b: bcompute.F32) -> bcompute.F32 {
+    let v = k.mul(a, b)
+    k.add(acc, v)
+}
+
+priv fn advance(mut k: bcompute.Kernel, dst: bcompute.WriteF, base: bcompute.U32,
+                axis: u32, pos: bcompute.F32, v: bcompute.F32) {
+    let dt = k.f(DT)
+    let next_pos = sum_product(mut k, pos, dt, v)
+    let bounded = k.clamp(next_pos, 0.0, SIDE.to_f32() - 1.001)
+    let below = k.sub(bounded, next_pos)
+    let above = k.sub(next_pos, bounded)
+    let hit_low = k.positive(below)
+    let hit_high = k.positive(above)
+    let zero = k.f(0.0)
+    let after_low = k.choose(hit_low, zero, v)
+    let after_high = k.choose(hit_high, zero, after_low)
+    let px = offset(mut k, base, axis)
+    let vx = offset(mut k, base, axis + 4)
+    k.store(dst, px, bounded)
+    k.store(dst, vx, after_high)
+}
+
+/// One invocation per particle. The output must not alias either input.
+pub fn g2p() -> bnaga.Module {
+    let k = bcompute.Kernel.new("g2p")
+    let src = k.input("particles", PARTICLES * 8)
+    let velocity = k.input("velocity", NODES * 3)
+    let dst = k.output("updated", PARTICLES * 8)
+    let i = checked_lane(mut k, PARTICLES)
+    let base = scaled(mut k, i, 8)
+    let p = read_particle(mut k, src, base)
+    let zero = k.f(0.0)
+    let vx = zero
+    let vy = zero
+    let vz = zero
+    let divergence = zero
+    for c in 0..8u32 {
+        let a = corner(mut k, p, c)
+        let first = scaled(mut k, a.node, 3)
+        let ux = component(mut k, velocity, first, 0)
+        let uy = component(mut k, velocity, first, 1)
+        let uz = component(mut k, velocity, first, 2)
+        vx = sum_product(mut k, vx, a.weight, ux)
+        vy = sum_product(mut k, vy, a.weight, uy)
+        vz = sum_product(mut k, vz, a.weight, uz)
+        divergence = sum_product(mut k, divergence, a.gx, ux)
+        divergence = sum_product(mut k, divergence, a.gy, uy)
+        divergence = sum_product(mut k, divergence, a.gz, uz)
+    }
+    let dt = k.f(DT)
+    let one = k.f(1.0)
+    let change = sum_product(mut k, one, dt, divergence)
+    let new_volume = k.mul(p.volume, change)
+    let volume = k.clamp(new_volume, 0.5, 1.5)
+    advance(mut k, dst, base, 0, p.x.position, vx)
+    advance(mut k, dst, base, 1, p.y.position, vy)
+    advance(mut k, dst, base, 2, p.z.position, vz)
+    let j = offset(mut k, base, 3)
+    let pad = offset(mut k, base, 7)
+    k.store(dst, j, volume)
+    k.store(dst, pad, zero)
+    k.finish()
+}

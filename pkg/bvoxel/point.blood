@@ -1,0 +1,41 @@
+/// A lattice sample, or a brick or region by its index. Never metres.
+namespace bvoxel
+
+@derive(Copy, Eq, Hash, Show) pub struct Point { pub x: i64, pub y: i64, pub z: i64 }
+
+pub fn Point.new(x: i64, y: i64, z: i64) -> Point { Point { x, y, z } }
+pub fn Point.add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Point.scale(a: Point, s: i64) -> Point { Point { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+pub fn Point.div_floor(a: Point, s: i64) -> Point {
+    Point { x: std.i64.div_floor(a.x, s), y: std.i64.div_floor(a.y, s), z: std.i64.div_floor(a.z, s) }
+}
+
+/// Inclusive on both ends.
+@derive(Copy, Eq, Show) pub struct Box { pub lo: Point, pub hi: Point }
+
+pub fn Box.grow(b: Box, by: i64) -> Box {
+    Box { lo: b.lo.add(Point.new(-by, -by, -by)), hi: b.hi.add(Point.new(by, by, by)) }
+}
+
+pub fn Box.touches(a: Box, b: Box) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y && a.lo.z <= b.hi.z && b.lo.z <= a.hi.z
+}
+
+pub fn Box.join(a: Box, b: Box) -> Box {
+    Box { lo: Point.new(std.num.min(a.lo.x, b.lo.x), std.num.min(a.lo.y, b.lo.y), std.num.min(a.lo.z, b.lo.z)),
+          hi: Point.new(std.num.max(a.hi.x, b.hi.x), std.num.max(a.hi.y, b.hi.y), std.num.max(a.hi.z, b.hi.z)) }
+}
+
+/// All points of the box after division, each once.
+pub fn Box.cells(b: Box, size: i64) -> Vec<Point> {
+    let lo = b.lo.div_floor(size)
+    let hi = b.hi.div_floor(size)
+    let out: Vec<Point> = []
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x { out.push(Point { x, y, z }) }
+        }
+    }
+    out
+}

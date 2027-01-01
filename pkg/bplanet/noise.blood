@@ -1,0 +1,39 @@
+/// Gradient-free lattice noise. Only + - * / sqrt and floor on f64, so a
+/// seed gives the same planet on every IEEE machine.
+namespace bplanet
+
+@inline priv fn mix(a: u64, b: u64) -> u64 {
+    let x = std.u64.wrapping_mul(a ^ b, 0x9E3779B97F4A7C15)
+    let y = std.u64.wrapping_mul(x ^ (x >> 32), 0xD6E8FEB86659FD93)
+    y ^ (y >> 32)
+}
+
+@inline priv fn corner(row: u64, x: i64) -> f64 {
+    // 52 bits in -1..1.
+    (mix(row, x.cast_unsigned()) >> 12).to_f64() / 2251799813685248.0 - 1.0
+}
+
+@inline priv fn ease(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+/// Value noise in -1..1 with unit lattice spacing.
+priv fn noise(salt: u64, x: f64, y: f64, z: f64) -> f64 {
+    let (fx, fy, fz) = (x.floor(), y.floor(), z.floor())
+    let (ix, iy, iz) = (fx.to_i64(), fy.to_i64(), fz.to_i64())
+    let (u, v, w) = (ease(x - fx), ease(y - fy), ease(z - fz))
+    let low = mix(salt, iz.cast_unsigned())
+    let high = mix(salt, (iz + 1).cast_unsigned())
+    let rows: [u64; 4] = [mix(low, iy.cast_unsigned()), mix(low, (iy + 1).cast_unsigned()),
+                          mix(high, iy.cast_unsigned()), mix(high, (iy + 1).cast_unsigned())]
+    let s: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let a = corner(rows[i], ix)
+        s[i] = a + u * (corner(rows[i], ix + 1) - a)
+    }
+    let p = s[0] + v * (s[1] - s[0])
+    let q = s[2] + v * (s[3] - s[2])
+    p + w * (q - p)
+}
+
+/// No difference of the noise over a distance r exceeds SLOPE * r: 1.875 from
+/// the easing, 2 from the corner values, sqrt(3) from the three axes.
+priv const SLOPE: f64 = 6.5

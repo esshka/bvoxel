@@ -1,0 +1,6 @@
+Package {
+    name: "bvoxel"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+}

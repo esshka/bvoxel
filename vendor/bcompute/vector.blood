@@ -1,0 +1,128 @@
+namespace bcompute
+
+@derive(Copy) pub struct Vec3 { priv node: Node }
+@derive(Copy) pub struct Vec4 { priv node: Node }
+@derive(Copy) pub struct IVec4 { priv node: Node }
+
+priv fn compose(mut k: Kernel, size: bnaga.VectorSize, ids: [bnaga.ExprId]) -> Node {
+    let ty = k.module.types.insert(.None, .Vector { size, scalar: bnaga.F32 }, bnaga.Span {})
+    let components = bnaga.Run { start: k.code.exprs.lists.len().to_u32(), len: ids.len().to_u32() }
+    for item in ids { k.code.exprs.lists.push(item) }
+    emit(mut k, .Compose { ty, components })
+}
+
+pub fn Kernel.vec3(mut k: Kernel, x: F32, y: F32, z: F32) -> Vec3 {
+    let ids = [id(k, x.node), id(k, y.node), id(k, z.node)]
+    Vec3 { node: compose(mut k, .Tri, ids) }
+}
+pub fn Kernel.vec4(mut k: Kernel, v: Vec3, w: F32) -> Vec4 {
+    let ids = [id(k, v.node), id(k, w.node)]
+    Vec4 { node: compose(mut k, .Quad, ids) }
+}
+pub fn Kernel.splat3(mut k: Kernel, v: F32) -> Vec3 {
+    let value = id(k, v.node)
+    Vec3 { node: emit(mut k, .Splat { size: .Tri, value }) }
+}
+pub fn Kernel.splat4(mut k: Kernel, v: F32) -> Vec4 {
+    let value = id(k, v.node)
+    Vec4 { node: emit(mut k, .Splat { size: .Quad, value }) }
+}
+pub fn Kernel.zero_i4(mut k: Kernel) -> IVec4 {
+    let ty = k.module.types.insert(.None, .Vector { size: .Quad, scalar: bnaga.I32 }, bnaga.Span {})
+    IVec4 { node: leaf(mut k, .ZeroValue(ty)) }
+}
+pub fn Kernel.float4(mut k: Kernel, v: IVec4) -> Vec4 {
+    Vec4 { node: convert(mut k, v.node, bnaga.F32) }
+}
+pub fn Kernel.xyz(mut k: Kernel, v: Vec4) -> Vec3 {
+    let vector = id(k, v.node)
+    let pattern = bnaga.Pattern { x: .X, y: .Y, z: .Z }
+    Vec3 { node: emit(mut k, .Swizzle { size: .Tri, vector, pattern }) }
+}
+pub fn Kernel.yzx(mut k: Kernel, v: Vec3) -> Vec3 {
+    let vector = id(k, v.node)
+    let pattern = bnaga.Pattern { x: .Y, y: .Z, z: .X }
+    Vec3 { node: emit(mut k, .Swizzle { size: .Tri, vector, pattern }) }
+}
+pub fn Kernel.zxy(mut k: Kernel, v: Vec3) -> Vec3 {
+    let vector = id(k, v.node)
+    let pattern = bnaga.Pattern { x: .Z, y: .X, z: .Y }
+    Vec3 { node: emit(mut k, .Swizzle { size: .Tri, vector, pattern }) }
+}
+pub fn Kernel.element(mut k: Kernel, v: Vec3, index: u32) -> F32 {
+    assert index < 3
+    let base = id(k, v.node)
+    F32 { node: emit(mut k, .AccessIndex { base, index }) }
+}
+pub fn Kernel.w(mut k: Kernel, v: Vec4) -> F32 {
+    let base = id(k, v.node)
+    F32 { node: emit(mut k, .AccessIndex { base, index: 3 }) }
+}
+pub fn Kernel.add3(mut k: Kernel, a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { node: binary(mut k, a.node, .Add, b.node) }
+}
+pub fn Kernel.sub3(mut k: Kernel, a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { node: binary(mut k, a.node, .Subtract, b.node) }
+}
+pub fn Kernel.scale3(mut k: Kernel, a: Vec3, s: F32) -> Vec3 {
+    Vec3 { node: binary(mut k, a.node, .Multiply, s.node) }
+}
+pub fn Kernel.mul3(mut k: Kernel, a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { node: binary(mut k, a.node, .Multiply, b.node) }
+}
+pub fn Kernel.cross(mut k: Kernel, a: Vec3, b: Vec3) -> Vec3 {
+    let arg = id(k, a.node)
+    let arg1 = id(k, b.node)
+    Vec3 { node: emit(mut k, .Math { fun: .Cross, arg, arg1: .Some(arg1), arg2: .None, arg3: .None }) }
+}
+pub fn Kernel.madd3(mut k: Kernel, acc: Vec3, v: Vec3, s: F32) -> Vec3 {
+    let scaled = k.scale3(v, s)
+    k.add3(acc, scaled)
+}
+pub fn Kernel.dot(mut k: Kernel, a: Vec3, b: Vec3) -> F32 {
+    let arg = id(k, a.node)
+    let arg1 = id(k, b.node)
+    F32 { node: emit(mut k, .Math { fun: .Dot, arg, arg1: .Some(arg1), arg2: .None, arg3: .None }) }
+}
+pub fn Kernel.clamp3(mut k: Kernel, v: Vec3, low: f32, high: f32) -> Vec3 {
+    let lo = k.f(low)
+    let hi = k.f(high)
+    let a = k.splat3(lo)
+    let b = k.splat3(hi)
+    Vec3 { node: clamp_node(mut k, v.node, a.node, b.node) }
+}
+pub fn Kernel.choose3(mut k: Kernel, c: Flag, a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { node: select_node(mut k, c, a.node, b.node) }
+}
+
+pub fn Kernel.round_i4(mut k: Kernel, v: Vec4) -> IVec4 {
+    let rounded = unary_math(mut k, .Round, v.node)
+    IVec4 { node: convert(mut k, rounded, bnaga.I32) }
+}
+pub fn Kernel.subtract_i4(mut k: Kernel, a: IVec4, b: IVec4) -> IVec4 {
+    IVec4 { node: binary(mut k, a.node, .Subtract, b.node) }
+}
+pub fn Kernel.int_element(mut k: Kernel, v: IVec4, index: u32) -> I32 {
+    assert index < 4
+    let base = id(k, v.node)
+    I32 { node: emit(mut k, .AccessIndex { base, index }) }
+}
+
+pub fn Kernel.subgroup_min_u(mut k: Kernel, x: U32) -> U32 {
+    assert k.stage is .Compute && k.depth == 0 && !k.can_exit
+    let argument = id(k, x.node)
+    let ty = k.module.types.insert(.None, .Scalar(bnaga.U32), bnaga.Span {})
+    let node = leaf(mut k, .SubgroupOperationResult { ty })
+    put(mut k, .SubgroupCollective { op: .Min, collective_op: .Reduce, argument, result: node.id })
+    U32 { node }
+}
+
+/// Every lane participates. The result is shared within a subgroup only.
+pub fn Kernel.subgroup_min3(mut k: Kernel, v: Vec3) -> Vec3 {
+    assert k.stage is .Compute && k.depth == 0 && !k.can_exit
+    let argument = id(k, v.node)
+    let ty = k.module.types.insert(.None, .Vector { size: .Tri, scalar: bnaga.F32 }, bnaga.Span {})
+    let node = leaf(mut k, .SubgroupOperationResult { ty })
+    put(mut k, .SubgroupCollective { op: .Min, collective_op: .Reduce, argument, result: node.id })
+    Vec3 { node }
+}

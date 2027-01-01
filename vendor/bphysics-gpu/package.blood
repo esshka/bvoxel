@@ -1,0 +1,17 @@
+Package {
+    name: "bphysics_gpu"
+    src: "."
+    deps: [
+        Dep { name: "bphysics", caps: [.Scheduler] }
+        Dep { name: "bbox3d", caps: [.Scheduler] }
+        Dep { name: "mpm", caps: [.Scheduler] }
+        Dep { name: "mpm_gpu", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bcompute" }
+        Dep { name: "bcompute_gpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bnaga" }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_types", caps: [.Env] }
+    ]
+    caps: [.Env, .Scheduler]
+    ffi: Ffi {}
+}

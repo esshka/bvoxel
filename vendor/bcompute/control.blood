@@ -1,0 +1,87 @@
+namespace bcompute
+
+pub fn Kernel.lane(mut k: Kernel) -> U32 {
+    assert k.stage is .Compute
+    let arg = leaf(mut k, .FunctionArgument(0))
+    U32 { node: emit(mut k, .AccessIndex { base: arg.id, index: 0 }) }
+}
+
+pub fn Kernel.local_lane(mut k: Kernel) -> U32 {
+    assert k.stage is .Compute
+    if k.code.arguments.len() == 1 {
+        let ty = k.module.types.insert(.None, .Scalar(bnaga.U32), bnaga.Span {})
+        k.code.arguments.push(bnaga.FunctionArgument {
+            name: .Some("local_id"), ty, binding: .Some(.BuiltIn(.LocalInvocationIndex)),
+        })
+    }
+    U32 { node: leaf(mut k, .FunctionArgument(1)) }
+}
+
+/// Only kernels without a subsequent workgroup barrier may return early.
+pub fn Kernel.return_if(mut k: Kernel, c: Flag) {
+    assert k.stage is .Compute
+    let condition = id(k, c.node)
+    k.can_exit = true
+    let at = statement(mut k, .Return { value: .None })
+    let accept = bnaga.Run { start: k.code.body.lists.len().to_u32(), len: 1 }
+    k.code.body.lists.push(at)
+    put(mut k, .If { condition, accept, reject: bnaga.Run {} })
+}
+
+priv fn child(mut k: Kernel, body: (mut Kernel) -> ()) -> bnaga.Run {
+    let parent = std.mem.replace(mut k.block, [])
+    k.depth += 1
+    body(mut k)
+    k.depth -= 1
+    let run = append_block(mut k)
+    k.block = move parent
+    run
+}
+
+/// Unlike select, only the chosen body executes on the GPU.
+pub fn Kernel.branch(mut k: Kernel, c: Flag, yes: (mut Kernel) -> (), no: (mut Kernel) -> ()) {
+    let condition = id(k, c.node)
+    let accept = child(mut k, yes)
+    let reject = child(mut k, no)
+    put(mut k, .If { condition, accept, reject })
+}
+
+pub fn Kernel.when(mut k: Kernel, c: Flag, body: (mut Kernel) -> ()) {
+    let condition = id(k, c.node)
+    let accept = child(mut k, body)
+    put(mut k, .If { condition, accept, reject: bnaga.Run {} })
+}
+
+/// Half-open GPU loop. Each invocation may have different bounds. The
+/// induction variable is local to the invocation and cannot be mutated by
+/// the callback. As in a branch, the callback must not emit a barrier.
+pub fn Kernel.for_range(mut k: Kernel, first: U32, end: U32, body: (mut Kernel, U32) -> ()) {
+    let ty = k.module.types.insert(.None, .Scalar(bnaga.U32), bnaga.Span {})
+    let ix = k.code.locals.len().to_u32()
+    k.code.locals.push(bnaga.LocalVariable { name: .None, ty, init: .None })
+    let pointer = leaf(mut k, .LocalVariable(bnaga.LocalId { ix })).id
+    let initial = id(k, first.node)
+    put(mut k, .Store { pointer, value: initial })
+    let run = child(mut k) { mut b =>
+        let i = U32 { node: emit(mut b, .Load { pointer }) }
+        let done = b.at_least(i, end)
+        b.when(done) { mut stop => put(mut stop, .Break) }
+        body(mut b, i)
+        let one = b.u(1)
+        let next = b.plus(i, one)
+        put(mut b, .Store { pointer, value: next.node.id })
+    }
+    put(mut k, .Loop { body: run, continuing: bnaga.Run {}, break_if: .None })
+}
+
+/// Conservative uniformity rule, including the partial final workgroup.
+pub fn Kernel.barrier(mut k: Kernel) {
+    assert k.stage is .Compute && k.depth == 0 && !k.can_exit
+    put(mut k, .ControlBarrier(bnaga.BARRIER_WORK_GROUP))
+}
+
+/// Order storage accesses within a workgroup, under the same uniformity rule.
+pub fn Kernel.storage_barrier(mut k: Kernel) {
+    assert k.stage is .Compute && k.depth == 0 && !k.can_exit
+    put(mut k, .ControlBarrier(bnaga.BARRIER_STORAGE))
+}

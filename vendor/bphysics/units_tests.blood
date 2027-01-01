@@ -1,0 +1,17 @@
+namespace bphysics
+
+test "the scaled water clock integrates a world-space second and preserves the rest mass" {
+    let l = Liquid.new(Water { reference_volume: 0.1, particles: 1000, origin: bbox3d.Pos.new(-2.0, 7.5, 1.0) }, .Fixed)?
+    let p = l.plan().options()
+    let world = bbox3d.Pos.new(1.3, 9.0, 1.75)
+    let velocity = bbox3d.Vec3.new(2.7, -0.1, 4.0)
+    let row = l.particle(world, velocity)
+    let point = bbox3d.Vec3.new(row.x, row.y, row.z)
+    let speed = bbox3d.Vec3.new(row.vx, row.vy, row.vz)
+    assert l.to_world(point).sub(world).length() < 0.00001
+    assert l.to_velocity(speed).sub(velocity).length() < 0.00001
+    assert (l.particle_kg() * 1000.0 - 100.0).abs() < 0.001
+    assert (row.vx * p.dt * l.options().cell_m * 240.0 - velocity.x).abs() < 0.00001
+    assert (p.gravity * p.dt * l.speed_unit() * 240.0 - GRAVITY).abs() < 0.00001
+    assert (p.bulk * l.speed_unit() * l.speed_unit() * l.options().density - 144000.0).abs() < 0.1
+}

@@ -1,0 +1,196 @@
+namespace bvoxel.render
+
+priv const UNIFORMS: u32 = 8
+priv const RIGHT: u32 = 0
+priv const UP: u32 = 1
+priv const FORWARD: u32 = 2
+priv const EYE: u32 = 3
+priv const SUN: u32 = 4
+priv const CENTRE: u32 = 5
+priv const GRID: u32 = 6
+priv const SCREEN: u32 = 7
+
+priv fn rgb(mut k: bcompute.Kernel, c: [f32; 3]) -> bcompute.Vec3 {
+    let x = k.f(c[0])
+    let y = k.f(c[1])
+    let z = k.f(c[2])
+    k.vec3(x, y, z)
+}
+
+priv fn gain(mut k: bcompute.Kernel, x: bcompute.F32, factor: f32) -> bcompute.F32 {
+    let c = k.f(factor)
+    k.mul(x, c)
+}
+
+priv fn bias(mut k: bcompute.Kernel, x: bcompute.F32, offset: f32) -> bcompute.F32 {
+    let c = k.f(offset)
+    k.add(x, c)
+}
+
+priv fn saturate(mut k: bcompute.Kernel, x: bcompute.F32) -> bcompute.F32 { k.clamp(x, 0.0, 1.0) }
+
+priv fn inverse(mut k: bcompute.Kernel, x: bcompute.F32) -> bcompute.F32 {
+    let one = k.f(1.0)
+    k.sub(one, x)
+}
+
+priv fn larger(mut k: bcompute.Kernel, a: bcompute.F32, b: bcompute.F32) -> bcompute.F32 {
+    let first = k.greater(a, b)
+    k.choose(first, a, b)
+}
+
+priv fn mix(mut k: bcompute.Kernel, a: bcompute.Vec3, b: bcompute.Vec3, t: bcompute.F32) -> bcompute.Vec3 {
+    let segment = k.sub3(b, a)
+    k.madd3(a, segment, t)
+}
+
+priv fn unit(mut k: bcompute.Kernel, v: bcompute.Vec3) -> bcompute.Vec3 {
+    let l = k.dot(v, v)
+    let safe = bias(mut k, l, 1.0e-20)
+    let inv = k.inverse_sqrt(safe)
+    k.scale3(v, inv)
+}
+
+priv fn component(mut k: bcompute.Kernel, v: bcompute.Vec4, index: u32) -> bcompute.F32 {
+    if index == 3 { return k.w(v) }
+    let xyz = k.xyz(v)
+    k.element(xyz, index)
+}
+
+priv fn row(mut k: bcompute.Kernel, view_: bcompute.Read4, slot: u32) -> bcompute.Vec4 {
+    let i = k.u(slot)
+    k.load4(view_, i)
+}
+
+priv fn row3(mut k: bcompute.Kernel, view_: bcompute.Read4, slot: u32) -> bcompute.Vec3 {
+    let v = row(mut k, view_, slot)
+    k.xyz(v)
+}
+
+priv fn setting(mut k: bcompute.Kernel, view_: bcompute.Read4, slot: u32, index: u32) -> bcompute.F32 {
+    let v = row(mut k, view_, slot)
+    component(mut k, v, index)
+}
+
+// exp(sharpness * (cosine - 1)) is a lobe of height 1 around the axis.
+priv fn lobe(mut k: bcompute.Kernel, cosine: bcompute.F32, sharpness: f32) -> bcompute.F32 {
+    let x = bias(mut k, cosine, -1.0)
+    let y = gain(mut k, x, sharpness)
+    k.exp(y)
+}
+
+// Reverse-Z without a far plane: depth is near / distance.
+priv fn project(mut k: bcompute.Kernel, view_: bcompute.Read4, world: bcompute.Vec3) -> bcompute.Vec4 {
+    let eye = row3(mut k, view_, EYE)
+    let delta = k.sub3(world, eye)
+    let right = row3(mut k, view_, RIGHT)
+    let up = row3(mut k, view_, UP)
+    let forward = row3(mut k, view_, FORWARD)
+    let sx = setting(mut k, view_, RIGHT, 3)
+    let sy = setting(mut k, view_, UP, 3)
+    let near = setting(mut k, view_, FORWARD, 3)
+    let u = k.dot(delta, right)
+    let v = k.dot(delta, up)
+    let z = k.dot(delta, forward)
+    let x = k.mul(u, sx)
+    let y = k.mul(v, sy)
+    let xyz = k.vec3(x, y, near)
+    k.vec4(xyz, z)
+}
+
+// Ray with a forward component of 1, so eye + ray * z lies at view distance z.
+priv fn view_ray(mut k: bcompute.Kernel, view_: bcompute.Read4, u: bcompute.F32, v: bcompute.F32) -> bcompute.Vec3 {
+    let right = row3(mut k, view_, RIGHT)
+    let up = row3(mut k, view_, UP)
+    let forward = row3(mut k, view_, FORWARD)
+    let sx = setting(mut k, view_, RIGHT, 3)
+    let sy = setting(mut k, view_, UP, 3)
+    let u2 = gain(mut k, u, 2.0)
+    let v2 = gain(mut k, v, -2.0)
+    let x = bias(mut k, u2, -1.0)
+    let y = bias(mut k, v2, 1.0)
+    let a = k.div(x, sx)
+    let b = k.div(y, sy)
+    let side = k.madd3(forward, right, a)
+    k.madd3(side, up, b)
+}
+
+priv fn full_vertex() -> bnaga.Module {
+    let k = bcompute.Kernel.vertex("fullscreen")
+    let id = k.vertex_index()
+    let one = k.u(1)
+    let two = k.u(2)
+    let is_right = k.equal(id, one)
+    let is_top = k.equal(id, two)
+    let low = k.f(-1.0)
+    let high = k.f(3.0)
+    let zero = k.f(0.0)
+    let w = k.f(1.0)
+    let double = k.f(2.0)
+    let x = k.choose(is_right, high, low)
+    let y = k.choose(is_top, high, low)
+    let u = k.choose(is_right, double, zero)
+    let v = k.choose(is_top, low, w)
+    let xyz = k.vec3(x, y, zero)
+    let clip = k.vec4(xyz, w)
+    let uv = k.vec3(u, v, zero)
+    let coords = k.vec4(uv, w)
+    k.finish_vertex(clip, [coords])
+}
+
+// How much daylight reaches a place whose vertical is `up`.
+priv fn daylight(mut k: bcompute.Kernel, view_: bcompute.Read4, up: bcompute.Vec3) -> bcompute.F32 {
+    let sun = row3(mut k, view_, SUN)
+    let height = k.dot(up, sun)
+    let steep = gain(mut k, height, 4.0)
+    let day = bias(mut k, steep, 0.35)
+    k.clamp(day, 0.015, 1.0)
+}
+
+priv fn vertical(mut k: bcompute.Kernel, view_: bcompute.Read4, world: bcompute.Vec3) -> bcompute.Vec3 {
+    let centre = row3(mut k, view_, CENTRE)
+    let radius = k.sub3(world, centre)
+    unit(mut k, radius)
+}
+
+priv fn sky(mut k: bcompute.Kernel, view_: bcompute.Read4, dir: bcompute.Vec3, disc: bool) -> bcompute.Vec3 {
+    let eye = row3(mut k, view_, EYE)
+    let up = vertical(mut k, view_, eye)
+    let h = k.dot(dir, up)
+    let above = saturate(mut k, h)
+    let falling = gain(mut k, above, -3.5)
+    let low = k.exp(falling)
+    let zenith = rgb(mut k, [0.10, 0.25, 0.60])
+    let horizon = rgb(mut k, [0.56, 0.72, 0.92])
+    let air = mix(mut k, zenith, horizon, low)
+    let down = gain(mut k, h, -2.5)
+    let below = saturate(mut k, down)
+    let ground = rgb(mut k, [0.30, 0.33, 0.37])
+    let base = mix(mut k, air, ground, below)
+    let sun = row3(mut k, view_, SUN)
+    let cosine = k.dot(dir, sun)
+    let halo = lobe(mut k, cosine, 9.0)
+    let warm = rgb(mut k, [0.34, 0.24, 0.13])
+    let glowing = k.madd3(base, warm, halo)
+    let day = daylight(mut k, view_, up)
+    let space = setting(mut k, view_, SUN, 3)
+    let atmosphere = inverse(mut k, space)
+    let amount = k.mul(day, atmosphere)
+    let light = k.scale3(glowing, amount)
+    if !disc { return light }
+    let core = lobe(mut k, cosine, 9000.0)
+    let white = rgb(mut k, [22.0, 19.0, 15.0])
+    k.madd3(light, white, core)
+}
+
+priv fn hazed(mut k: bcompute.Kernel, view_: bcompute.Read4, color: bcompute.Vec3, delta: bcompute.Vec3) -> bcompute.Vec3 {
+    let squared = k.dot(delta, delta)
+    let distance = k.sqrt(squared)
+    let density = setting(mut k, view_, EYE, 3)
+    let depth = k.mul(distance, density)
+    let negative = gain(mut k, depth, -1.0)
+    let clear = k.exp(negative)
+    let dir = unit(mut k, delta)
+    let air = sky(mut k, view_, dir, false)
+    mix(mut k, air, color, clear)
+}

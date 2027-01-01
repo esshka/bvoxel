@@ -1,0 +1,39 @@
+namespace mpm
+
+priv const SAND_BULK: f32 = 2400.0
+priv const SAND_SHEAR: f32 = 1200.0
+priv const SAND_ANGLE: f32 = 35.0
+
+// Non-associated Drucker-Prager return in elastic Hencky strain.
+// The plastic change in shear leaves the volume invariant. Positive
+// log volume is carried forward until the grains have closed the gap.
+priv fn project_sand(mut k: bcompute.Kernel, trial: History) -> History {
+    let h = trial.elastic
+    let trace = sum3(mut k, h.diag)
+    let mean = times(mut k, trace, -1.0 / 3.0)
+    let dev = shift_sym(mut k, h, mean)
+    let total = k.add(trace, trial.log_plastic)
+    let theta = k.clamp(total, -0.21, 0.0)
+    let gap = k.clamp(total, 0.0, 1.5f32.ln())
+
+    // ||dev tau|| <= 3 alpha p. A zero radius releases all shear in
+    // tension, including the zero-norm case. Only one rsqrt is needed.
+    let sine = (SAND_ANGLE * (3.14159265f32 / 180.0)).sin()
+    let alpha = (2.0f32 / 3.0).sqrt() * 2.0 * sine / (3.0 - sine)
+    let radius = times(mut k, theta, -3.0 * alpha * SAND_BULK / (2.0 * SAND_SHEAR))
+    let length2 = norm2(mut k, dev)
+    let floor = k.f(1.0e-24)
+    let safe = k.add(length2, floor)
+    let inv = k.inverse_sqrt(safe)
+    let ratio = k.mul(radius, inv)
+    let fraction = k.clamp(ratio, 0.0, 1.0)
+    let retained = scale_sym(mut k, dev, fraction)
+    let pressure_part = times(mut k, theta, 1.0 / 3.0)
+    let elastic = shift_sym(mut k, retained, pressure_part)
+    let length = k.mul(length2, inv)
+    let one = k.f(1.0)
+    let lost = k.sub(one, fraction)
+    let slip = k.mul(length, lost)
+    let flow = k.add(trial.flow, slip)
+    History { elastic, log_plastic: gap, flow }
+}

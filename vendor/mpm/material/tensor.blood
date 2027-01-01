@@ -1,0 +1,114 @@
+namespace mpm
+
+// Symmetric 3x3 in cyclic order (xx, yy, zz), (yz, zx, xy).
+// Keep this convention in the two storage vectors and all constitutive laws.
+@derive(Copy) priv struct Sym {
+    diag: bcompute.Vec3
+    off: bcompute.Vec3
+}
+
+priv fn times(mut k: bcompute.Kernel, x: bcompute.F32, value: f32) -> bcompute.F32 {
+    let s = k.f(value)
+    k.mul(x, s)
+}
+
+priv fn sum3(mut k: bcompute.Kernel, v: bcompute.Vec3) -> bcompute.F32 {
+    let x = k.element(v, 0)
+    let y = k.element(v, 1)
+    let z = k.element(v, 2)
+    let xy = k.add(x, y)
+    k.add(xy, z)
+}
+
+priv fn norm2(mut k: bcompute.Kernel, h: Sym) -> bcompute.F32 {
+    let a = k.dot(h.diag, h.diag)
+    let b = k.dot(h.off, h.off)
+    let twice = k.add(b, b)
+    k.add(a, twice)
+}
+
+priv fn add_sym(mut k: bcompute.Kernel, h: Sym, d: Sym) -> Sym {
+    Sym { diag: k.add3(h.diag, d.diag), off: k.add3(h.off, d.off) }
+}
+
+priv fn shift_sym(mut k: bcompute.Kernel, h: Sym, m: bcompute.F32) -> Sym {
+    let shift = k.splat3(m)
+    Sym { diag: k.add3(h.diag, shift), off: h.off }
+}
+
+priv fn scale_sym(mut k: bcompute.Kernel, h: Sym, s: bcompute.F32) -> Sym {
+    Sym { diag: k.scale3(h.diag, s), off: k.scale3(h.off, s) }
+}
+
+priv fn sym_columns(mut k: bcompute.Kernel, t: Sym) -> bcompute.Mat3 {
+    let xx = k.element(t.diag, 0)
+    let yy = k.element(t.diag, 1)
+    let zz = k.element(t.diag, 2)
+    let yz = k.element(t.off, 0)
+    let zx = k.element(t.off, 1)
+    let xy = k.element(t.off, 2)
+    bcompute.Mat3 { x: k.vec3(xx, xy, zx), y: k.vec3(xy, yy, yz), z: k.vec3(zx, yz, zz) }
+}
+
+priv fn differences(mut k: bcompute.Kernel, d: bcompute.Vec3) -> bcompute.Vec3 {
+    let yzx = k.yzx(d)
+    let zxy = k.zxy(d)
+    k.sub3(yzx, zxy)
+}
+
+// For the skew matrix W with axial vector w, W H - H W is symmetric
+// and traceless. Rigid rotation cannot generate volumetric strain.
+priv fn rotate_rate(mut k: bcompute.Kernel, w: bcompute.Vec3, h: Sym) -> Sym {
+    let products = k.mul3(w, h.off)
+    let diagonal = differences(mut k, products)
+    let gaps = differences(mut k, h.diag)
+    let a = k.mul3(w, gaps)
+    let b = k.cross(w, h.off)
+    Sym { diag: k.add3(diagonal, diagonal), off: k.sub3(a, b) }
+}
+
+// Leading correction to logarithmic spin. In the eigenbasis of H,
+// 1/x - coth(x) = -x/3 + O(x^3), x = h_i - h_j.
+// The axial vector of (D H - H D)/3 needs no eigenvectors.
+priv fn log_spin(mut k: bcompute.Kernel, spin: bcompute.Vec3, d: Sym, h: Sym) -> bcompute.Vec3 {
+    let a = differences(mut k, h.diag)
+    let b = differences(mut k, d.diag)
+    let da = k.mul3(d.off, a)
+    let hb = k.mul3(h.off, b)
+    let delta = k.sub3(da, hb)
+    let cross = k.cross(d.off, h.off)
+    let correction = k.add3(delta, cross)
+    let third = k.f(1.0 / 3.0)
+    k.madd3(spin, correction, third)
+}
+
+// Explicit midpoint on the spatial elastic log strain, with spin held
+// fixed during this increment. D and w already include the substep dt.
+priv fn trial_strain(mut k: bcompute.Kernel, h: Sym, c: bcompute.Mat3, dt: f32) -> Sym {
+    let xx = k.element(c.x, 0)
+    let yy = k.element(c.y, 1)
+    let zz = k.element(c.z, 2)
+    let zy = k.element(c.y, 2)
+    let xz = k.element(c.z, 0)
+    let yx = k.element(c.x, 1)
+    let yz = k.element(c.z, 1)
+    let zx = k.element(c.x, 2)
+    let xy = k.element(c.y, 0)
+    let diag = k.vec3(xx, yy, zz)
+    let lower = k.vec3(zy, xz, yx)
+    let upper = k.vec3(yz, zx, xy)
+    let sym = k.add3(lower, upper)
+    let skew = k.sub3(lower, upper)
+    let step = k.f(dt)
+    let half_step = k.f(0.5 * dt)
+    let d = Sym { diag: k.scale3(diag, step), off: k.scale3(sym, half_step) }
+    let spin = k.scale3(skew, half_step)
+    let w = log_spin(mut k, spin, d, h)
+    let first = rotate_rate(mut k, w, h)
+    let slope = add_sym(mut k, d, first)
+    let half = k.f(0.5)
+    let middle = Sym { diag: k.madd3(h.diag, slope.diag, half), off: k.madd3(h.off, slope.off, half) }
+    let rotation = rotate_rate(mut k, w, middle)
+    let increment = add_sym(mut k, d, rotation)
+    add_sym(mut k, h, increment)
+}

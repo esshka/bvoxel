@@ -1,0 +1,46 @@
+namespace bphysics
+
+/// Ideal external hydraulic connection. Axis-aligned regions in world
+/// metres. Crossing the intake removes one particle and returns that same
+/// sample at the supply with J = 1 and a prescribed velocity in m/s.
+@derive(Copy) pub struct Pump {
+    pub intake: bbox3d.AABB
+    pub supply: bbox3d.AABB
+    pub velocity: bbox3d.Vec3
+}
+
+priv fn grid_bounds(l: Liquid, b: bbox3d.AABB) -> bbox3d.AABB {
+    bbox3d.AABB.new(l.to_grid(bbox3d.Pos.from_vec3(b.lower_bound)),
+                    l.to_grid(bbox3d.Pos.from_vec3(b.upper_bound)))
+}
+
+priv fn box_ok(b: bbox3d.AABB) -> bool {
+    let d = b.upper_bound.sub(b.lower_bound)
+    d.is_valid() && d.x > 0.0 && d.y > 0.0 && d.z > 0.0
+}
+
+pub fn Pump.in_grid(p: Pump, l: Liquid) -> Pump fails { mpm.Invalid } {
+    let inlet = grid_bounds(l, p.intake)
+    let source = grid_bounds(l, p.supply)
+    let v = l.to_grid_velocity(p.velocity)
+    let a = v.abs()
+    let domain = bbox3d.AABB.new(bbox3d.Vec3.ONE, bbox3d.Vec3.splat(l.options().side.to_f32() - 2.0))
+    if !box_ok(inlet) || !box_ok(source) || !domain.contains(source) || !v.is_valid() ||
+       a.x > mpm.SPEED || a.y > mpm.SPEED || a.z > mpm.SPEED {
+        fail mpm.Invalid { message: "invalid pump bounds or inlet speed" }
+    }
+    // One count per particle per tick. The vertical guard is larger than
+    // the maximum advection over a whole tick.
+    if source.lower_bound.y - inlet.upper_bound.y <= 2.0 {
+        fail mpm.Invalid { message: "water return must be at least two cells above the intake" }
+    }
+    Pump { intake: inlet, supply: source, velocity: v }
+}
+
+/// Positive potential-energy input from the external lift, excluding
+/// changes in kinetic and elastic energy and losses in the return pipe.
+@derive(Copy) pub struct Flow {
+    pub particles: u32 = 0
+    pub cubic_m_per_s: f32 = 0.0
+    pub lift_joules: f32 = 0.0
+}

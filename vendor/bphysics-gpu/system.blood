@@ -1,0 +1,236 @@
+namespace bphysics.gpu
+
+priv const STORAGE: u64 = bgpu_types.BufferUsages.STORAGE
+priv const SRC: u64 = bgpu_types.BufferUsages.COPY_SRC
+priv const DST: u64 = bgpu_types.BufferUsages.COPY_DST
+
+/// Fixed feedback latency in physics ticks, independent of GPU load.
+/// The one-way option is a control experiment for the coupled scene.
+@derive(Copy) pub struct Options {
+    pub latency: u32 = 2
+    pub feedback: bool = true
+}
+
+priv struct Receipt {
+    staging: bgpu.Buffer
+    submission: Option<u64> = .None
+    arms: Vec<f32> = []
+}
+
+pub linear struct System {
+    priv device: bgpu.Device
+    priv resources: bgpu.Scope
+    priv fluid: mpm.gpu.Solver
+    priv liquid: bphysics.Liquid
+    priv options: Options
+    priv shapes: Vec<bphysics.Collider>
+    priv bodies: Vec<bbox3d.BodyId>
+    priv owners: Vec<u64>
+    priv reactions: Vec<bphysics.Reaction>
+    priv receipts: Vec<Receipt>
+    priv passes: Vec<bcompute.gpu.Dispatch>
+    priv poses: Vec<bgpu.Buffer>
+    priv table: bgpu.Buffer
+    priv forces: bgpu.Buffer
+    priv pump: Option<bgpu.Buffer>
+    priv enabled: bool = false
+    priv flow: bphysics.Flow = bphysics.Flow {}
+    priv sweep: Sweep
+    priv tick: u64 = 0
+}
+
+priv fn max_tiles(n: u32) -> u32 {
+    ((n + TX - 1) / TX) * ((n + TY - 1) / TY) * ((n + TZ - 1) / TZ)
+}
+
+priv fn table_words(n: u32, count: u32) -> u32 { (3 + count) * max_tiles(n) }
+
+/// Shapes are fixed for the duration of this session. Their local poses
+/// are transformed by the corresponding bbox3d bodies every tick.
+pub fn System.open(d: bgpu.Device, liquid: bphysics.Liquid, initial: [mpm.Particle],
+                   field: Option<view mpm.Field>, shapes: [bphysics.Collider],
+                   options: Options = Options {}, return_path: Option<bphysics.Pump> = .None) -> System
+    needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    if options.latency < 1 || options.latency > 3 {
+        fail mpm.Invalid { message: "feedback latency must be 1, 2 or 3 ticks" }
+    }
+    if shapes.is_empty() || shapes.len() > 64 {
+        fail mpm.Invalid { message: "expected 1..64 collider proxies" }
+    }
+    let bodies: Vec<bbox3d.BodyId> = []
+    let owners: Vec<u64> = []
+    for shape in shapes {
+        if !shape.valid() || shape.body.is_null() { fail mpm.Invalid { message: "invalid collider" } }
+        let index = 0u64
+        while index < bodies.len() && bodies[index] != shape.body { index += 1 }
+        if index == bodies.len() { bodies.push(shape.body) }
+        owners.push(index)
+    }
+    let reactions = Vec.filled(bodies.len(), bphysics.Reaction {})
+    let resources = bgpu.Scope.new()
+    errdefer resources.close(d)
+    let count = shapes.len().to_u32()
+    let n = liquid.options().side
+    let table = resources.keep(d.create_buffer(label: "contact tiles", size: table_words(n, count).to_u64() * 4,
+                                                usage: STORAGE | DST))
+    let meter = count * WORDS
+    let length = (meter + METER_WORDS).to_u64() * 4
+    let forces = resources.keep(d.create_buffer(label: "contact impulses", size: length, usage: STORAGE | SRC | DST))
+    let pump: Option<bgpu.Buffer> = .None
+    let custom: Option<mpm.gpu.CustomTransfer> = .None
+    if return_path is .Some(path) {
+        let converted = path.in_grid(liquid)?
+        let phase = resources.keep(d.create_buffer(label: "pump phase", size: 16,
+            usage: bgpu_types.BufferUsages.UNIFORM | DST))
+        let module = pump_kernel(liquid.plan(), field, converted, meter)
+        custom = .Some(mpm.gpu.CustomTransfer { module: move module, extra: [phase, forces] })
+        pump = .Some(phase)
+    }
+    let integration = mpm.gpu.Integration { keep_mass: true, cache_initial: true }
+    let fluid = mpm.gpu.Solver.open_configured(d, liquid.plan(), initial, field, false, integration, move custom)?
+    errdefer fluid.close()
+    let receipts: Vec<Receipt> = []
+    for _ in 0..options.latency {
+        let staging = resources.keep(d.create_buffer(label: "delayed reaction", size: length,
+            usage: bgpu_types.BufferUsages.MAP_READ | DST))
+        receipts.push(Receipt { staging })
+    }
+    let pipeline = bcompute.gpu.Pipeline.compile(d, mut resources, contact_module(n, count))?
+    let poses: Vec<bgpu.Buffer> = []
+    let passes: Vec<bcompute.gpu.Dispatch> = []
+    for _ in 0..bphysics.SUBSTEPS {
+        let buf = resources.keep(d.create_buffer(label: "collider pose", size: shapes.len() * ROWS.to_u64() * 16,
+                                                  usage: STORAGE | DST))
+        let buffers = [fluid.velocity_buffer(), buf, table, forces]
+        let dispatch = pipeline.bind(d, mut resources, buffers, max_tiles(n) * LANES)?
+        poses.push(buf)
+        passes.push(dispatch)
+    }
+    System { device: d.share(), resources: move resources, fluid: move fluid, liquid: liquid.clone(), options, shapes: shapes.to_vec(),
+             bodies, owners, reactions, receipts, passes, poses, table, forces, pump, sweep: make_sweep(n) }
+}
+
+pub fn System.close(move s: System) needs { bgpu.Gpu, std.Log } {
+    let System { device, resources, fluid, receipts, .. } = move s
+    for r in receipts {
+        if r.submission.is_some() { device.unmap(r.staging) }
+    }
+    resources.close(device)
+    fluid.close()
+    device.close()
+}
+
+pub fn System.ticks(s: System) -> u64 { s.tick }
+pub fn System.particle_buffer(s: System) -> bgpu.Buffer { s.fluid.particle_buffer() }
+pub fn System.tile_count(s: System) -> u32 { s.sweep.tiles.touched.len().to_u32() }
+pub fn System.liquid(s: System) -> view bphysics.Liquid from { s } { s.liquid }
+pub fn System.flow(s: System) -> bphysics.Flow { s.flow }
+pub fn System.enable_pump(mut s: System, enabled: bool) { s.enabled = enabled && s.pump.is_some() }
+
+/// Last completed, decoded impulse for the body. Zero until the first
+/// receipt is consumed, and for unbound bodies.
+pub fn System.reaction(s: System, body: bbox3d.BodyId) -> bphysics.Reaction {
+    for i in 0..s.bodies.len() {
+        if s.bodies[i] == body { return s.reactions[i] }
+    }
+    bphysics.Reaction {}
+}
+
+/// Synchronizes the queue. For explicit diagnostics only.
+pub fn System.snapshot(s: System) -> Vec<mpm.Particle>
+    needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    s.fluid.snapshot()?
+}
+
+priv fn receive(d: bgpu.Device, mut r: Receipt, liquid: bphysics.Liquid, owners: [u64],
+                mut reactions: Vec<bphysics.Reaction>, mut flow: bphysics.Flow)
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let .Some(submission) = r.submission else { return }
+    // Never wait for the tail of the queue. Wait for this exact ticket
+    // only on backpressure, so a slow GPU cannot grow the feedback delay.
+    let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
+    if d.map_status(r.staging) is .Pending {
+        let _ = try { d.poll(.Wait { submission_index: .Some(submission), timeout: .None })? } catch { e =>
+            fail bgpu.Error { kind: .DeviceLost, message: e.text() }
+        }
+    }
+    if !(d.map_status(r.staging) is .Mapped(.Read)) {
+        fail bgpu.Error { kind: .Validation, message: "contact feedback buffer did not become readable" }
+    }
+    let words = bgpu.to_u32s(d.read_mapped(r.staging)?)
+    d.unmap(r.staging)
+    r.submission = .None
+    let meter = owners.len() * WORDS.to_u64()
+    flow = flow_meter(liquid, words[meter], words[meter + 1])
+    for item in mut reactions { item = bphysics.Reaction {} }
+    for i in 0..owners.len() {
+        let owner = owners[i]
+        let reaction = decode(liquid, words, i, r.arms[i])
+        reactions[owner] = reactions[owner].add(reaction)
+    }
+}
+
+/// Change the static rock between two ticks. See mpm.gpu.Solver.patch_field.
+pub fn System.patch_terrain(s: System, field: mpm.Field, bricks: [mpm.FieldBrick])
+    needs { bgpu.Gpu, std.Log } fails { mpm.Invalid } { s.fluid.patch_field(field, bricks)? }
+
+/// Consume exactly the t-latency impulse, advance bbox3d once and submit
+/// four MLS steps. On submission failure discard the session or reset it.
+pub fn System.advance(mut s: System, mut world: bbox3d.World,
+                      timestamps: Option<bgpu.PassTimestampWrites> = .None)
+    needs { bgpu.Gpu, std.Log } fails { bbox3d.WorldError, bgpu.Error } {
+    for body in s.bodies {
+        if !world.is_body_valid(body) { fail bbox3d.WorldError.StaleId }
+    }
+    let slot = s.tick % s.receipts.len()
+    receive(s.device, mut s.receipts[slot], s.liquid, s.owners, mut s.reactions, mut s.flow)?
+    if s.options.feedback {
+        for i in 0..s.bodies.len() { s.reactions[i].apply(mut world, s.bodies[i])? }
+    }
+    advance_bodies(mut s.sweep, mut world, s.liquid, s.shapes)?
+    let groups = s.tile_count()
+    if groups > 0 {
+        s.device.write_buffer(s.table, 0, bgpu.bytes_of(s.sweep.tiles.packed))
+        for i in 0..s.poses.len() {
+            s.device.write_buffer(s.poses[i], 0, bgpu.bytes_of(s.sweep.rows[i]))
+        }
+    }
+    if s.pump is .Some(buf) {
+        let phase = if s.enabled { (s.tick % 4).to_f32() } else { 4.0f32 }
+        let packet = [0.0f32, 0.0, 0.0, phase]
+        s.device.write_buffer(buf, 0, bgpu.bytes_of(packet))
+    }
+    let encoder = s.device.create_command_encoder()
+    encoder.clear_buffer(s.forces)
+    let pass = encoder.begin_compute_pass(timestamp_writes: timestamps)
+    let contacts = s.passes.view_of()
+    s.fluid.record_with_grid(mut pass, bphysics.SUBSTEPS) { mut p, i =>
+        contacts[i.to_u64()].record_groups(mut p, groups)
+    }
+    pass.end(mut encoder)
+    let readback = s.receipts[slot].staging
+    encoder.copy_buffer_to_buffer(s.forces, 0, readback, 0)
+    encoder.map_buffer_on_submit(readback, .Read)
+    let submission = bcompute.gpu.submit(s.device, move encoder)?
+    s.receipts[slot].arms.clear()
+    s.receipts[slot].arms.append_copy(s.sweep.arms)
+    s.receipts[slot].submission = .Some(submission)
+    s.tick += 1
+}
+
+/// Pair with restoring the external rigid scene. Drain first, then discard
+/// every old reaction so none can reach the next run.
+pub fn System.reset(mut s: System) needs { bgpu.Gpu, std.Log } fails { bgpu.Error, mpm.Invalid } {
+    bcompute.gpu.wait(s.device)?
+    for r in mut s.receipts {
+        if r.submission.is_some() {
+            s.device.unmap(r.staging)
+            r.submission = .None
+        }
+    }
+    for item in mut s.reactions { item = bphysics.Reaction {} }
+    begin_tiles(mut s.sweep.tiles)
+    s.fluid.replay(.Water)?
+    s.tick = 0
+    s.flow = bphysics.Flow {}
+}

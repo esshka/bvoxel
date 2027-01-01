@@ -1,0 +1,161 @@
+/// One level-zero region of edits in a planet-fixed Cartesian lattice.
+/// 1024 samples per axis, 128 bricks per axis, 7 octree splits.
+/// A missing leaf inherits the generator. Air is an explicit uniform leaf.
+namespace bvoxel
+
+pub const SIDE: u32 = 8
+pub const SAMPLES: u32 = 512
+pub const AIR: u32 = 65535
+pub const ZERO: u32 = 32768
+pub const BRICKS: u32 = 2097152
+
+@derive(Copy, Eq) pub struct Axis {
+    pub region_id: i64
+    pub brick: u32
+    pub sample: u32
+}
+
+pub fn split(i: i64) -> Axis {
+    let local = std.i64.rem_floor(i, 1024).to_u32()
+    Axis { region_id: std.i64.div_floor(i, 1024), brick: local / 8, sample: local % 8 }
+}
+
+/// Row-major on disk. A key is local to one region.
+pub fn key(x: u32, y: u32, z: u32) -> u32 requires x < 128 && y < 128 && z < 128 {
+    x + 128 * (y + 128 * z)
+}
+
+/// Q distance has a fixed quantum of 1/1024 m. Negative is solid.
+pub fn word(q: i32, material: u16) -> u32 requires q >= -32768 && q <= 32767 {
+    material.to_u32() * 65536 + (q + 32768).to_u32()
+}
+pub fn distance_q(v: u32) -> i32 { (v % 65536).to_i32() - 32768 }
+pub fn material(v: u32) -> u16 { (v / 65536).to_u16() }
+
+/// Where a sample is stored.
+@derive(Copy, Eq) pub struct Place { pub region_id: Point, pub brick: u32, pub sample: u32 }
+
+pub fn locate(p: Point) -> Place {
+    let (x, y, z) = (split(p.x), split(p.y), split(p.z))
+    Place {
+        region_id: Point.new(x.region_id, y.region_id, z.region_id),
+        brick: key(x.brick, y.brick, z.brick),
+        sample: x.sample + SIDE * (y.sample + SIDE * z.sample),
+    }
+}
+
+@derive(Copy) priv struct Branch { children: [u32; 8] = [0; 8] }
+priv struct Leaf { address: u32, values: Vec<u32> }
+pub struct Region {
+    priv nodes: Vec<Branch>
+    priv leaves: Vec<Leaf>
+}
+
+pub fn Region.new() -> Region { Region { nodes: [Branch {}], leaves: [] } }
+pub fn Region.blocks(r: Region) -> u64 { r.leaves.len() }
+pub fn Region.branches(r: Region) -> u64 { r.nodes.len() }
+
+priv fn octant(address: u32, bit: u32) -> u64 {
+    let x = (address >> bit) & 1
+    let y = (address >> (bit + 7)) & 1
+    let z = (address >> (bit + 14)) & 1
+    (x + 2 * y + 4 * z).to_u64()
+}
+
+/// Internal slots hold child node indices. At depth six they hold leaf index + 1.
+priv fn Region.find(r: Region, address: u32) -> u32 {
+    let node = 0u32
+    for level in 0..7u32 {
+        let slot = octant(address, 6 - level)
+        node = r.nodes[node.to_u64()].children[slot]
+        if node == 0 { return 0 }
+    }
+    node
+}
+
+pub fn Region.read(r: Region, address: u32, sample: u32) -> Option<u32>
+    requires address < BRICKS && sample < SAMPLES {
+    let .Some(values) = r.brick(address) else { return .None }
+    .Some(values[if values.len() == 1 { 0u64 } else { sample.to_u64() }])
+}
+
+/// One word for a uniform brick, otherwise 512.
+pub fn Region.brick(r: Region, address: u32) -> Option<[u32]> from { r } requires address < BRICKS {
+    let id = r.find(address)
+    if id == 0 { return .None }
+    .Some(r.leaves[(id - 1).to_u64()].values.view_of())
+}
+
+/// The bricks with edits, as indices 0..127 in the region.
+pub fn Region.limits(r: Region) -> Option<Box> {
+    let out: Option<Box> = .None
+    for leaf in r.leaves {
+        let p = Point.new((leaf.address % 128).to_i64(), (leaf.address / 128 % 128).to_i64(), (leaf.address / 16384).to_i64())
+        let one = Box { lo: p, hi: p }
+        out = .Some(if out is .Some(b) { b.join(one) } else { one })
+    }
+    out
+}
+
+/// Supply one uniform word or one whole brick in x + 8*(y + 8*z) order.
+pub fn Region.put(mut r: Region, address: u32, values: [u32])
+    requires address < BRICKS && (values.len() == 1 || values.len() == 512) {
+    let node = 0u32
+    for level in 0..6u32 {
+        let slot = octant(address, 6 - level)
+        let child = r.nodes[node.to_u64()].children[slot]
+        if child == 0 {
+            child = r.nodes.len().to_u32()
+            r.nodes.push(Branch {})
+            r.nodes[node.to_u64()].children[slot] = child
+        }
+        node = child
+    }
+    let slot = octant(address, 0)
+    let id = r.nodes[node.to_u64()].children[slot]
+    if id == 0 {
+        r.leaves.push(Leaf { address, values: values.to_vec() })
+        r.nodes[node.to_u64()].children[slot] = r.leaves.len().to_u32()
+    } else {
+        r.leaves[(id - 1).to_u64()].values = values.to_vec()
+    }
+}
+
+/// Example snapshot payload. The store owns region coordinates, generator
+/// identity, checksum and transaction commit. No platform structs on disk.
+pub fn Region.encode(r: Region, revision: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BVR1")
+    b.push_u64_le(revision)
+    b.push_u32_le(r.leaves.len().to_u32())
+    for leaf in r.leaves {
+        b.push_u32_le(leaf.address)
+        b.push_u32_le(leaf.values.len().to_u32())
+        for x in leaf.values { b.push_u32_le(x) }
+    }
+    b.into_vec()
+}
+
+/// Reject truncated, duplicated, trailing or out-of-domain data. The caller
+/// should bound input bytes before reading a region file.
+pub fn Region.decode(data: [u8]) -> Option<(Region, u64)> {
+    let b = std.bytes.Reader.new(data)
+    let .Some(0x31525642) = b.u32_le() else { return .None }
+    let .Some(revision) = b.u64_le() else { return .None }
+    let .Some(count) = b.u32_le() else { return .None }
+    if count > BRICKS || b.remaining() < count.to_u64() * 12 { return .None }
+    let r = Region.new()
+    for _ in 0..count {
+        let .Some(address) = b.u32_le() else { return .None }
+        let .Some(n) = b.u32_le() else { return .None }
+        if address >= BRICKS || (n != 1 && n != SAMPLES) || r.find(address) != 0 { return .None }
+        let values: Vec<u32> = []
+        for _ in 0..n {
+            let .Some(x) = b.u32_le() else { return .None }
+            values.push(x)
+        }
+        r.put(address, values)
+    }
+    if b.remaining() != 0 { return .None }
+    .Some((move r, revision))
+}

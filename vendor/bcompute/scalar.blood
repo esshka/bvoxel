@@ -1,0 +1,164 @@
+namespace bcompute
+
+@derive(Copy) pub struct F32 { priv node: Node }
+@derive(Copy) pub struct I32 { priv node: Node }
+@derive(Copy) pub struct U32 { priv node: Node }
+@derive(Copy) pub struct Flag { priv node: Node }
+
+pub fn Kernel.f(mut k: Kernel, x: f32) -> F32 {
+    let bits = x.to_bits()
+    if k.floats.lookup(bits) is .Some(n) { return F32 { node: n } }
+    let node = leaf(mut k, .Literal(.F32(x)))
+    let _ = k.floats.insert(bits, node)
+    F32 { node }
+}
+
+pub fn Kernel.u(mut k: Kernel, x: u32) -> U32 {
+    if k.uints.lookup(x) is .Some(n) { return U32 { node: n } }
+    let node = leaf(mut k, .Literal(.U32(x)))
+    let _ = k.uints.insert(x, node)
+    U32 { node }
+}
+
+pub fn Kernel.i(mut k: Kernel, x: i32) -> I32 {
+    I32 { node: leaf(mut k, .Literal(.I32(x))) }
+}
+
+priv fn binary(mut k: Kernel, a: Node, op: bnaga.BinaryOp, b: Node) -> Node {
+    let left = id(k, a)
+    let right = id(k, b)
+    emit(mut k, .Binary { op, left, right })
+}
+
+priv fn unary_math(mut k: Kernel, fun: bnaga.MathFunction, a: Node) -> Node {
+    let arg = id(k, a)
+    emit(mut k, .Math { fun, arg, arg1: .None, arg2: .None, arg3: .None })
+}
+
+priv fn convert(mut k: Kernel, a: Node, target: bnaga.Scalar) -> Node {
+    let expr = id(k, a)
+    emit(mut k, .As { expr, target })
+}
+
+priv fn select_node(mut k: Kernel, c: Flag, a: Node, b: Node) -> Node {
+    let condition = id(k, c.node)
+    let accept = id(k, a)
+    let reject = id(k, b)
+    emit(mut k, .Select { condition, accept, reject })
+}
+
+priv fn clamp_node(mut k: Kernel, x: Node, lo: Node, hi: Node) -> Node {
+    let arg = id(k, x)
+    let arg1 = id(k, lo)
+    let arg2 = id(k, hi)
+    emit(mut k, .Math { fun: .Clamp, arg, arg1: .Some(arg1), arg2: .Some(arg2), arg3: .None })
+}
+
+pub fn Kernel.add(mut k: Kernel, a: F32, b: F32) -> F32 {
+    F32 { node: binary(mut k, a.node, .Add, b.node) }
+}
+pub fn Kernel.sub(mut k: Kernel, a: F32, b: F32) -> F32 {
+    F32 { node: binary(mut k, a.node, .Subtract, b.node) }
+}
+pub fn Kernel.mul(mut k: Kernel, a: F32, b: F32) -> F32 {
+    F32 { node: binary(mut k, a.node, .Multiply, b.node) }
+}
+pub fn Kernel.div(mut k: Kernel, a: F32, b: F32) -> F32 {
+    F32 { node: binary(mut k, a.node, .Divide, b.node) }
+}
+pub fn Kernel.plus(mut k: Kernel, a: U32, b: U32) -> U32 {
+    U32 { node: binary(mut k, a.node, .Add, b.node) }
+}
+pub fn Kernel.minus(mut k: Kernel, a: U32, b: U32) -> U32 {
+    U32 { node: binary(mut k, a.node, .Subtract, b.node) }
+}
+pub fn Kernel.times(mut k: Kernel, a: U32, b: U32) -> U32 {
+    U32 { node: binary(mut k, a.node, .Multiply, b.node) }
+}
+pub fn Kernel.quotient(mut k: Kernel, a: U32, b: U32) -> U32 {
+    U32 { node: binary(mut k, a.node, .Divide, b.node) }
+}
+pub fn Kernel.remainder(mut k: Kernel, a: U32, b: U32) -> U32 {
+    U32 { node: binary(mut k, a.node, .Modulo, b.node) }
+}
+pub fn Kernel.bit_xor_u(mut k: Kernel, a: U32, b: U32) -> U32 {
+    U32 { node: binary(mut k, a.node, .ExclusiveOr, b.node) }
+}
+pub fn Kernel.at_least(mut k: Kernel, a: U32, b: U32) -> Flag {
+    Flag { node: binary(mut k, a.node, .GreaterEqual, b.node) }
+}
+pub fn Kernel.less(mut k: Kernel, a: U32, b: U32) -> Flag {
+    Flag { node: binary(mut k, a.node, .Less, b.node) }
+}
+pub fn Kernel.equal(mut k: Kernel, a: U32, b: U32) -> Flag {
+    Flag { node: binary(mut k, a.node, .Equal, b.node) }
+}
+pub fn Kernel.both(mut k: Kernel, a: Flag, b: Flag) -> Flag {
+    Flag { node: binary(mut k, a.node, .LogicalAnd, b.node) }
+}
+pub fn Kernel.either(mut k: Kernel, a: Flag, b: Flag) -> Flag {
+    Flag { node: binary(mut k, a.node, .LogicalOr, b.node) }
+}
+pub fn Kernel.positive(mut k: Kernel, x: F32) -> Flag {
+    let zero = k.f(0.0)
+    k.greater(x, zero)
+}
+pub fn Kernel.greater(mut k: Kernel, a: F32, b: F32) -> Flag {
+    Flag { node: binary(mut k, a.node, .Greater, b.node) }
+}
+pub fn Kernel.choose(mut k: Kernel, c: Flag, a: F32, b: F32) -> F32 {
+    F32 { node: select_node(mut k, c, a.node, b.node) }
+}
+pub fn Kernel.choose_u(mut k: Kernel, c: Flag, a: U32, b: U32) -> U32 {
+    U32 { node: select_node(mut k, c, a.node, b.node) }
+}
+pub fn Kernel.to_float(mut k: Kernel, x: I32) -> F32 { F32 { node: convert(mut k, x.node, bnaga.F32) } }
+pub fn Kernel.from_uint(mut k: Kernel, x: U32) -> F32 { F32 { node: convert(mut k, x.node, bnaga.F32) } }
+pub fn Kernel.index(mut k: Kernel, x: F32) -> U32 { U32 { node: convert(mut k, x.node, bnaga.U32) } }
+pub fn Kernel.floor(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .Floor, x.node) } }
+pub fn Kernel.clamp(mut k: Kernel, x: F32, low: f32, high: f32) -> F32 {
+    let a = k.f(low)
+    let b = k.f(high)
+    F32 { node: clamp_node(mut k, x.node, a.node, b.node) }
+}
+pub fn Kernel.fixed(mut k: Kernel, x: F32, scale: f32) -> I32 {
+    let s = k.f(scale)
+    let y = k.mul(x, s)
+    let rounded = unary_math(mut k, .Round, y.node)
+    I32 { node: convert(mut k, rounded, bnaga.I32) }
+}
+
+pub fn Kernel.add_i(mut k: Kernel, a: I32, b: I32) -> I32 {
+    I32 { node: binary(mut k, a.node, .Add, b.node) }
+}
+pub fn Kernel.times_i(mut k: Kernel, a: I32, b: I32) -> I32 {
+    I32 { node: binary(mut k, a.node, .Multiply, b.node) }
+}
+pub fn Kernel.shift_left(mut k: Kernel, a: I32, bits: U32) -> I32 {
+    I32 { node: binary(mut k, a.node, .ShiftLeft, bits.node) }
+}
+/// Arithmetic shift, rounding towards negative infinity.
+pub fn Kernel.shift_right(mut k: Kernel, a: I32, bits: U32) -> I32 {
+    I32 { node: binary(mut k, a.node, .ShiftRight, bits.node) }
+}
+pub fn Kernel.choose_i(mut k: Kernel, c: Flag, a: I32, b: I32) -> I32 {
+    I32 { node: select_node(mut k, c, a.node, b.node) }
+}
+pub fn Kernel.nonzero_u(mut k: Kernel, x: U32) -> Flag {
+    let zero = k.u(0)
+    Flag { node: binary(mut k, x.node, .NotEqual, zero.node) }
+}
+pub fn Kernel.bit_or(mut k: Kernel, a: I32, b: I32) -> I32 {
+    I32 { node: binary(mut k, a.node, .InclusiveOr, b.node) }
+}
+pub fn Kernel.nonzero(mut k: Kernel, x: I32) -> Flag {
+    let zero = leaf(mut k, .Literal(.I32(0)))
+    Flag { node: binary(mut k, x.node, .NotEqual, zero) }
+}
+
+pub fn Kernel.sqrt(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .Sqrt, x.node) } }
+pub fn Kernel.inverse_sqrt(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .InverseSqrt, x.node) } }
+pub fn Kernel.exp(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .Exp, x.node) } }
+pub fn Kernel.log(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .Log, x.node) } }
+pub fn Kernel.abs(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .Abs, x.node) } }
+pub fn Kernel.fract(mut k: Kernel, x: F32) -> F32 { F32 { node: unary_math(mut k, .Fract, x.node) } }

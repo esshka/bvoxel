@@ -1,0 +1,178 @@
+namespace bcompute
+
+@derive(Copy) pub struct ReadF { priv base: Node }
+@derive(Copy) pub struct WriteF { priv base: Node }
+@derive(Copy) pub struct ReadI { priv base: Node }
+@derive(Copy) pub struct ReadU { priv base: Node }
+@derive(Copy) pub struct Read4 { priv base: Node }
+@derive(Copy) pub struct Write4 { priv base: Node }
+@derive(Copy) pub struct Buffer4 { pub input: Read4, pub output: Write4 }
+@derive(Copy) pub struct BufferI4 { priv base: Node }
+@derive(Copy) pub struct AtomicI { priv base: Node }
+@derive(Copy) pub struct AtomicF { priv base: Node }
+
+priv fn array(mut k: Kernel, name: str, len: u32, inner: bnaga.TypeInner,
+              stride: u32, space: bnaga.AddressSpace) -> Node {
+    assert len > 0 && len <= std.u32.MAX / stride
+    let elem = k.module.types.insert(.None, inner, bnaga.Span {})
+    let ty = k.module.types.insert(.None, .Array { base: elem, size: .Constant(len), stride }, bnaga.Span {})
+    let ix = k.module.globals.len().to_u32()
+    let binding: Option<bnaga.ResourceBinding> = .None
+    if space is .Storage { .. } | .Uniform {
+        binding = .Some(.{ group: 0, binding: k.slots })
+        k.slots += 1
+    }
+    k.module.globals.push(bnaga.GlobalVariable {
+        name: .Some(name.clone()), space, binding, ty, init: .None, memory: 0,
+    })
+    leaf(mut k, .GlobalVariable(bnaga.GlobalId { ix }))
+}
+
+priv const READ: bnaga.AddressSpace = .Storage { access: bnaga.ACCESS_LOAD }
+priv const WRITE: bnaga.AddressSpace = .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE }
+priv const FLOAT4: bnaga.TypeInner = .Vector { size: .Quad, scalar: bnaga.F32 }
+priv const INT4: bnaga.TypeInner = .Vector { size: .Quad, scalar: bnaga.I32 }
+
+pub fn Kernel.input(mut k: Kernel, name: str, len: u32) -> ReadF {
+    ReadF { base: array(mut k, name, len, .Scalar(bnaga.F32), 4, READ) }
+}
+pub fn Kernel.output(mut k: Kernel, name: str, len: u32) -> WriteF {
+    WriteF { base: array(mut k, name, len, .Scalar(bnaga.F32), 4, WRITE) }
+}
+pub fn Kernel.integers(mut k: Kernel, name: str, len: u32) -> ReadI {
+    ReadI { base: array(mut k, name, len, .Scalar(bnaga.I32), 4, READ) }
+}
+pub fn Kernel.indices(mut k: Kernel, name: str, len: u32) -> ReadU {
+    ReadU { base: array(mut k, name, len, .Scalar(bnaga.U32), 4, READ) }
+}
+pub fn Kernel.input4(mut k: Kernel, name: str, len: u32) -> Read4 {
+    Read4 { base: array(mut k, name, len, FLOAT4, 16, READ) }
+}
+pub fn Kernel.uniform4(mut k: Kernel, name: str, len: u32) -> Read4 {
+    Read4 { base: array(mut k, name, len, FLOAT4, 16, .Uniform) }
+}
+pub fn Kernel.output4(mut k: Kernel, name: str, len: u32) -> Write4 {
+    Write4 { base: array(mut k, name, len, FLOAT4, 16, WRITE) }
+}
+/// Two typed views of one binding. Each lane must own the elements it modifies.
+pub fn Kernel.storage4(mut k: Kernel, name: str, len: u32) -> Buffer4 {
+    let base = array(mut k, name, len, FLOAT4, 16, WRITE)
+    Buffer4 { input: Read4 { base }, output: Write4 { base } }
+}
+pub fn Kernel.storage_i4(mut k: Kernel, name: str, len: u32) -> BufferI4 {
+    BufferI4 { base: array(mut k, name, len, INT4, 16, WRITE) }
+}
+pub fn Kernel.accumulator(mut k: Kernel, name: str, len: u32) -> AtomicI {
+    AtomicI { base: array(mut k, name, len, .Atomic(bnaga.I32), 4, WRITE) }
+}
+/// Requires SHADER_FLOAT32_ATOMIC on the device.
+pub fn Kernel.float_accumulator(mut k: Kernel, name: str, len: u32) -> AtomicF {
+    AtomicF { base: array(mut k, name, len, .Atomic(bnaga.F32), 4, WRITE) }
+}
+/// The pipeline must enable zero-initialization or the caller must initialize every slot.
+pub fn Kernel.shared_accumulator(mut k: Kernel, name: str, len: u32) -> AtomicI {
+    AtomicI { base: array(mut k, name, len, .Atomic(bnaga.I32), 4, .WorkGroup) }
+}
+
+priv fn pointer_at(mut k: Kernel, b: Node, i: U32) -> bnaga.ExprId {
+    let base = id(k, b)
+    let index = id(k, i.node)
+    emit(mut k, .Access { base, index }).id
+}
+
+priv fn read_at(mut k: Kernel, b: Node, i: U32) -> Node {
+    let pointer = pointer_at(mut k, b, i)
+    emit(mut k, .Load { pointer })
+}
+
+priv fn write_at(mut k: Kernel, b: Node, i: U32, x: Node) {
+    let pointer = pointer_at(mut k, b, i)
+    let value = id(k, x)
+    put(mut k, .Store { pointer, value })
+}
+
+priv fn add_at(mut k: Kernel, b: Node, i: U32, x: Node) {
+    let pointer = pointer_at(mut k, b, i)
+    let value = id(k, x)
+    put(mut k, .Atomic { pointer, fun: .Add, value, result: .None })
+}
+
+pub fn Kernel.load(mut k: Kernel, b: ReadF, i: U32) -> F32 {
+    F32 { node: read_at(mut k, b.base, i) }
+}
+pub fn Kernel.load_i(mut k: Kernel, b: ReadI, i: U32) -> I32 {
+    I32 { node: read_at(mut k, b.base, i) }
+}
+pub fn Kernel.load_u(mut k: Kernel, b: ReadU, i: U32) -> U32 {
+    U32 { node: read_at(mut k, b.base, i) }
+}
+pub fn Kernel.store(mut k: Kernel, b: WriteF, i: U32, x: F32) {
+    write_at(mut k, b.base, i, x.node)
+}
+pub fn Kernel.load4(mut k: Kernel, b: Read4, i: U32) -> Vec4 {
+    Vec4 { node: read_at(mut k, b.base, i) }
+}
+pub fn Kernel.store4(mut k: Kernel, b: Write4, i: U32, x: Vec4) {
+    write_at(mut k, b.base, i, x.node)
+}
+pub fn Kernel.load_i4(mut k: Kernel, b: BufferI4, i: U32) -> IVec4 {
+    IVec4 { node: read_at(mut k, b.base, i) }
+}
+pub fn Kernel.store_i4(mut k: Kernel, b: BufferI4, i: U32, x: IVec4) {
+    write_at(mut k, b.base, i, x.node)
+}
+pub fn Kernel.atomic_add(mut k: Kernel, b: AtomicI, i: U32, x: I32) {
+    add_at(mut k, b.base, i, x.node)
+}
+pub fn Kernel.atomic_add_f(mut k: Kernel, b: AtomicF, i: U32, x: F32) {
+    add_at(mut k, b.base, i, x.node)
+}
+pub fn Kernel.atomic_load(mut k: Kernel, b: AtomicI, i: U32) -> I32 {
+    I32 { node: read_at(mut k, b.base, i) }
+}
+pub fn Kernel.atomic_store(mut k: Kernel, b: AtomicI, i: U32, x: I32) {
+    write_at(mut k, b.base, i, x.node)
+}
+
+pub fn Kernel.shared4(mut k: Kernel, name: str, len: u32) -> Buffer4 {
+    let base = array(mut k, name, len, FLOAT4, 16, .WorkGroup)
+    Buffer4 { input: Read4 { base }, output: Write4 { base } }
+}
+
+@derive(Copy) pub struct WriteU { priv base: Node }
+@derive(Copy) pub struct BufferU { pub input: ReadU, pub output: WriteU }
+@derive(Copy) pub struct AtomicU { priv base: Node }
+
+pub fn Kernel.output_u(mut k: Kernel, name: str, len: u32) -> WriteU {
+    WriteU { base: array(mut k, name, len, .Scalar(bnaga.U32), 4, WRITE) }
+}
+pub fn Kernel.storage_u(mut k: Kernel, name: str, len: u32) -> BufferU {
+    let base = array(mut k, name, len, .Scalar(bnaga.U32), 4, WRITE)
+    BufferU { input: ReadU { base }, output: WriteU { base } }
+}
+pub fn Kernel.shared_u(mut k: Kernel, name: str, len: u32) -> BufferU {
+    let base = array(mut k, name, len, .Scalar(bnaga.U32), 4, .WorkGroup)
+    BufferU { input: ReadU { base }, output: WriteU { base } }
+}
+pub fn Kernel.store_u(mut k: Kernel, b: WriteU, i: U32, value: U32) {
+    write_at(mut k, b.base, i, value.node)
+}
+pub fn Kernel.counter(mut k: Kernel, name: str, len: u32) -> AtomicU {
+    AtomicU { base: array(mut k, name, len, .Atomic(bnaga.U32), 4, WRITE) }
+}
+pub fn Kernel.atomic_add_u(mut k: Kernel, b: AtomicU, i: U32, value: U32) {
+    add_at(mut k, b.base, i, value.node)
+}
+pub fn Kernel.atomic_store_u(mut k: Kernel, b: AtomicU, i: U32, value: U32) {
+    write_at(mut k, b.base, i, value.node)
+}
+/// Return the old value and increment atomically. The result becomes
+/// available at this statement, not through a separate Emit.
+pub fn Kernel.fetch_add(mut k: Kernel, b: AtomicU, i: U32, x: U32) -> U32 {
+    let pointer = pointer_at(mut k, b.base, i)
+    let value = id(k, x.node)
+    let ty = k.module.types.insert(.None, .Scalar(bnaga.U32), bnaga.Span {})
+    let node = leaf(mut k, .AtomicResult { ty, comparison: false })
+    put(mut k, .Atomic { pointer, fun: .Add, value, result: .Some(node.id) })
+    U32 { node }
+}
