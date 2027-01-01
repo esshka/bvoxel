@@ -7,6 +7,7 @@ The state of the rock is a fixed generator plus confirmed edits. Three things ar
 ```sh
 make test    # all tests. The GPU ones need an adapter
 make check   # types and lint
+make flight  # times the view along four camera paths, without a GPU
 make demo    # digs a mine, floods it, saves, opens it again. Pictures in out/pictures
 ```
 
@@ -14,8 +15,8 @@ make demo    # digs a mine, floods it, saves, opens it again. Pictures in out/pi
 
 | Package | Owns | Main calls |
 |---|---|---|
-| `bvoxel` | Addresses, bricks, digs, Transvoxel meshes, balanced detail. No capabilities | `Dig.carve`, `mesh`, `cut` |
-| `bplanet` | The generator, its proven limits, rock with edits | `Planet.sample`, `Planet.bounds`, `Terrain.dig` |
+| `bvoxel` | Addresses, bricks, digs, Transvoxel meshes, balanced detail. No capabilities | `Dig.carve`, `mesh`, `Tree.follow` |
+| `bplanet` | The generator, its proven limits, rock with edits | `Planet.sample`, `Planet.survey`, `Terrain.dig` |
 | `bvoxel_store` | Journal, checkpoints, recovery after a crash | `open`, `Store.append`, `Store.checkpoint` |
 | `bvoxel_physics` | A local frame with +Y up, colliders, the MPM field | `Site`, `Colliders` |
 | `bvoxel_world` | The order of it all, one revision for every view | `World.dig`, `Ground.publish`, `View.update` |
@@ -30,7 +31,7 @@ make demo    # digs a mine, floods it, saves, opens it again. Pictures in out/pi
 let change = world.dig(dig)?                            // on disk before it is visible
 let bricks = ground.publish(world, mut bodies, change)? // colliders and contact field
 system.patch_terrain(ground.field(), bricks)?           // before the next System.advance
-view.invalidate(change)                                 // the next View.update builds the rest
+view.invalidate(world.terrain(), change)                // the next View.update builds the new surface
 ```
 
 Call these between two ticks. [apps/mine](apps/mine) is the complete example.
@@ -46,9 +47,21 @@ Call these between two ticks. [apps/mine](apps/mine) is the complete example.
 
 ## Limits
 
-- `View.update` chooses detail for all directions, on the calling thread. With the camera on the ground of an Earth it takes about 55 ms even if nothing changed. Run it beside the frame, or add a view cone and a cache of limits first.
+- After a fast move far detail comes late. `View.update` builds only `budget` meshes in a call, the most visible first. The surface is closed all the time.
+- The view keeps detail in all directions. The renderer must skip what is behind the camera.
 - Meshes are built on the CPU. The GPU only classifies cells so far.
 - `World.dig` waits for the disk, about 5 ms.
 - Rock that is cut free stays in the air. Water is not saved. The physics site does not move.
 
 Measured on an M1 Max with `make demo`, single runs: a dig that changes the rock under 107,229 water particles takes 5 ms to save and cut and 11 ms for colliders and water field together with the upload.
+
+`make flight` on the same machine: Earth, 1080p, 96 meshes per frame at most, 240 frames, CPU time of `View.update` only.
+
+| Path | p50 | p99 | Worst of 3 runs | Meshes still late at the end |
+|---|---:|---:|---:|---:|
+| Stand on the ground | 0.0 ms | 0.0 ms | 0.0 ms | 0 |
+| Walk, 5 m/s | 1.1 ms | 2.7 ms | 7.2 ms | 0 |
+| Fly, 300 m/s at 250 m | 3.3 ms | 5.1 ms | 12.3 ms | 3,646 |
+| Fall from 4,000 km in 4 s | 3.9 ms | 5.8 ms | 15.1 ms | 42,598 |
+
+The first load on the ground builds 67,687 meshes in 2.5 s.
