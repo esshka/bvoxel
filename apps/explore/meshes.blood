@@ -3,13 +3,13 @@
 /// so it only gets rock that nobody has dug.
 namespace explore
 
-priv service Meshes {
+pub service Meshes {
     fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh>
     /// As bvoxel.world.measure_all.
     fn measure(p: bplanet.Planet, tasks: [bvoxel.world.Task]) -> Vec<Vec<f32>>
 }
 
-priv layer Threads: Meshes needs { std.tasks.Tasks } {
+pub layer Threads: Meshes needs { std.tasks.Tasks } {
     fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> { build_here(t, pieces) }
     fn measure(p: bplanet.Planet, tasks: [bvoxel.world.Task]) -> Vec<Vec<f32>> { bvoxel.world.measure_all(p, tasks) }
 }

@@ -198,6 +198,13 @@ test "the sea covers low ground that it can reach, and no hole in dry land" {
             r.put(n, floor_mesh(ground_m))?
             let c = pixel(r.draw(camera, scene)?, 60, 30, 30)
             assert wet == (c[2] > c[0] + 10) && (wet || c[0] > c[2] + 10)
+            // The sea can also come through a dig, and only below its height.
+            r.put(n, floor_mesh(ground_m), Vec.filled(4, true))?
+            let filled = pixel(r.draw(camera, scene)?, 60, 30, 30)
+            assert (filled[2] > filled[0] + 10) == (sea_m > 0.0)
+            let white = pixel(r.draw(camera, Scene { flash: 1.0, ..scene })?, 60, 30, 30)
+            assert white[0] == 255 && white[2] == 255
+            r.put(n, floor_mesh(ground_m))?
             // A fine picture of the sea around here has the last word.
             r.put_window(bclimate.Window.around(2, camera.eye), Vec.filled(bclimate.WINDOW * bclimate.WINDOW, 0u8))
             let dry = pixel(r.draw(camera, scene)?, 60, 30, 30)

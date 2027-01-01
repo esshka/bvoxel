@@ -9,7 +9,8 @@ priv const SUN: u32 = 4
 priv const CENTRE: u32 = 5
 priv const GRID: u32 = 6
 priv const SCREEN: u32 = 7
-// Axes of the water grid in planet space.
+// Axes of the water grid in planet space. After the first one how white the
+// picture is.
 priv const GRID_AXES: u32 = 8
 // Where the picture is in each octave of the ground noise.
 priv const DRIFT: u32 = 11

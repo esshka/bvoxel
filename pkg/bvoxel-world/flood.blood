@@ -1,0 +1,320 @@
+/// The sea in what somebody dug. It goes through open rock below its own
+/// height, and fills all that it can reach up to there. Everything follows
+/// from the rock and the charts of the sea, in whatever order the digs came,
+/// so nothing of it is saved.
+namespace bvoxel.world
+
+/// The samples of a brick as bits, a word for each z with x + 8 * y.
+@derive(Copy) priv struct Cell {
+    /// Air below the sea that is not the sea itself.
+    open: [u64; 8]
+    /// Where the sea comes in.
+    mouth: [u64; 8]
+    /// Connected with a dig.
+    seen: [u64; 8]
+    /// Full of water.
+    wet: [u64; 8]
+}
+
+pub struct Flood {
+    priv places: Map<bvoxel.Point, u64>
+    priv cells: Vec<Cell>
+    /// Blocks of 8 bricks around the digs. Water goes no farther into caves.
+    priv near: Set<bvoxel.Point>
+    /// Bricks where water waits at the edge of a block that is not near.
+    priv stopped: Map<bvoxel.Point, Vec<bvoxel.Point>>
+    /// Bricks to read, each once.
+    priv asked: Set<bvoxel.Point>
+    /// The ones that wait for a chart of the sea.
+    priv waiting: Map<bclimate.Tile, Vec<bvoxel.Point>>
+    priv box: Option<bvoxel.Box>
+}
+
+/// With all digs of a world so far.
+pub fn Flood.new(t: bplanet.Terrain, l: Living) -> Flood {
+    let f = Flood { places: Map.new(), cells: [], near: Set.new(), stopped: Map.new(), asked: Set.new(), waiting: Map.new(), box: .None }
+    for b in t.bricks() { f.ask(t.planet(), l, b) }
+    f
+}
+
+/// Call it for every change of the rock.
+pub fn Flood.publish(mut f: Flood, t: bplanet.Terrain, l: Living, c: Change) {
+    for b in c.box.cells(8) { if t.has_brick(b) { f.ask(t.planet(), l, b) } }
+}
+
+// Metres from the centre of the planet, for a sample.
+priv fn metres(s: bvoxel.Point) -> [f64; 3] { [0.25 * s.x.to_f64(), 0.25 * s.y.to_f64(), 0.25 * s.z.to_f64()] }
+priv fn length(p: [f64; 3]) -> f64 { (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() }
+priv fn middle(brick: bvoxel.Point) -> [f64; 3] { plus(metres(brick.scale(8)), [1.0, 1.0, 1.0], 0.875) }
+
+// Half the diagonal of a brick in metres, and a little more.
+priv const HALF_M: f64 = 1.6
+
+// A brick that somebody dug.
+priv fn Flood.ask(mut f: Flood, p: bplanet.Planet, l: Living, b: bvoxel.Point) {
+    if length(middle(b)) - HALF_M > p.radius_m + l.sea_m { return }
+    let block = b.div_floor(8)
+    for n in (bvoxel.Box { lo: block, hi: block }).grow(1).cells(1) {
+        if !f.near.insert(n) { continue }
+        for s in f.stopped.remove(n) ?? [] { let _ = f.asked.insert(s) }
+    }
+    let _ = f.asked.insert(b)
+}
+
+// A brick beside open rock.
+priv fn Flood.follow(mut f: Flood, b: bvoxel.Point) {
+    if f.places.contains(b) || f.asked.contains(b) { return }
+    let block = b.div_floor(8)
+    if f.near.contains(block) {
+        let _ = f.asked.insert(b)
+        return
+    }
+    let all = f.stopped.remove(block) ?? []
+    if !all.contains(b) { all.push(b) }
+    f.stopped.insert(block, move all)
+}
+
+// What the rock of a brick says: open and mouth of a Cell, for now with all
+// that is open as seen if somebody dug here.
+priv fn read_cell(t: bplanet.Terrain, g: Geography, b: bvoxel.Point) -> Cell {
+    let out = Cell { open: [0; 8], mouth: [0; 8], seen: [0; 8], wet: [0; 8] }
+    let first = b.scale(8)
+    let p = t.planet()
+    let level = p.radius_m + g.living.sea_m
+    let centre = middle(b)
+    if length(centre) - HALF_M > level { return out }
+    let rock = t.read(bvoxel.Box { lo: first, hi: first.add(bvoxel.Point.new(7, 7, 7)) })
+    let corners: Vec<[f64; 3]> = []
+    for i in 0..8i64 { corners.push(metres(first.add(bvoxel.Point.new(7 * (i & 1), 7 * ((i >> 1) & 1), 7 * (i >> 2))))) }
+    // The first ground is nearly flat in 2 m.
+    let ground = [p.radius_m + h for h in p.heights(corners)]
+    let sea = g.sea.water_at(2, centre) >= bclimate.SHORE
+    let probe = bplanet.Probe.new()
+    for i in 0..512u64 {
+        if rock[i] < 0 { continue }
+        let (x, y, z) = (i % 8, i / 8 % 8, i / 64)
+        let at = metres(first.add(bvoxel.Point.new(x.to_i64(), y.to_i64(), z.to_i64())))
+        let r = length(at)
+        if r >= level { continue }
+        let (a, c, e) = (x.to_f64() / 7.0, y.to_f64() / 7.0, z.to_f64() / 7.0)
+        let near_ = (ground[0] * (1.0 - a) + ground[1] * a) * (1.0 - c) + (ground[2] * (1.0 - a) + ground[3] * a) * c
+        let far = (ground[4] * (1.0 - a) + ground[5] * a) * (1.0 - c) + (ground[6] * (1.0 - a) + ground[7] * a) * c
+        let top = near_ * (1.0 - e) + far * e
+        let bit = 1u64 << (x + 8 * y)
+        if sea && top < level {
+            if r > top { continue }
+            // Air right under the ground of the sea, and no ground over it.
+            if r > top - 0.45 && t.distance_m(mut probe, scaled(at, top / r)) > 0.08 { out.mouth[z] |= bit }
+        }
+        out.open[z] |= bit
+    }
+    if t.has_brick(b) { out.seen = out.open }
+    out
+}
+
+priv const SIDES: [[i64; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+priv const LEFT_BITS: u64 = 0x0101010101010101
+priv const RIGHT_BITS: u64 = 0x8080808080808080
+
+// The bits of a brick that have a neighbour in the brick on one side.
+priv fn across(side: u64, n: [u64; 8]) -> [u64; 8] {
+    let out: [u64; 8] = [0; 8]
+    match side {
+        0 => for z in 0..8u64 { out[z] = (n[z] & LEFT_BITS) << 7 }
+        1 => for z in 0..8u64 { out[z] = (n[z] & RIGHT_BITS) >> 7 }
+        2 => for z in 0..8u64 { out[z] = (n[z] & 0xff) << 56 }
+        3 => for z in 0..8u64 { out[z] = n[z] >> 56 }
+        4 => out[7] = n[0]
+        _ => out[0] = n[7]
+    }
+    out
+}
+
+// Goes on from some bits through all that are free.
+priv fn fill(from: [u64; 8], free: [u64; 8]) -> [u64; 8] {
+    let out = from
+    for z in 0..8u64 { out[z] &= free[z] }
+    loop {
+        let changed = false
+        for z in 0..8u64 {
+            let m = out[z]
+            let next = m | ((m & ~RIGHT_BITS) << 1) | ((m & ~LEFT_BITS) >> 1) | ((m & 0x00ffffffffffffff) << 8) | (m >> 8)
+            if z > 0 { next |= out[z - 1] }
+            if z < 7 { next |= out[z + 1] }
+            next &= free[z]
+            if next != m {
+                out[z] = next
+                changed = true
+            }
+        }
+        if !changed { return out }
+    }
+}
+
+priv fn either(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let out = a
+    for z in 0..8u64 { out[z] |= b[z] }
+    out
+}
+
+priv fn any(a: [u64; 8]) -> bool {
+    for w in a { if w != 0 { return true } }
+    false
+}
+
+// Whether `bits` has one that is free and not taken yet.
+priv fn adds(bits: [u64; 8], free: [u64; 8], taken: [u64; 8]) -> bool {
+    for z in 0..8u64 { if bits[z] & free[z] & ~taken[z] != 0 { return true } }
+    false
+}
+
+/// Nothing is left to do, or only where the sea has no charts yet.
+pub fn Flood.is_settled(f: Flood) -> bool { f.asked.is_empty() }
+
+/// Goes on with about `budget` bricks. Returns a box around the samples that
+/// are full since now, for View.touch.
+pub fn Flood.advance(mut f: Flood, t: bplanet.Terrain, g: Geography, budget: u64) -> Option<bvoxel.Box> needs { std.tasks.Tasks } {
+    for tile in [k for k in f.waiting.keys_view() if g.sea.is_charted(k)] { for b in f.waiting.remove(tile) ?? [] { let _ = f.asked.insert(b) } }
+    if f.asked.is_empty() { return .None }
+    let now: Vec<bvoxel.Point> = []
+    let later: Set<bvoxel.Point> = Set.new()
+    for b in f.asked.items_view() {
+        let tile = bclimate.locate(2, middle(b)).0
+        if !g.sea.is_charted(tile) { f.waiting.push_entry(tile, b) } else if now.len() < budget { now.push(b) } else { let _ = later.insert(b) }
+    }
+    f.asked = move later
+    let found = std.tasks.par_map_dynamic(now, 1, { b => read_cell(t, g, b) })
+    let work: Vec<bvoxel.Point> = []
+    for i in 0..now.len() {
+        if f.places.lookup(now[i]) is .Some(at) {
+            let old = f.cells[at]
+            f.cells[at] = Cell { seen: either(old.seen, found[i].seen), wet: old.wet, ..found[i] }
+        } else {
+            f.places.insert(now[i], f.cells.len())
+            f.cells.push(found[i])
+        }
+        work.push(now[i])
+    }
+    f.spread(move work)
+}
+
+priv fn Flood.spread(mut f: Flood, move work: Vec<bvoxel.Point>) -> Option<bvoxel.Box> {
+    let changed: Option<bvoxel.Box> = .None
+    // A brick waits only once, or long tunnels would fill the memory.
+    let queued: Set<bvoxel.Point> = Set.new()
+    for b in work { let _ = queued.insert(b) }
+    let next = 0u64
+    while next < work.len() {
+        let b = work[next]
+        next += 1
+        let _ = queued.remove(b)
+        let .Some(at) = f.places.lookup(b) else { continue }
+        let c = f.cells[at]
+        let (seen, wet) = (c.seen, c.wet)
+        for side in 0..6u64 {
+            let .Some(n) = f.places.lookup(beside(b, side)) else { continue }
+            seen = either(seen, across(side, f.cells[n].seen))
+            wet = either(wet, across(side, f.cells[n].wet))
+        }
+        seen = fill(seen, c.open)
+        wet = fill(either(wet, c.mouth), seen)
+        if adds(wet, wet, c.wet) {
+            let first = b.scale(8)
+            let box = bvoxel.Box { lo: first, hi: first.add(bvoxel.Point.new(7, 7, 7)) }
+            changed = .Some(if changed is .Some(o) { o.join(box) } else { box })
+        }
+        f.cells[at] = Cell { seen, wet, ..c }
+        for side in 0..6u64 {
+            let to = beside(b, side)
+            // The side of the neighbour that looks here.
+            let (s, w) = (across(side ^ 1, seen), across(side ^ 1, wet))
+            if f.places.lookup(to) is .Some(i) {
+                let n = f.cells[i]
+                if (adds(s, n.open, n.seen) || adds(w, n.seen, n.wet)) && queued.insert(to) { work.push(to) }
+            } else if any(s) { f.follow(to) }
+        }
+    }
+    if changed is .Some(box) { f.box = .Some(if f.box is .Some(o) { o.join(box) } else { box }) }
+    changed
+}
+
+priv fn beside(b: bvoxel.Point, side: u64) -> bvoxel.Point { b.add(bvoxel.Point.new(SIDES[side][0], SIDES[side][1], SIDES[side][2])) }
+
+/// Everything that the charts allow, at once. For pictures and checks.
+pub fn Flood.finish(mut f: Flood, t: bplanet.Terrain, g: Geography) -> Option<bvoxel.Box> needs { std.tasks.Tasks } {
+    let out: Option<bvoxel.Box> = .None
+    loop {
+        if f.advance(t, g, 4096) is .Some(box) { out = .Some(if out is .Some(o) { o.join(box) } else { box }) }
+        if f.is_settled() { return out }
+    }
+}
+
+/// Whether water fills a sample.
+pub fn Flood.is_wet(f: Flood, s: bvoxel.Point) -> bool {
+    let b = s.div_floor(8)
+    let .Some(at) = f.places.lookup(b) else { return false }
+    let (x, y, z) = ((s.x - 8 * b.x).to_u64(), (s.y - 8 * b.y).to_u64(), (s.z - 8 * b.z).to_u64())
+    (f.cells[at].wet[z] >> (x + 8 * y)) & 1 == 1
+}
+
+priv fn has(word: u64, bit: u64) -> bool { (word >> bit) & 1 == 1 }
+
+/// What is known of a sample, in words. For checks.
+pub fn Flood.about(f: Flood, s: bvoxel.Point) -> str {
+    let b = s.div_floor(8)
+    let near = if f.near.contains(b.div_floor(8)) { "near a dig" } else { "near no dig" }
+    let .Some(at) = f.places.lookup(b) else { return "nobody looked here, $near" }
+    let bit = ((s.x - 8 * b.x) + 8 * (s.y - 8 * b.y)).to_u64()
+    let (c, z) = (f.cells[at], (s.z - 8 * b.z).to_u64())
+    "open ${has(c.open[z], bit)}, mouth ${has(c.mouth[z], bit)}, connected with a dig ${has(c.seen[z], bit)}, full ${has(c.wet[z], bit)}, $near"
+}
+
+/// How many samples are full, 64 of them in a cubic metre.
+pub fn Flood.samples(f: Flood) -> u64 {
+    let out = 0u64
+    for c in f.cells { for w in c.wet { out += w.popcount() } }
+    out
+}
+
+/// Whether a point in planet metres is in this water.
+pub fn Flood.holds(f: Flood, g: Geography, p: [f64; 3]) -> bool {
+    if g.above_sea_m(p) >= 0.0 { return false }
+    let low = bvoxel.Point.new((4.0 * p[0]).floor().to_i64(), (4.0 * p[1]).floor().to_i64(), (4.0 * p[2]).floor().to_i64())
+    for i in 0..8i64 { if f.is_wet(low.add(bvoxel.Point.new(i & 1, (i >> 1) & 1, i >> 2))) { return true } }
+    false
+}
+
+/// For each vertex of a cube whether this water stands at it, for
+/// Renderer.put. Empty if there is none near the cube.
+pub fn Flood.shore(f: Flood, g: Geography, n: bvoxel.Node, m: bvoxel.Mesh) -> Vec<bool> {
+    let .Some(box) = f.box else { return [] }
+    let step = 1i64 << n.level.to_i64()
+    if !n.samples().grow(2 * step).touches(box) { return [] }
+    let lo = n.samples().lo
+    let unit = bvoxel.UNIT.to_i64()
+    let level = g.planet.radius_m + g.living.sea_m
+    let out: Vec<bool> = Vec.with_capacity(m.vertices.len())
+    for v in m.vertices {
+        let at: [i64; 3] = [v.at[0].to_i64(), v.at[1].to_i64(), v.at[2].to_i64()]
+        let s = bvoxel.Point.new(at[0] / unit, at[1] / unit, at[2] / unit)
+        let part: [i64; 3] = [at[0] % unit, at[1] % unit, at[2] % unit]
+        let size = 0.25 * step.to_f64() / unit.to_f64()
+        let p = plus(metres(lo), [at[0].to_f64(), at[1].to_f64(), at[2].to_f64()], size)
+        let over = length(p) - level
+        // The line of the water is between two vertices. So the ones that
+        // are a little higher count, too.
+        let high = over > -0.02
+        if over > 0.5 * step.to_f64() + 0.1 {
+            out.push(false)
+            continue
+        }
+        let (from, to) = if high { (-2i64, 2i64) } else { (0i64, 1i64) }
+        let wet = false
+        for z in from..=to { for y in from..=to { for x in from..=to {
+            if wet || (!high && ((x == 1 && part[0] == 0) || (y == 1 && part[1] == 0) || (z == 1 && part[2] == 0))) { continue }
+            wet = f.is_wet(lo.add(s.add(bvoxel.Point.new(x, y, z)).scale(step)))
+        } } }
+        out.push(wet)
+    }
+    out
+}

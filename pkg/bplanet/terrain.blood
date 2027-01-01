@@ -35,6 +35,24 @@ pub fn Terrain.edited(t: Terrain, box: bvoxel.Box) -> bool {
     false
 }
 
+/// Whether an edit changed a sample of a brick.
+pub fn Terrain.has_brick(t: Terrain, brick: bvoxel.Point) -> bool {
+    let at = bvoxel.locate(brick.scale(8))
+    if t.regions.get_view(at.region_id) is .Some(r) { r.brick(at.brick).is_some() } else { false }
+}
+
+/// All bricks that edits changed.
+pub fn Terrain.bricks(t: Terrain) -> Vec<bvoxel.Point> {
+    let out: Vec<bvoxel.Point> = []
+    for id in t.regions.keys_view() {
+        let .Some(r) = t.regions.get_view(id) else { continue }
+        for a in r.addresses() {
+            out.push(id.scale(128).add(bvoxel.Point.new((a % 128).to_i64(), (a / 128 % 128).to_i64(), (a / 16384).to_i64())))
+        }
+    }
+    out
+}
+
 priv fn Terrain.stored(t: Terrain, s: bvoxel.Point) -> Option<u32> {
     if t.regions.is_empty() { return .None }
     let at = bvoxel.locate(s)

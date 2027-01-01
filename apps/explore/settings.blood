@@ -82,7 +82,7 @@ priv fn conflict(s: Settings, p: bvoxel.world.Profile) -> bool {
     s.no_sea
 }
 
-priv fn about(p: bvoxel.world.Profile) -> str {
+pub fn about(p: bvoxel.world.Profile) -> str {
     let .Some(l) = p.living else { return "planet ${p.planet.seed} without sea and climate, as in version 0.1" }
     "planet ${p.planet.seed}, sea at ${l.sea_m} m${if l.warmer_c == 0.0 { "" } else { ", ${l.warmer_c} degrees warmer" }}"
 }

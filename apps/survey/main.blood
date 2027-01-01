@@ -5,11 +5,11 @@ namespace survey
 priv const USAGE: str = """
 usage: survey PICTURE_DIR [SEED]    checks and pictures, and the checks again for another seed
        survey --bench               how long a picture takes on the GPU, without and with a sea
-       survey --look PICTURE_DIR LAT LON HEIGHT TURN TILT    one picture of any place
+       survey --look PICTURE_DIR LAT LON HEIGHT TURN TILT [SAVE]    one picture of any place, with the digs of a saved world
 """
 
 priv fn with_gpu(args: [str]) -> u8 needs { bgpu.Gpu, std.Log, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
-    fails { std.sys.IoError, bgpu.Error, std.Malformed, std.Overflow } {
+    fails { std.sys.IoError, bgpu.Error, std.Malformed, std.Overflow, bvoxel.store.Error, bvoxel.world.Damage } {
     let profile = bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M })
     let planet = profile.planet
     let clock = std.time.Timer.start()
@@ -25,7 +25,8 @@ priv fn with_gpu(args: [str]) -> u8 needs { bgpu.Gpu, std.Log, std.sys.Env, std.
     d.keep_errors()
     let t = bplanet.Terrain.new(planet)
     let v = bvoxel.world.View.new(t, bvoxel.world.Lens { eye: [0.0, 9000000.0, 0.0], height_px: HEIGHT.to_f64(), fov_y: FOV.to_f64() })
-    let s = Studio { terrain: move t, view_: move v, geography: move g, dir: "" }
+    let flood = bvoxel.world.Flood.new(t, g.living())
+    let s = Studio { terrain: move t, view_: move v, geography: move g, flood: move flood, dir: "" }
     if args[0] == "--bench" {
         bench(d, globe, mut s)?
         return 0
@@ -33,7 +34,8 @@ priv fn with_gpu(args: [str]) -> u8 needs { bgpu.Gpu, std.Log, std.sys.Env, std.
     let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT, .Rgba8UnormSrgb, .Some(globe))?
     defer bvoxel.render.Renderer.close(move r)
     if args[0] == "--look" {
-        if args.len() != 7 { return 2 }
+        if args.len() != 7 && args.len() != 8 { return 2 }
+        if args.len() == 8 { load_digs(mut s, args[7])? }
         let n: [f64; 5] = [0.0; 5]
         for i in 0..5u64 { n[i] = std.num.parse_f64(args[i + 2])? }
         s.dir = args[1].clone()
@@ -63,7 +65,16 @@ priv fn with_gpu(args: [str]) -> u8 needs { bgpu.Gpu, std.Log, std.sys.Env, std.
     if report.wrong == 0 { 0 } else { 1 }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bgpu.Error, std.Malformed, std.Overflow } {
+// The rock of a saved world in place of the one that nobody dug.
+priv fn load_digs(mut s: Studio, dir: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bvoxel.store.Error, bvoxel.world.Damage } {
+    let .Some(p) = bvoxel.world.saved_profile(dir)? else { return }
+    let w = bvoxel.world.World.open(dir, p)?
+    defer bvoxel.world.World.close(move w)
+    for id in w.terrain().regions() { if w.terrain().region(id) is .Some(r) { s.terrain.restore(id, r.to_owned()) } }
+    s.flood = bvoxel.world.Flood.new(s.terrain, s.geography.living())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bgpu.Error, std.Malformed, std.Overflow, bvoxel.store.Error, bvoxel.world.Damage } {
     let args = std.os.args()
     if args.is_empty() || (args[0].starts_with("-") && args[0] != "--bench" && args[0] != "--look") {
         std.sys.Stdio.eprintln(USAGE)

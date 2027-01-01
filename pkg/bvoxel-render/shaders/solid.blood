@@ -54,14 +54,17 @@ priv fn terrain_vertex(living: bool) -> bnaga.Module {
     let corner = k.xyz(cube)
     let scale = k.w(cube)
     let world = k.madd3(corner, local, scale)
-    let material = units[3]
+    // A vertex in the water has 256 more, see packed_vertices.
+    let wet = k.both(k.greater(units[3], k.f(255.5)), k.greater(k.f(if living { 1.0 } else { 0.0 }), k.f(0.5)))
+    let material = k.choose(wet, bias(mut k, units[3], -WET.to_f32()), units[3])
     let paint = palette(mut k, material)
     let clip = project(mut k, view_, world)
     let z = k.w(clip)
     let position = k.vec4(world, z)
     let n = k.xyz(normal)
     let grain = k.f(1.0)
-    let facing = k.vec4(n, grain)
+    // See living_color.
+    let facing = k.vec4(n, k.choose(wet, k.f(3.0), grain))
     if !living { return k.finish_vertex(clip, [position, facing, paint]) }
     // The root of the depth, in parts of 64 km. Small depths are exact, and
     // the triangles of a whole planet can be that far under the ground.
@@ -325,7 +328,7 @@ priv fn solid_fragment(side: Side, cut_open: bool, living: bool) -> bnaga.Module
     }
     let raw = k.xyz(facing)
     let normal = unit(mut k, raw)
-    let grain = k.w(facing)
+    let grain = saturate(mut k, k.w(facing))
     let eye = row3(mut k, view_, EYE)
     let delta = k.sub3(world, eye)
     let up = vertical(mut k, view_, world)
@@ -387,19 +390,21 @@ priv fn living_color(mut k: bcompute.Kernel, view_: bcompute.Read4, s: Sheets, w
     let (wet, coarse) = on_faces(mut k, s, k.choose3(before, c.up, up))
     let reach = sea_reach(mut k, view_, s, k.choose3(before, c.up, up), coarse)
     let grown = covered(mut k, view_, Place { up, height, steep, rough, bare, soil, first, wet, reach })
-    // Only boxes have no grain, and they keep their own color.
-    let grain = k.w(facing)
+    // Only boxes have no grain, and they keep their own color. Where the sea
+    // came through a dig, rock has 3 and a box -2.
+    let grain = saturate(mut k, k.w(facing))
+    let flooded = k.greater(k.abs(k.w(facing)), k.f(1.5))
     let natural = k.greater(grain, k.f(0.5))
     let base = k.choose3(natural, grown, bare)
     let brightness = lerp(mut k, k.f(1.0), noise, grain)
     let albedo = k.scale3(base, brightness)
     let lit = outside(mut k, view_, Surface { delta, normal, up, albedo, gloss: k.w(paint) })
 
-    // A hole in dry land stays dry, however deep it is. Its column of rock
-    // starts over the sea.
+    // A hole in dry land stays dry, however deep it is, if the sea has no way
+    // into it. Its column of rock starts over the sea.
     let dry_land = k.both(k.greater(k.add(k.w(ground), under), zero), k.greater(under, slack))
     let hole = k.both(dry_land, low)
-    let open = k.choose(before, k.choose(hole, zero, reach), zero)
+    let open = k.choose(before, k.choose(flooded, k.f(1.0), k.choose(hole, zero, reach)), zero)
     let deep = larger(mut k, gain(mut k, height, -1.0), zero)
     let straight = k.div(deep, incline)
     let path = k.choose(low, smaller(mut k, larger(mut k, inside_, deep), straight), larger(mut k, inside_, zero))

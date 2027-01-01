@@ -51,6 +51,13 @@ async function play(tour, place) {
       new Uint32Array(host.program.memory.buffer, at >>> 0, meshes.length).set(meshes)
       meshes = undefined
     },
+    explore_page_save: (at, length) => {
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(new Blob([new Uint8Array(host.program.memory.buffer, at >>> 0, length >>> 0).slice()], { type: 'image/png' }))
+      a.download = `bvoxel-${new Date().toLocaleString('sv').replace(' ', '_').replaceAll(':', '-')}.png`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000)
+    },
     explore_page_order: () => {},
     explore_page_answer: () => {},
   }

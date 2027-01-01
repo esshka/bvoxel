@@ -119,6 +119,9 @@ pub fn Geography.wants(mut g: Geography, eye: [f64; 3], budget: u64) -> Vec<Task
     [Task.Tile(t) for t in lacks[0..std.num.min(budget, lacks.len())]]
 }
 
+/// Whether everything around an eye is charted and was returned.
+pub fn Geography.is_ready(g: Geography, eye: [f64; 3]) -> bool { g.work is .None && g.wanted(eye) is .None }
+
 /// The heights of what wants returned, in the same order.
 pub fn Geography.learn(mut g: Geography, tasks: [Task], move heights: Vec<Vec<f32>>) requires heights.len() == tasks.len() {
     let i = 0u64

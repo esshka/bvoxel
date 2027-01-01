@@ -11,6 +11,8 @@ pub shareable extern service Page {
     /// Has the workers build meshes, and gives the length of the answer. 0 if they cannot.
     @target(os: "wasm") fn build(pieces: [i64]) -> u32 = "explore_page_build"
     @target(os: "wasm") fn take(mut answer: [u32]) = "explore_page_take"
+    /// Gives the person a picture as a file.
+    @target(os: "wasm") fn save(png: [u8]) = "explore_page_save"
     // In a worker: its part of the pieces, and its part of the answer.
     @target(os: "wasm") fn order(mut pieces: [i64]) = "explore_page_order"
     @target(os: "wasm") fn answer(words: [u32]) = "explore_page_answer"
@@ -40,7 +42,7 @@ pub fn run_in_page(tour: bool, place: u32) -> u8 needs { std.sys.Fs, std.tasks.T
     let s = Settings { dir: DIRECTORY.clone(), tour: if tour { .Some("") } else { .None } }
     let places = route()
     if place > 0 && place.to_u64() <= places.len() { s.place = .Some(places[place.to_u64() - 1].name.clone()) }
-    provide { std.sys.Env.Empty, PageClock, PageOutput, Workers } {
+    provide { std.sys.Env.Empty, PageClock, PageOutput, Workers, Download } {
         try {
             run(s)?
             0

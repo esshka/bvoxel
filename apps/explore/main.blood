@@ -15,6 +15,7 @@ Mouse              look       Shift        four times faster
 Left button        dig        1 to 5       size of the hole
 F                  pour water with a crate where you look
 G                  go to the next place of the route
+P or F12           take a photo, without the circle in the middle
 Wheel              speed      Escape       free the mouse, then quit
 The higher you are, the faster you fly. Every hole is saved, water is not.
 """
@@ -29,7 +30,7 @@ priv fn start_pilot(planet: bplanet.Planet, at: [f64; 3]) -> Pilot {
     p
 }
 
-priv fn pilot_at(s: bvoxel.world.Stand) -> Pilot {
+pub fn pilot_at(s: bvoxel.world.Stand) -> Pilot {
     let up = unit(s.eye)
     let p = new_pilot(s.eye, add(s.forward, s.up, 0.001))
     p.pitch = std.f64.clamp(std.f64.asin(std.f64.clamp(dot(s.forward, up), -1.0, 1.0)), -1.55, 1.55)
@@ -61,6 +62,10 @@ priv fn lens_of(p: Pilot, height: u32) -> bvoxel.world.Lens {
 priv const STAY: u32 = 60
 /// Parts of the charts of the sea that are made in a frame.
 priv const CHARTS: u64 = 12
+/// Bricks in a frame that the sea can look for its way through.
+priv const SEEPING: u64 = 48
+/// How long the picture is white after a photo.
+priv const FLASH_S: f64 = 0.18
 
 /// What a frame costs the CPU, in microseconds.
 priv struct Timing { frames: Vec<u64> = [], view: Vec<u64> = [], sea: Vec<u64> = [], draw: Vec<u64> = [], late: u64 = 0 }
@@ -76,11 +81,10 @@ priv fn report(t: Timing, cubes: u32) -> str {
     "${t.frames.len()} frames, CPU p50 ${part(t.frames, 50)} p99 ${part(t.frames, 99)} max ${part(t.frames, 100)} ms, of it view p50 ${part(t.view, 50)} p99 ${part(t.view, 99)}, sea p50 ${part(t.sea, 50)} p99 ${part(t.sea, 99)}, draw p50 ${part(t.draw, 50)} p99 ${part(t.draw, 99)} ms, ${t.late} frames later than 20 ms, $cubes cubes in the last picture\n"
 }
 
-priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Meshes, bgpu.Gpu, bgpu_window.System, std.Log }
+priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Meshes, Album, bgpu.Gpu, bgpu_window.System, std.Log }
     fails { Refused, bgpu_window.Error, bgpu.Error, std.sys.IoError, bvoxel.world.Damage, bvoxel.store.Error, mpm.Invalid, bbox3d.WorldError } {
     let profile = choose_world(s)?
-    let planet = profile.planet
-    let places = if profile == wanted(Settings { dir: "" }) { route() } else { [] }
+    let places = places_of(profile)
     if s.place is .Some(name) && !(places.any { p => p.name == name }) {
         fail Refused { message: "No such place here. The usual planet has: ${std.text.join([p.name.clone() for p in route()], ", ")}" }
     }
@@ -91,8 +95,12 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         bvoxel.world.Damage.Edit { revision } => fail Refused { message: damaged(s.dir, "dig $revision cannot be read") }
         e => fail e
     }
-    defer bvoxel.world.World.close(move world)
-    std.sys.Stdio.write_out("$HELP\n${s.dir}: ${about(profile)}, ${world.revision()} holes\n")?
+    let holes = world.revision()
+    // The world waits here for the game, or to be closed if there is no window.
+    let opened = Vec.new_linear<bvoxel.world.World>()
+    opened.push_linear(move world)
+    defer Vec.drain_with(move opened, { move w => bvoxel.world.World.close(move w) })
+    std.sys.Stdio.write_out("$HELP\n${s.dir}: ${about(profile)}, $holes holes\n")?
     let window = bgpu_window.Window.open(title: "bvoxel", width: 1600, height: 900)?
     defer window.close()
     let instance = bgpu.Instance.from_env(window.handle().display)
@@ -114,46 +122,17 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     let format = if std.os.target() is .Wasm { config.format.add_srgb_suffix() } else { bgpu_types.TextureFormat.Bgra8UnormSrgb }
     if std.os.target() is .Wasm { config.view_formats = [format] } else { config.format = format }
     surface.configure(d, config)
-    let clock = std.time.Timer.start()
-    let geography: Option<bvoxel.world.Geography> = .None
-    let globe: Option<bvoxel.render.Globe> = .None
-    let begin = BEGIN
-    if profile.living is .Some(l) {
-        let g = bvoxel.world.Geography.new(planet, l) { tasks => Meshes.measure(planet, tasks) }
-        globe = .Some(bvoxel.render.Globe { radius_m: planet.radius_m, sea_m: l.sea_m, warmer_c: l.warmer_c, faces: g.faces() })
-        let dry = g.dry_place(BEGIN)
-        begin = dry.at
-        if dry.moved_m > 0.0 {
-            std.sys.Stdio.write_out("The usual start is ${if g.ground_m(BEGIN) < 0.0 { "${(-g.ground_m(BEGIN)).round().to_i64()} m under the sea" } else { "on ice, on a high mountain or too near the sea" }}, so you start at the next good land, ${(dry.moved_m / 1000.0).round().to_i64()} km away.\n")?
-        }
-        geography = .Some(move g)
-        std.sys.Stdio.write_out("sea and climate in ${clock.elapsed_ms()} ms\n")?
-    }
-    let shape: Option<view bvoxel.render.Globe> = if globe is .Some(g) { .Some(g) } else { .None }
-    let r = bvoxel.render.Renderer.open(d, width, height, format, shape)?
-    defer bvoxel.render.Renderer.close(move r)
-
-    let pilot = start_pilot(planet, begin)
-    let next_place = 0u64
-    if s.place is .Some(name) {
-        for i in 0..places.len() { if places[i].name == name { next_place = i } }
-        if geography is .Some(g) { pilot = pilot_at(g.stand(places[next_place].spot)) }
-        next_place += 1
-    }
-    let basin = Basin.open(d, mode, world, pilot.eye)?
-    defer Basin.close(move basin)
-    let sun = bvoxel.Frame.at(pilot.eye).direction(SUN)
+    let owned = opened.pop_linear() catch { NotFound {} => fail Refused { message: "The world is gone." } }
+    let game = Game.open(d, mode, move owned, (width, height), format, s.place)?
+    defer Game.close(move game)
+    for line in game.take_news() { std.sys.Stdio.write_out("$line\n")? }
     let controls = new_controls()
-    let view_ = bvoxel.world.View.new(world.terrain(), lens_of(pilot, height))
     let timing = Timing {}
     // The same for the frames with water.
     let wet = Timing {}
-    let loading = true
+    let flash = 0.0f64
     let cubes = 0u32
-    let budget = 96u64
-    let cooldown = 0.0f64
     let frame_number = 0u32
-    let time_s = 0.0f64
     // For --rounds: milliseconds until a place has all its detail.
     let arrivals: Vec<u64> = []
     let arrived = std.time.Timer.start()
@@ -162,12 +141,12 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     while window.is_open() && !controls.quit {
         while window.next_event() is .Some(e) { react(mut controls, e) }
         if s.tour.is_some() {
-            script(mut controls, if loading { 0u32 } else { frame_number })
+            script(mut controls, if game.loading { 0u32 } else { frame_number })
             if frame_number > TOUR_FRAMES { break }
         } else if s.rounds > 0 {
             release_all(mut controls)
             hold(mut controls, AHEAD)
-            if !loading { stayed += 1 }
+            if !game.loading { stayed += 1 }
             if stayed == STAY {
                 stayed = 0
                 if arrivals.len() == s.rounds * places.len() { break }
@@ -187,70 +166,24 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
             config.width = w
             config.height = h
             surface.configure(d, config)
-            r.resize(w, h)
+            game.renderer.resize(w, h)
         }
         let real = before.elapsed_ns().to_f64() * 1.0e-9
         before = std.time.Timer.start()
         // A hitch must not throw the eye far away.
         let dt = if s.tour.is_some() { 1.0f64 / 60.0 } else { std.f64.min(real, 0.05) }
-        if !loading {
+        if !game.loading {
             frame_number += 1
-            if frame_number > 1 && real > 0.020 { if basin.is_wet() { wet.late += 1 } else { timing.late += 1 } }
+            if frame_number > 1 && real > 0.020 { if game.basin.is_wet() { wet.late += 1 } else { timing.late += 1 } }
         }
-        clock = std.time.Timer.start()
-        time_s += dt
-        pilot.gear = controls.gear
-        fly(mut pilot, world.terrain(), take_stick(mut controls), dt)
-        cooldown -= dt
-        if controls.digging && cooldown <= 0.0 && !loading {
-            if aim(mut pilot, world.terrain(), REACH_M) is .Some(at) {
-                let change = world.dig(hole(at, controls.radius_m))?
-                basin.publish(world, change)?
-                view_.invalidate(world.terrain(), change)
-                cooldown = DIG_EVERY_S
-            }
-        }
-        if controls.pour && !loading {
-            if aim(mut pilot, world.terrain(), REACH_M) is .Some(at) {
-                let in_sea = if geography is .Some(g) { g.in_sea(add(at, view_up(pilot), 0.5)) } else { false }
-                let _ = basin.pour(world, at, pilot.eye, in_sea)?
-            }
-        }
-        controls.pour = false
-        if controls.travel && !places.is_empty() {
-            if geography is .Some(g) {
-                let gear = pilot.gear
-                pilot = pilot_at(g.stand(places[next_place % places.len()].spot))
-                pilot.gear = gear
-                std.sys.Stdio.write_out("${places[next_place % places.len()].name}: ${places[next_place % places.len()].about}\n")?
-                next_place += 1
-                sun = bvoxel.Frame.at(pilot.eye).direction(SUN)
-                loading = true
-                arrived = std.time.Timer.start()
-            }
-        }
-        controls.travel = false
-        basin.live(dt)?
-        let props = basin.props()?
-        let shown_props: Option<view bvoxel.render.Props> = if props is .Some(p) { .Some(p) } else { .None }
-        let begun = clock.elapsed_ns()
-        let progress = view_.update_by(world.terrain(), lens_of(pilot, h), if loading { LOADING } else { budget }) { pieces => Meshes.build(world.terrain(), pieces) }
-        let viewed = clock.elapsed_ns() - begun
-        if !loading { budget = next_budget(budget, viewed) }
-        let height = height_m(pilot, planet)
-        let in_sea = false
-        if move geography is .Some(g) {
-            let charts = if loading { 4 * CHARTS } else { CHARTS }
-            let tasks = g.wants(pilot.eye, charts)
-            if !tasks.is_empty() { g.learn(tasks, Meshes.measure(planet, tasks)) } else if g.advance(charts) is .Some(w) { r.put_window(w.window, w.pixels) }
-            height = g.height_m(pilot.eye)
-            in_sea = g.in_sea(pilot.eye)
-            pilot.sea_m = if g.is_sea(pilot.eye) { .Some(g.above_sea_m(pilot.eye)) } else { .None }
-            geography = .Some(move g)
-        } else { geography = .None }
-        let charted = clock.elapsed_ns() - begun - viewed
-        let scene = scene_at(height, controls.aiming, sun, time_s, in_sea)
-        for n in view_.take_changes() { if view_.mesh(n) is .Some(m) { r.put(n, m)? } else { r.drop(n) } }
+        let clock = std.time.Timer.start()
+        if controls.travel { arrived = std.time.Timer.start() }
+        let step = game.step(mut controls, dt, h)?
+        for line in game.take_news() { std.sys.Stdio.write_out("$line\n")? }
+        let shown_props: Option<view bvoxel.render.Props> = if game.props is .Some(p) { .Some(p) } else { .None }
+        let scene = game.scene(controls.aiming)
+        scene.flash = (0.8 * flash / FLASH_S).to_f32()
+        flash = std.f64.max(flash - dt, 0.0)
         let prepared = clock.elapsed_ns()
         let image = try { surface.get_current_texture(d)? } catch { e => {
             if e is .Lost | .Validation { fail bgpu.Error { kind: .DeviceLost, message: "presentation failed: $e" } }
@@ -261,50 +194,59 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         // Waiting for the screen is not work.
         clock = std.time.Timer.start()
         let target = d.create_view(image.texture(), .{ format: .Some(format) })
-        let shown = try r.show(target, camera_of(pilot), scene, shown_props)
+        let shown = try game.renderer.show(target, game.camera(), scene, shown_props)
         d.drop(target)
         image.present(surface, d)
         cubes = shown?
         let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
         let errors = d.take_errors()
         if !errors.is_empty() { fail errors[0].clone() }
-        if !loading {
+        if !game.loading {
             let drawn = clock.elapsed_ns()
             let whole = (prepared + drawn) / 1000
-            if props.is_some() {
+            if shown_props.is_some() {
                 wet.frames.push(whole)
-                wet.view.push(viewed / 1000)
-                wet.sea.push(charted / 1000)
+                wet.view.push(step.view_ns / 1000)
+                wet.sea.push(step.sea_ns / 1000)
                 wet.draw.push(drawn / 1000)
             } else {
                 timing.frames.push(whole)
-                timing.view.push(viewed / 1000)
-                timing.sea.push(charted / 1000)
+                timing.view.push(step.view_ns / 1000)
+                timing.sea.push(step.sea_ns / 1000)
                 timing.draw.push(drawn / 1000)
             }
         }
-        if progress.waiting == 0 {
-            if loading && s.rounds > 0 { arrivals.push(arrived.elapsed_ns() / 1000) }
-            loading = false
+        if game.shown(step) && s.rounds > 0 { arrivals.push(arrived.elapsed_ns() / 1000) }
+        if controls.photo && !game.loading {
+            let pixels = game.renderer.draw(game.camera(), bvoxel.render.Scene { crosshair: false, flash: 0.0, ..scene }, shown_props)?
+            let text = caption(profile, game.spot())
+            // A full disk must not end the flight.
+            let said = try { "photo in ${Album.keep(album_of(s.dir), bvoxel.render.png(config.width, config.height, pixels, text))?}\n$text\n" }
+                catch { std.sys.IoError { .. } => "The photo could not be saved in ${album_of(s.dir)}\n" }
+            std.sys.Stdio.write_out(said)?
+            flash = FLASH_S
+            before = std.time.Timer.start()
         }
+        // While a place loads, the photo waits.
+        if !game.loading { controls.photo = false }
         if s.tour is .Some(dir) {
-            if !loading && !dir.is_empty() && is_picture(frame_number) {
-                let pixels = r.draw(camera_of(pilot), bvoxel.render.Scene { crosshair: true, ..scene }, shown_props)?
+            if !game.loading && !dir.is_empty() && is_picture(frame_number) {
+                let pixels = game.renderer.draw(game.camera(), bvoxel.render.Scene { crosshair: true, ..scene }, shown_props)?
                 std.sys.Fs.write(std.path.join(dir, "tour-$frame_number.png"), bvoxel.render.png(config.width, config.height, pixels))?
                 before = std.time.Timer.start()
             }
         }
     }
-    world.checkpoint()?
+    game.world.checkpoint()?
     std.sys.Stdio.write_out("dry ${report(timing, cubes)}wet ${report(wet, cubes)}")?
-    if s.tour.is_some() { std.sys.Stdio.write_out("${basin.text()?}\n")? }
+    if s.tour.is_some() { std.sys.Stdio.write_out("${game.basin.text()?}\n")? }
     if !arrivals.is_empty() {
         let n = places.len()
         for k in 0..arrivals.len() / n {
             let round = arrivals[k * n..(k + 1) * n]
             std.sys.Stdio.write_out("round ${k + 1}: all detail of a place after p50 ${part(round, 50)} max ${part(round, 100)} ms\n")?
         }
-        if geography is .Some(g) { std.sys.Stdio.write_out("${view_.cubes()} cubes and ${g.tiles()} tiles of the sea in memory\n")? }
+        if game.land is .Some(l) { std.sys.Stdio.write_out("${game.view_.cubes()} cubes and ${l.geography.tiles()} tiles of the sea in memory\n")? }
     }
 }
 
@@ -314,7 +256,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    provide { std.Unsafe, std.tasks.PoolTasks } { provide { Threads, bgpu.Gpu, bgpu_window.System, std.Log.Null } {
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { Threads, Folder, bgpu.Gpu, bgpu_window.System, std.Log.Null } {
         run(s) catch {
             Refused { message } => {
                 std.sys.Stdio.eprintln(message)

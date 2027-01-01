@@ -4,6 +4,8 @@ namespace bvoxel.render
 // 16 bytes per vertex: position in 1/1024 cells and material, then normal and
 // depth under the first ground.
 priv const VERTEX_BYTES: u64 = 16
+// Added to the material of a vertex in the water.
+priv const WET: u16 = 256
 priv const VERTICES: u64 = 8388608
 priv const INDICES: u64 = 33554432
 /// The most cubes in one picture.
@@ -88,8 +90,11 @@ priv fn snorm(x: f32) -> u16 {
     (if i < 0 { i + 65536 } else { i }).to_u16()
 }
 
-// With a radius also how far each vertex is under the first ground.
-priv fn packed_vertices(n: bvoxel.Node, m: bvoxel.Mesh, radius_m: Option<f64>) -> Vec<u16> {
+// With a radius also how far each vertex is under the first ground, and
+// whether the sea came to it through what somebody dug.
+priv fn packed_vertices(n: bvoxel.Node, m: bvoxel.Mesh, radius_m: Option<f64>, wet: [bool]) -> Vec<u16> {
+    assert wet.is_empty() || (radius_m.is_some() && wet.len() == m.vertices.len())
+    let i = 0u64
     let out: Vec<u16> = Vec.with_capacity(8 * m.vertices.len())
     let lo = n.samples().lo
     let (x, y, z) = (0.25 * lo.x.to_f64(), 0.25 * lo.y.to_f64(), 0.25 * lo.z.to_f64())
@@ -100,13 +105,15 @@ priv fn packed_vertices(n: bvoxel.Node, m: bvoxel.Mesh, radius_m: Option<f64>) -
             let (px, py, pz) = (x + unit * v.at[0].to_f64(), y + unit * v.at[1].to_f64(), z + unit * v.at[2].to_f64())
             under = packed_depth(radius + v.ground_m.to_f64() - (px * px + py * py + pz * pz).sqrt())
         }
-        for x in [v.at[0].to_u16(), v.at[1].to_u16(), v.at[2].to_u16(), v.material, snorm(v.normal[0]), snorm(v.normal[1]), snorm(v.normal[2]), under] { out.push(x) }
+        let material = if !wet.is_empty() && wet[i] { v.material + WET } else { v.material }
+        i += 1
+        for x in [v.at[0].to_u16(), v.at[1].to_u16(), v.at[2].to_u16(), material, snorm(v.normal[0]), snorm(v.normal[1]), snorm(v.normal[2]), under] { out.push(x) }
     }
     out
 }
 
 // A write lands after all earlier submissions, so a freed room can be used again at once.
-priv fn put_cube(mut c: Cubes, d: bgpu.Device, n: bvoxel.Node, m: bvoxel.Mesh, radius_m: Option<f64>) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+priv fn put_cube(mut c: Cubes, d: bgpu.Device, n: bvoxel.Node, m: bvoxel.Mesh, radius_m: Option<f64>, wet: [bool]) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
     drop_cube(mut c, n)
     if m.indices.is_empty() { return }
     assert m.vertices.len() < 65536
@@ -117,7 +124,7 @@ priv fn put_cube(mut c: Cubes, d: bgpu.Device, n: bvoxel.Node, m: bvoxel.Mesh, r
     let .Some(index) = take_room(mut c.index_rooms, m.indices.len()) else {
         fail bgpu.Error { kind: .OutOfMemory, message: "no room for more terrain indices" }
     }
-    d.write_buffer(c.vertices, vertex * VERTEX_BYTES, bgpu.bytes_of(packed_vertices(n, m, radius_m)))
+    d.write_buffer(c.vertices, vertex * VERTEX_BYTES, bgpu.bytes_of(packed_vertices(n, m, radius_m, wet)))
     let short: Vec<u16> = Vec.with_capacity(m.indices.len() + 1)
     for i in m.indices { short.push(i.to_u16()) }
     // Copies come in multiples of four bytes.

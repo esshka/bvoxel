@@ -59,6 +59,12 @@ pub fn View.invalidate(mut v: View, t: bplanet.Terrain, c: Change) {
     for n in v.tree.edited(c.box, { n => t.judge_near(mut probe, n) }) { let _ = v.shells.remove(n) }
 }
 
+/// Gives the cubes in a box once more with take_changes, for a picture that
+/// shows more than their rock.
+pub fn View.touch(mut v: View, box: bvoxel.Box) {
+    for n in v.shells.keys_view() { if n.samples().touches(box) { let _ = v.changed.insert(n) } }
+}
+
 /// Follow the camera and build about `budget` meshes at most, the most visible
 /// first. The surface is complete and closed after every call. Far detail can
 /// come some frames later.

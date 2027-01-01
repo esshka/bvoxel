@@ -221,9 +221,11 @@ pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { bgpu.Gp
     close_canvas(move old, r.device)
 }
 
-/// Add a cube, or replace its mesh.
-pub fn Renderer.put(mut r: Renderer, n: bvoxel.Node, m: bvoxel.Mesh) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
-    put_cube(mut r.cubes, r.device, n, m, if r.ball is .Some(b) { .Some(b.radius_m) } else { .None })?
+/// Add a cube, or replace its mesh. `wet` tells for each vertex whether the
+/// sea is there also where the land was dry, see bvoxel.world.Flood.shore. It
+/// can be empty, and must be without a globe.
+pub fn Renderer.put(mut r: Renderer, n: bvoxel.Node, m: bvoxel.Mesh, wet: [bool] = []) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    put_cube(mut r.cubes, r.device, n, m, if r.ball is .Some(b) { .Some(b.radius_m) } else { .None }, wet)?
 }
 
 pub fn Renderer.drop(mut r: Renderer, n: bvoxel.Node) { drop_cube(mut r.cubes, n) }

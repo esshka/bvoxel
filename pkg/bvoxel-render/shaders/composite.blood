@@ -193,6 +193,7 @@ priv fn composite_fragment() -> bnaga.Module {
     let mapped = tone_mapped(mut k, color)
     let aimed = crosshair(mut k, s.view_, u, v, mapped)
     let one = k.f(1.0)
-    let output = k.vec4(aimed, one)
+    let shown = mix(mut k, aimed, k.splat3(one), setting(mut k, s.view_, GRID_AXES, 3))
+    let output = k.vec4(shown, one)
     k.finish_fragment(output)
 }

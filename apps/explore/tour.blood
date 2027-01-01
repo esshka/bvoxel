@@ -7,7 +7,7 @@ priv const TOUR_FRAMES: u32 = 1200
 /// The start, the flight, two heights in space, the return, the water, the digs, the end.
 priv fn is_picture(frame: u32) -> bool { frame is 1 | 230 | 330 | 470 | 719 | 785 | 895 | 950 | 1020 | 1200 }
 
-priv fn hold(mut c: Controls, a: u32) { let _ = c.held.insert(a) }
+pub fn hold(mut c: Controls, a: u32) { let _ = c.held.insert(a) }
 
 priv fn script(mut c: Controls, frame: u32) {
     release_all(mut c)

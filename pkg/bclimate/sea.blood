@@ -274,6 +274,10 @@ priv fn Sea.parent_sources(s: Sea, all: [Tile], mut water: [u8], mut queue: Vec<
     }
 }
 
+/// Whether the places of a tile are known. Of one at the finest scale that
+/// is the last word.
+pub fn Sea.is_charted(s: Sea, t: Tile) -> bool { s.charts.contains(t) }
+
 /// What is known of a place at a scale, or else at the ones above.
 pub fn Sea.water_at(s: Sea, scale: u32, p: [f64; 3]) -> u8 {
     for k in 0..=scale {
