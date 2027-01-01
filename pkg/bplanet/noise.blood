@@ -15,22 +15,42 @@ namespace bplanet
 
 @inline priv fn ease(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
 
-/// Value noise in -1..1 with unit lattice spacing.
-priv fn noise(salt: u64, x: f64, y: f64, z: f64) -> f64 {
+/// The random values at the corners of one lattice cell. Near points mostly
+/// share the cell, and the corners are most of the work.
+@derive(Copy) priv struct Corners {
+    ix: i64 = std.i64.MIN
+    iy: i64 = 0
+    iz: i64 = 0
+    values: [f64; 8] = [0.0; 8]
+}
+
+priv fn load_corners(mut c: Corners, salt: u64, ix: i64, iy: i64, iz: i64) {
+    c = Corners { ix, iy, iz }
+    for k in 0..2i64 {
+        let plane = mix(salt, (iz + k).cast_unsigned())
+        for j in 0..2i64 {
+            let row = mix(plane, (iy + j).cast_unsigned())
+            let at = (2 * j + 4 * k).to_u64()
+            c.values[at] = corner(row, ix)
+            c.values[at + 1] = corner(row, ix + 1)
+        }
+    }
+}
+
+/// Value noise in -1..1 with unit lattice spacing. Keep one Corners for each
+/// salt. The result never depends on what was in it.
+@inline priv fn noise(mut c: Corners, salt: u64, x: f64, y: f64, z: f64) -> f64 {
     let (fx, fy, fz) = (x.floor(), y.floor(), z.floor())
     let (ix, iy, iz) = (fx.to_i64(), fy.to_i64(), fz.to_i64())
+    if ix != c.ix || iy != c.iy || iz != c.iz { load_corners(mut c, salt, ix, iy, iz) }
     let (u, v, w) = (ease(x - fx), ease(y - fy), ease(z - fz))
-    let low = mix(salt, iz.cast_unsigned())
-    let high = mix(salt, (iz + 1).cast_unsigned())
-    let rows: [u64; 4] = [mix(low, iy.cast_unsigned()), mix(low, (iy + 1).cast_unsigned()),
-                          mix(high, iy.cast_unsigned()), mix(high, (iy + 1).cast_unsigned())]
-    let s: [f64; 4] = [0.0; 4]
-    for i in 0..4u64 {
-        let a = corner(rows[i], ix)
-        s[i] = a + u * (corner(rows[i], ix + 1) - a)
-    }
-    let p = s[0] + v * (s[1] - s[0])
-    let q = s[2] + v * (s[3] - s[2])
+    let n = c.values
+    let s0 = n[0] + u * (n[1] - n[0])
+    let s1 = n[2] + u * (n[3] - n[2])
+    let s2 = n[4] + u * (n[5] - n[4])
+    let s3 = n[6] + u * (n[7] - n[6])
+    let p = s0 + v * (s1 - s0)
+    let q = s2 + v * (s3 - s2)
     p + w * (q - p)
 }
 

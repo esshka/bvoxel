@@ -28,6 +28,19 @@ test "bounds hold for every sample of cubes at all depths and levels" {
     }
 }
 
+test "a grid has the same samples as single points" {
+    let p = Planet { seed: 20270101 }
+    for i in 0..60u64 {
+        let stride = 1i64 << (i % 20).to_i64()
+        let lo = bvoxel.Point.new(25480000 + pick(1, i, 3000), pick(2, i, 400000), pick(3, i, 400000))
+        let grid = p.samples(lo, stride, 11)
+        for k in 0..1331i64 {
+            let s = lo.add(bvoxel.Point.new(k % 11, k / 11 % 11, k / 121).scale(stride))
+            assert grid[k.to_u64()] == p.sample(s)
+        }
+    }
+}
+
 test "the generator is pinned to its version" {
     let p = Planet { seed: 20270101 }
     let sum = 0u64

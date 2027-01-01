@@ -8,5 +8,5 @@ Package {
         Dep { name: "bvoxel_physics", caps: [.Scheduler] }
         Dep { name: "bvoxel_world", caps: [.Scheduler] }
     ]
-    caps: [.Stdio, .Scheduler, .Clock]
+    caps: [.Env, .Stdio, .Scheduler, .Clock]
 }

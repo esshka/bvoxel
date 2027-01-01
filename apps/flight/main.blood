@@ -43,7 +43,8 @@ priv fn look(f: bvoxel.physics.Frame, path: u32, i: u32) -> bvoxel.world.Lens {
     bvoxel.world.Lens { eye: f.to_planet(at[0], at[1], at[2]), height_px: 1080.0, fov_y: 0.9 }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+/// Arguments: numbers of paths, 0 to 3. None means all.
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
         let planet = bplanet.Planet { seed: 20270101 }
         let t = bplanet.Terrain.new(planet)
@@ -52,6 +53,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
         let up = (planet.radius_m + planet.height_m(x, y, z)) / r
         let f = bvoxel.physics.Frame.at([x * up, y * up, z * up])
         let names = ["stand", "walk 5 m/s", "fly 300 m/s", "fall from orbit"]
-        for path in 0..4u32 { fly(t, f, path, names[path.to_u64()])? }
+        let only = std.os.args()
+        for path in 0..4u32 { if only.is_empty() || only.contains("$path") { fly(t, f, path, names[path.to_u64()])? } }
     }
 }
