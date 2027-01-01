@@ -61,7 +61,7 @@ The [live page](design.md#in-a-browser) in headless Chrome 159 on a Ryzen 9 9950
 | Longest stop, when water is poured | 1.2 s | 0.7 s | 0.07 s | 0.05 s |
 | Drops in the water at the end | 49,123 | 49,123 | 49,123 | 49,123 |
 
-The five pictures of the native tour without water are the same files as before, in every run. The five with water can differ by some bytes between two runs of one program. The whole surface around the start was there 2.1 s after the click, with 12 workers and the module from a local server. The first meshes came after 1.6 s, when the GPU was ready. Before it was 3.2 s. To pour water still makes the contact field in one thread, so the picture stops for most of a second, and a dig under water for about 40 ms. Firefox, Safari and other GPUs have not been tested.
+The five pictures of the native tour without water are the same files as before, in every run. With bcompute 0.2.1, which rounds float operations on Vulkan differently, at most 2,039 of the 1,440,000 pixels of each differ, by one step of 255. The five with water can differ by some bytes between two runs of one program. The whole surface around the start was there 2.1 s after the click, with 12 workers and the module from a local server. The first meshes came after 1.6 s, when the GPU was ready. Before it was 3.2 s. To pour water still makes the contact field in one thread, so the picture stops for most of a second, and a dig under water for about 40 ms. Firefox, Safari and other GPUs have not been tested.
 
 ## The mine
 

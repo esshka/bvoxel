@@ -44,7 +44,7 @@ Tests cut the power at every step of an append, a checkpoint and the first open.
 
 ## Bodies and water
 
-[Site](../pkg/bvoxel-physics/site.blood) copies the L0 samples around one fluid domain. Colliders and water read that copy, so they cannot disagree about the rock. Colliders are triangle meshes of 8 m. The water reads a signed distance field in which every brick owns a fixed slot, so a dig rewrites samples while the solver runs. The [live fields](https://github.com/esshka/bcompute/blob/v0.2.0/docs/integration.md#layout-and-invariants) of bcompute are made for this.
+[Site](../pkg/bvoxel-physics/site.blood) copies the L0 samples around one fluid domain. Colliders and water read that copy, so they cannot disagree about the rock. Colliders are triangle meshes of 8 m. The water reads a signed distance field in which every brick owns a fixed slot, so a dig rewrites samples while the solver runs. The [live fields](https://github.com/esshka/bcompute/blob/v0.2.1/docs/integration.md#layout-and-invariants) of bcompute are made for this.
 
 [A pool](../pkg/bvoxel-pool/pool.blood) is one such domain with water and a crate. The number of drops is part of the fluid shaders, so it is always the same and unused drops wait outside the water. Drops that reach a side or the bottom go there too.
 
