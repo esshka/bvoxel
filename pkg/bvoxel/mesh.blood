@@ -12,7 +12,14 @@ pub const FACES: u32 = 6
     pub at: [i32; 3]
     pub normal: [f32; 3]
     pub material: u16
+    /// As in Rock.
+    pub ground_m: f32 = 0.0
 }
+
+/// What a mesh asks about both ends of a crossed edge. The material matters
+/// for the one in the rock. `ground_m` is the height of the first ground over
+/// or under the sample, before any dig, in any measure that the caller likes.
+@derive(Copy) pub struct Rock { pub material: u16, pub ground_m: f32 = 0.0 }
 
 pub struct Mesh {
     pub vertices: Vec<Vertex> = []
@@ -72,13 +79,18 @@ priv fn blend_normal(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [x / length, y / length, z / length]
 }
 
+// The material of the end in the rock, and the ground at the crossing.
+priv fn between(low: Rock, high: Rock, low_is_rock: bool, t: i32) -> Rock {
+    Rock { material: if low_is_rock { low.material } else { high.material }, ground_m: low.ground_m + (high.ground_m - low.ground_m) * t.to_f32() / 256.0 }
+}
+
 priv fn slope(g: Grid, at: u64, steps: [u64; 3]) -> [f32; 3] {
     let v = g.values.view_of()
     [(v[at + steps[0]] - v[at - steps[0]]).to_f32(), (v[at + steps[1]] - v[at - steps[1]]).to_f32(), (v[at + steps[2]] - v[at - steps[2]]).to_f32()]
 }
 
 /// The vertex on the edge from lattice point (x, y, z) along an axis.
-priv fn Builder.edge(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, axis: u32, rock: (u64, u64) -> u16) -> u32 {
+priv fn Builder.edge(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, axis: u32, rock: (u64, u64) -> Rock) -> u32 {
     let s = b.n + 1
     let slot = (axis + 3 * (x + s * (y + s * z))).to_u64()
     if b.slots[slot] != NONE { return b.slots[slot] }
@@ -90,9 +102,9 @@ priv fn Builder.edge(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, axis: u32,
     let at: [i32; 3] = [x.to_i32() * UNIT, y.to_i32() * UNIT, z.to_i32() * UNIT]
     at[axis.to_u64()] += 4 * t
     let normal = blend_normal(slope(g, i, steps), slope(g, j, steps), t.to_f32() / 256.0)
-    let material = rock(0, if low < 0 { i } else { j })
+    let r = between(rock(0, i), rock(0, j), low < 0, t)
     let id = b.mesh.vertices.len().to_u32()
-    b.mesh.vertices.push(Vertex { at: inset(at, b.n, b.seams), normal, material })
+    b.mesh.vertices.push(Vertex { at: inset(at, b.n, b.seams), normal, material: r.material, ground_m: r.ground_m })
     b.slots[slot] = id
     id
 }
@@ -110,7 +122,7 @@ priv fn Builder.triangle(mut b: Builder, i: u32, j: u32, k: u32, flip: bool) {
 }
 
 // The cells of one row, between four rows of samples.
-priv fn Builder.cells(mut b: Builder, g: Grid, y: u32, z: u32, rock: (u64, u64) -> u16) {
+priv fn Builder.cells(mut b: Builder, g: Grid, y: u32, z: u32, rock: (u64, u64) -> Rock) {
     let at = (y + 1).to_u64() + g.h * (z + 1).to_u64()
     let rows: [u64; 4] = [g.rock[at], g.rock[at + 1], g.rock[at + g.h], g.rock[at + g.h + 1]]
     let some = rows[0] | rows[1] | rows[2] | rows[3]
@@ -124,7 +136,7 @@ priv fn Builder.cells(mut b: Builder, g: Grid, y: u32, z: u32, rock: (u64, u64) 
     }
 }
 
-priv fn Builder.cell(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, code: u64, rock: (u64, u64) -> u16) {
+priv fn Builder.cell(mut b: Builder, g: Grid, x: u32, y: u32, z: u32, code: u64, rock: (u64, u64) -> Rock) {
     let data = 16 * CELL_CLASS[code].to_u64()
     let counts = CELL_DATA[data].to_u64()
     let ids: [u32; 12] = [0; 12]
@@ -165,7 +177,7 @@ pub fn Face.place(f: Face, n: u32, u: i32, v: i32, w: i32) -> [i32; 3] {
 /// grid along the three axes of the cube.
 @derive(Copy) priv struct Sheet { face: Face, id: u64, steps: [u64; 3] }
 
-priv fn Builder.fine_edge(mut b: Builder, g: Grid, s: Sheet, i: u64, j: u64, rock: (u64, u64) -> u16) -> u32 {
+priv fn Builder.fine_edge(mut b: Builder, g: Grid, s: Sheet, i: u64, j: u64, rock: (u64, u64) -> Rock) -> u32 {
     let (low, high) = (g.values[i], g.values[j])
     let t = crossing(low, high)
     let p = s.face.place(b.n, (i % g.w).to_i32() - 1, (i / g.w % g.h).to_i32() - 1, 0)
@@ -173,12 +185,12 @@ priv fn Builder.fine_edge(mut b: Builder, g: Grid, s: Sheet, i: u64, j: u64, roc
     let at: [i32; 3] = [0; 3]
     for a in 0..3u64 { at[a] = p[a] * (UNIT / 2) + (q[a] - p[a]) * 2 * t }
     let normal = blend_normal(slope(g, i, s.steps), slope(g, j, s.steps), t.to_f32() / 256.0)
-    let material = rock(s.id, if low < 0 { i } else { j })
-    b.mesh.vertices.push(Vertex { at, normal, material })
+    let r = between(rock(s.id, i), rock(s.id, j), low < 0, t)
+    b.mesh.vertices.push(Vertex { at, normal, material: r.material, ground_m: r.ground_m })
     b.mesh.vertices.len().to_u32() - 1
 }
 
-priv fn Builder.seam(mut b: Builder, grids: [Grid], f: Face, id: u64, rock: (u64, u64) -> u16) {
+priv fn Builder.seam(mut b: Builder, grids: [Grid], f: Face, id: u64, rock: (u64, u64) -> Rock) {
     let g: view Grid = grids[id]
     let sheet = Sheet { face: f, id, steps: [0; 3] }
     sheet.steps[f.axis] = g.w * g.h
@@ -232,9 +244,9 @@ pub fn face_side(n: u32) -> u64 { (2 * n + 3).to_u64() }
 
 /// Surface of n^3 cells. The first grid has the corners of the cells from -1
 /// to n + 1. Then comes one for each face with a seam, in half cells, three
-/// layers deep. `rock` gives the material of a sample in the rock, from the
-/// number of the grid and the place in its values.
-pub fn surface(n: u32, seams: u8, grids: [Grid], rock: (u64, u64) -> u16) -> Mesh
+/// layers deep. `rock` tells about a sample at the end of a crossed edge,
+/// from the number of the grid and the place in its values.
+pub fn surface(n: u32, seams: u8, grids: [Grid], rock: (u64, u64) -> Rock) -> Mesh
     requires n >= 1 && n <= (if seams == 0 { 63u32 } else { 31u32 }) && grids.len() >= 1 && grids[0].w == cube_side(n) {
     if seams == 0 && !grids[0].crossed() { return Mesh {} }
     let points = ((n + 1) * (n + 1) * (n + 1)).to_u64()
@@ -282,9 +294,7 @@ priv fn meet(n: u32, seams: u8, grids: [Grid], rock: (i32, i32, i32) -> u16) -> 
     surface(n, seams, grids) { id, at =>
         let w = if id == 0 { cube_side(n) } else { face_side(n) }
         let (u, v, d) = ((at % w).to_i32() - 1, (at / w % w).to_i32() - 1, (at / w / w).to_i32() - 1)
-        if id == 0 { rock(2 * u, 2 * v, 2 * d) } else {
-            let p = faces[id - 1].place(n, u, v, d)
-            rock(p[0], p[1], p[2])
-        }
+        let p: [i32; 3] = if id == 0 { [2 * u, 2 * v, 2 * d] } else { faces[id - 1].place(n, u, v, d) }
+        Rock { material: rock(p[0], p[1], p[2]) }
     }
 }

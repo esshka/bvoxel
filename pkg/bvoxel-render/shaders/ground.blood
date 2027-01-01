@@ -1,0 +1,211 @@
+/// What covers the first ground of a planet with a climate. It is worked out
+/// for each pixel from the direction, the height and the slope, so it is the
+/// same from orbit and from near by, and never part of the rock.
+namespace bvoxel.render
+
+// Linear albedo.
+priv const SNOW: [f32; 3] = [0.66, 0.71, 0.77]
+priv const MOSS: [f32; 3] = [0.17, 0.155, 0.095]
+priv const NEEDLES: [f32; 3] = [0.034, 0.066, 0.036]
+priv const LEAVES: [f32; 3] = [0.066, 0.125, 0.030]
+priv const JUNGLE: [f32; 3] = [0.026, 0.085, 0.018]
+priv const GRASS: [f32; 3] = [0.150, 0.170, 0.062]
+priv const DRY_GRASS: [f32; 3] = [0.235, 0.190, 0.078]
+priv const DUNES: [f32; 3] = [0.50, 0.335, 0.175]
+priv const STONE: [f32; 3] = [0.205, 0.190, 0.175]
+priv const BEACH: [f32; 3] = [0.52, 0.43, 0.28]
+priv const GRAVEL: [f32; 3] = [0.22, 0.21, 0.195]
+priv const MUD: [f32; 3] = [0.085, 0.085, 0.070]
+priv const HUMUS: [f32; 3] = [0.095, 0.060, 0.034]
+priv const LOAM: [f32; 3] = [0.34, 0.215, 0.115]
+
+// 0 below the first limit and 1 above the second one.
+priv fn step_up(mut k: bcompute.Kernel, x: bcompute.F32, from: f64, to: f64) -> bcompute.F32 {
+    let width = to - from
+    let scaled = gain(mut k, x, (1.0 / width).to_f32())
+    let moved = bias(mut k, scaled, (-from / width).to_f32())
+    let t = saturate(mut k, moved)
+    let tt = k.mul(t, t)
+    let twice = gain(mut k, t, -2.0)
+    let rest = bias(mut k, twice, 3.0)
+    k.mul(tt, rest)
+}
+
+priv fn step_down(mut k: bcompute.Kernel, x: bcompute.F32, from: f64, to: f64) -> bcompute.F32 {
+    let up = step_up(mut k, x, from, to)
+    inverse(mut k, up)
+}
+
+priv fn mix_to(mut k: bcompute.Kernel, a: bcompute.Vec3, color: [f32; 3], t: bcompute.F32) -> bcompute.Vec3 {
+    let b = rgb(mut k, color)
+    mix(mut k, a, b, t)
+}
+
+/// The pictures of a planet with a climate.
+@derive(Copy) priv struct Sheets { faces: bcompute.Texture2D, windows: [bcompute.Texture2D; 3], smooth: bcompute.Sampler }
+
+priv fn sheets(mut k: bcompute.Kernel) -> Sheets {
+    let faces = k.texture_2d("faces")
+    let a = k.texture_2d("window_0")
+    let b = k.texture_2d("window_1")
+    let c = k.texture_2d("window_2")
+    let smooth = k.sampler("smooth")
+    Sheets { faces, windows: [a, b, c], smooth }
+}
+
+// Moisture in 0..254, and where the sea can be in 0..1, from the cube around
+// the planet. The same way as bclimate.spot and Atlas.face_row.
+priv fn on_faces(mut k: bcompute.Kernel, s: Sheets, up: bcompute.Vec3) -> (bcompute.F32, bcompute.F32) {
+    let (x, y, z) = (k.element(up, 0), k.element(up, 1), k.element(up, 2))
+    let (ax, ay, az) = (k.abs(x), k.abs(y), k.abs(z))
+    let second = k.greater(ay, ax)
+    let wide = k.choose(second, ay, ax)
+    let third = k.greater(az, wide)
+    let depth = k.choose(third, az, wide)
+    let zero = k.f(0.0)
+    let one = k.f(1.0)
+    let two = k.f(2.0)
+    let middle = k.choose(second, one, zero)
+    let axis = k.choose(third, two, middle)
+    let main01 = k.choose(second, y, x)
+    let main = k.choose(third, z, main01)
+    let back = k.greater(zero, main)
+    let half = k.choose(back, one, zero)
+    let twice = k.mul(axis, two)
+    let face = k.add(twice, half)
+    let lower = k.greater(face, k.f(2.5))
+    let line = k.choose(lower, one, zero)
+    let skipped = gain(mut k, line, -3.0)
+    let column = k.add(face, skipped)
+    let u01 = k.choose(second, z, y)
+    let u2 = k.choose(third, x, u01)
+    let v01 = k.choose(second, x, z)
+    let v2 = k.choose(third, y, v01)
+    let side = bclimate.FACE.to_f32()
+    let places: Vec<bcompute.F32> = []
+    for (at, tile, size) in [(u2, column, bclimate.FACES_WIDTH), (v2, line, bclimate.FACES_HEIGHT)] {
+        let flat_ = k.div(at, depth)
+        let moved = bias(mut k, flat_, 1.0)
+        let inner = gain(mut k, moved, 0.5 * side)
+        let first = gain(mut k, tile, side + 2.0)
+        let pixel = k.add(first, inner)
+        let framed = bias(mut k, pixel, 1.0)
+        places.push(gain(mut k, framed, 1.0 / size.to_f32()))
+    }
+    let sample = k.sample_base(s.faces, s.smooth, places[0], places[1])
+    let moisture = gain(mut k, component(mut k, sample, 0), 255.0)
+    (moisture, component(mut k, sample, 1))
+}
+
+// Where the sea can be, with the finest picture that has the place.
+priv fn sea_reach(mut k: bcompute.Kernel, view_: bcompute.Read4, s: Sheets, up: bcompute.Vec3, coarse: bcompute.F32) -> bcompute.F32 {
+    let out = step_up(mut k, coarse, 0.35, 0.65)
+    for i in 0..3u32 {
+        let first = WINDOWS + 3 * i
+        let depth = k.dot(up, row3(mut k, view_, first + 2))
+        let x = k.div(k.dot(up, row3(mut k, view_, first)), depth)
+        let y = k.div(k.dot(up, row3(mut k, view_, first + 1)), depth)
+        let (ax, ay) = (k.abs(x), k.abs(y))
+        let off = larger(mut k, ax, ay)
+        let inside_ = step_down(mut k, off, 0.9, 0.99)
+        let there = setting(mut k, view_, first + 2, 3)
+        let front = k.greater(depth, k.f(0.5))
+        let seen = k.choose(front, there, k.f(0.0))
+        let weight = k.mul(inside_, seen)
+        let u = bias(mut k, gain(mut k, x, 0.5), 0.5)
+        let v = bias(mut k, gain(mut k, y, 0.5), 0.5)
+        let sample = k.sample_base(s.windows[i.to_u64()], s.smooth, u, v)
+        let fine = step_up(mut k, component(mut k, sample, 0), 0.25, 0.6)
+        out = lerp(mut k, out, fine, weight)
+    }
+    out
+}
+
+/// Height over the sea of a point `delta` away from the eye. Exact near the
+/// eye, where the difference of two radii would not be.
+priv fn over_sea(mut k: bcompute.Kernel, view_: bcompute.Read4, delta: bcompute.Vec3) -> bcompute.F32 {
+    let eye = row3(mut k, view_, EYE)
+    let up = vertical(mut k, view_, eye)
+    let height = setting(mut k, view_, SEA, 0)
+    let radius = setting(mut k, view_, SEA, 1)
+    let along = k.mul(k.dot(up, delta), radius)
+    let change = k.add(gain(mut k, along, 2.0), k.dot(delta, delta))
+    let whole = k.add(k.mul(radius, radius), change)
+    let root = k.sqrt(k.clamp(whole, 0.0, 3.0e38))
+    k.add(height, k.div(change, k.add(root, radius)))
+}
+
+/// A pixel of the planet before any light.
+priv struct Place {
+    up: bcompute.Vec3
+    /// Height over the sea.
+    height: bcompute.F32
+    /// 1 on level ground, 0 on a wall, below 0 on a ceiling.
+    steep: bcompute.F32
+    /// Noise around 0, for borders that are not lines.
+    rough: bcompute.F32
+    /// The color of the rock itself.
+    bare: bcompute.Vec3
+    /// Whether it is soil, and whether it is still the first ground.
+    soil: bcompute.F32
+    first: bcompute.F32
+    /// From on_faces and sea_reach.
+    wet: bcompute.F32
+    reach: bcompute.F32
+}
+
+priv fn covered(mut k: bcompute.Kernel, view_: bcompute.Read4, p: Place) -> bcompute.Vec3 {
+    let reach = p.reach
+    let moisture = k.add(p.wet, gain(mut k, p.rough, 38.0))
+    let latitude = k.element(p.up, 1)
+    let polar = gain(mut k, k.mul(latitude, latitude), -bclimate.POLE_DROP_C.to_f32())
+    let climbed = gain(mut k, larger(mut k, p.height, k.f(0.0)), -bclimate.LAPSE_C.to_f32())
+    let warmer = setting(mut k, view_, CLOCK, 1)
+    let warmth = bias(mut k, k.add(k.add(k.add(polar, climbed), warmer), gain(mut k, p.rough, 2.4)), bclimate.EQUATOR_C.to_f32())
+
+    // The limits of Climate.biome, each as wide as nature makes them.
+    let hot = step_up(mut k, warmth, bclimate.WARM_C - 2.5, bclimate.WARM_C + 2.5)
+    // Drier spots and greener ones.
+    let spots = step_up(mut k, k.add(hot, gain(mut k, p.rough, 0.7)), -0.1, 1.3)
+    let open = mix_to(mut k, rgb(mut k, GRASS), DRY_GRASS, spots)
+    let forest = mix_to(mut k, rgb(mut k, LEAVES), JUNGLE, hot)
+    let cool_forest = step_up(mut k, moisture, bclimate.FOREST - 14.0, bclimate.FOREST + 14.0)
+    let warm_forest = step_up(mut k, moisture, bclimate.RAINFOREST - 16.0, bclimate.RAINFOREST + 16.0)
+    let trees = lerp(mut k, cool_forest, warm_forest, hot)
+    let green = mix(mut k, open, forest, trees)
+    let grown = step_up(mut k, moisture, bclimate.DRY - 9.0, bclimate.DRY + 9.0)
+    let land = mix(mut k, rgb(mut k, DUNES), green, grown)
+    let cold = step_down(mut k, warmth, bclimate.TAIGA_C - 1.5, bclimate.TAIGA_C + 1.5)
+    let needles = k.mul(cold, step_up(mut k, moisture, bclimate.TAIGA_WET - 9.0, bclimate.TAIGA_WET + 9.0))
+    land = mix_to(mut k, land, NEEDLES, needles)
+    let freezing = step_down(mut k, warmth, bclimate.TUNDRA_C - 1.5, bclimate.TUNDRA_C + 1.5)
+    land = mix_to(mut k, land, MOSS, freezing)
+    let high = step_up(mut k, p.height, bclimate.ALPINE_M - 250.0, bclimate.ALPINE_M + 250.0)
+    let alpine = k.mul(high, step_down(mut k, warmth, bclimate.ALPINE_C - 1.5, bclimate.ALPINE_C + 1.5))
+    land = mix_to(mut k, land, STONE, alpine)
+
+    // Nothing grows on walls. Snow already slides off a steep roof.
+    let wall = step_down(mut k, p.steep, 0.55, 0.80)
+    let snow = k.mul(step_down(mut k, warmth, bclimate.ICE_C - 1.0, bclimate.TUNDRA_C - 1.0), step_up(mut k, p.steep, 0.60, 0.78))
+    let soil = mix_to(mut k, rgb(mut k, LOAM), HUMUS, step_up(mut k, moisture, bclimate.DRY, bclimate.FOREST))
+    let stony = bias(mut k, gain(mut k, step_down(mut k, warmth, 0.0, 9.0), 0.6), 0.4)
+    land = mix(mut k, land, mix_to(mut k, soil, STONE, stony), wall)
+    land = mix_to(mut k, land, SNOW, snow)
+
+    // Beaches, and the ground of the sea.
+    let tide = k.add(p.height, gain(mut k, p.rough, 1.2))
+    let shore = k.mul(reach, step_down(mut k, tide, 1.4, 2.6))
+    let pebbles = larger(mut k, step_down(mut k, warmth, 0.0, 8.0), step_down(mut k, p.steep, 0.80, 0.95))
+    let beach = mix_to(mut k, rgb(mut k, BEACH), GRAVEL, pebbles)
+    let seabed = mix_to(mut k, beach, MUD, step_down(mut k, p.height, -70.0, -12.0))
+    land = mix(mut k, land, seabed, shore)
+    let soaked = k.mul(shore, step_down(mut k, tide, 0.1, 0.7))
+    let dark = lerp(mut k, k.f(1.0), k.f(0.58), soaked)
+    land = k.scale3(land, dark)
+
+    // A cut shows the soil, and under it the rock as it is.
+    let inner = k.choose3(k.greater(p.soil, k.f(0.5)), soil, p.bare)
+    let roofed = step_up(mut k, p.steep, 0.15, 0.40)
+    let cover = k.mul(k.mul(step_up(mut k, p.soil, 0.2, 0.8), p.first), roofed)
+    mix(mut k, inner, land, cover)
+}

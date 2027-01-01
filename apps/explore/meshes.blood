@@ -1,14 +1,17 @@
-/// Who builds the meshes of the view: threads, or the workers of a web page.
+/// Who builds the meshes of the view and measures heights: threads, or the workers of a web page.
 /// A worker is another instance of this program without any memory in common,
 /// so it only gets rock that nobody has dug.
 namespace explore
 
-priv service Meshes {
+pub service Meshes {
     fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh>
+    /// As bvoxel.world.measure_all.
+    fn measure(p: bplanet.Planet, tasks: [bvoxel.world.Task]) -> Vec<Vec<f32>>
 }
 
-priv layer Threads: Meshes needs { std.tasks.Tasks } {
+pub layer Threads: Meshes needs { std.tasks.Tasks } {
     fn build(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> { build_here(t, pieces) }
+    fn measure(p: bplanet.Planet, tasks: [bvoxel.world.Task]) -> Vec<Vec<f32>> { bvoxel.world.measure_all(p, tasks) }
 }
 
 priv layer Workers: Meshes needs { Page, std.tasks.Tasks } {
@@ -27,25 +30,69 @@ priv layer Workers: Meshes needs { Page, std.tasks.Tasks } {
         }
         out
     }
+    fn measure(p: bplanet.Planet, tasks: [bvoxel.world.Task]) -> Vec<Vec<f32>> {
+        let .Some(words) = ask_page(task_words(tasks)) else { return bvoxel.world.measure_all(p, tasks) }
+        let out: Vec<Vec<f32>> = []
+        let at = 0u64
+        for t in tasks {
+            let n = heights_of(t)
+            out.push([std.f32.from_bits(w) for w in words[at..at + n]])
+            at += n
+        }
+        out
+    }
 }
 
 priv const FEW: u64 = 4
 priv const PIECE_WORDS: u64 = 5
-priv const VERTEX_WORDS: u64 = 5
+priv const VERTEX_WORDS: u64 = 6
+// No cube is on these levels. Instead of a cube the worker measures heights.
+priv const ROW_LEVEL: i64 = 100
+priv const TILE_LEVEL: i64 = 101
 
 priv fn build_here(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh> needs { std.tasks.Tasks } {
     bvoxel.world.build_all(t, pieces)
 }
 
 priv fn build_away(pieces: [bvoxel.Piece]) -> Option<Vec<bvoxel.Mesh>> needs { Page } {
+    let .Some(words) = ask_page(piece_words(pieces)) else { return .None }
+    .Some(meshes_of(words))
+}
+
+priv fn ask_page(order: [i64]) -> Option<Vec<u32>> needs { Page } {
     if std.os.target() is .Wasm {
-        let length = Page.build(piece_words(pieces))
+        let length = Page.build(order)
         if length == 0 { return .None }
         let words = Vec.filled(length.to_u64(), 0u32)
         Page.take(mut words)
-        return .Some(meshes_of(words))
+        return .Some(words)
     }
     .None
+}
+
+priv fn heights_of(t: bvoxel.world.Task) -> u64 { if t is .Row(_) { bclimate.WIDTH } else { bclimate.TILE * bclimate.TILE } }
+
+priv fn task_words(tasks: [bvoxel.world.Task]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for t in tasks {
+        let five: [i64; 5] = match t {
+            .Row(y) => [ROW_LEVEL, y.to_i64(), 0, 0, 0]
+            .Tile(k) => [TILE_LEVEL, k.scale.to_i64(), k.face.to_i64(), k.x.to_i64(), k.y.to_i64()]
+        }
+        for x in five { out.push(x) }
+    }
+    out
+}
+
+priv fn tasks_of(words: [i64]) -> Vec<bvoxel.world.Task> {
+    let out: Vec<bvoxel.world.Task> = []
+    for i in 0..words.len() / PIECE_WORDS {
+        let w = words[i * PIECE_WORDS..(i + 1) * PIECE_WORDS]
+        out.push(if w[0] == ROW_LEVEL { bvoxel.world.Task.Row(w[1].to_u32()) } else {
+            bvoxel.world.Task.Tile(bclimate.Tile { scale: w[1].to_u32(), face: w[2].to_u32(), x: w[3].to_i32(), y: w[4].to_i32() })
+        })
+    }
+    out
 }
 
 /// The whole work of a worker for one message of the page.
@@ -53,6 +100,12 @@ pub fn build_in_worker(count: u32) needs { Page, std.tasks.Tasks } {
     if std.os.target() is .Wasm {
         let order = Vec.filled(count.to_u64() * PIECE_WORDS, 0i64)
         Page.order(mut order)
+        if order.len() > 0 && order[0] >= ROW_LEVEL {
+            let words: Vec<u32> = []
+            for z in bvoxel.world.measure_all(EARTH, tasks_of(order)) { for h in z { words.push(h.to_bits()) } }
+            Page.answer(words)
+            return
+        }
         Page.answer(mesh_words(build_here(bplanet.Terrain.new(EARTH), pieces_of(order))))
     }
 }
@@ -82,6 +135,7 @@ priv fn mesh_words(meshes: [bvoxel.Mesh]) -> Vec<u32> {
             out.push(v.at[0].to_u32() | (v.at[1].to_u32() << 16))
             out.push(v.at[2].to_u32() | (v.material.to_u32() << 16))
             for x in v.normal { out.push(x.to_bits()) }
+            out.push(v.ground_m.to_bits())
         }
         for i in m.indices { out.push(i) }
     }
@@ -100,6 +154,7 @@ priv fn meshes_of(words: [u32]) -> Vec<bvoxel.Mesh> {
             m.vertices.push(bvoxel.Vertex {
                 at: [(a & 65535).to_i32(), (a >> 16).to_i32(), (b & 65535).to_i32()], material: (b >> 16).to_u16(),
                 normal: [std.f32.from_bits(words[at + 2]), std.f32.from_bits(words[at + 3]), std.f32.from_bits(words[at + 4])],
+                ground_m: std.f32.from_bits(words[at + 5]),
             })
             at += VERTEX_WORDS
         }
@@ -110,10 +165,16 @@ priv fn meshes_of(words: [u32]) -> Vec<bvoxel.Mesh> {
     out
 }
 
+test "tasks for heights come back from their words" {
+    let tasks: Vec<bvoxel.world.Task> = [.Row(767), .Tile(bclimate.Tile { scale: 2, face: 5, x: -1, y: 4096 })]
+    assert tasks_of(task_words(tasks)) == tasks
+    for t in tasks { assert bvoxel.world.measure(EARTH, t).len() == heights_of(t) }
+}
+
 test "a mesh comes back from a worker as it was built" {
     provide { std.tasks.PoolTasks } {
         let t = bplanet.Terrain.new(EARTH)
-        let eye = start_pilot().eye
+        let eye = start_pilot(EARTH, BEGIN).eye
         let view_ = bvoxel.world.View.new(t, bvoxel.world.Lens { eye, height_px: 900.0, fov_y: 1.05 })
         let some: Vec<bvoxel.Piece> = []
         let _ = view_.update_by(t, bvoxel.world.Lens { eye, height_px: 900.0, fov_y: 1.05 }, 2000) { pieces =>
@@ -129,7 +190,7 @@ test "a mesh comes back from a worker as it was built" {
             assert back[i].indices == here[i].indices && back[i].vertices.len() == here[i].vertices.len()
             for k in 0..here[i].vertices.len() {
                 let (a, b) = (here[i].vertices[k], back[i].vertices[k])
-                assert a.at == b.at && a.material == b.material
+                assert a.at == b.at && a.material == b.material && a.ground_m.to_bits() == b.ground_m.to_bits()
                 for c in 0..3u64 { assert a.normal[c].to_bits() == b.normal[c].to_bits() }
             }
             vertices += here[i].vertices.len()

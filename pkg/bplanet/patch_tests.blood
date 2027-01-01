@@ -37,3 +37,18 @@ test "a batch has the same bits as its points one by one" {
         }
     }
 }
+
+test "heights of many points have the bits of single ones" {
+    for p in [Planet { seed: 20270101 }, Planet { seed: 7, radius_m: 300.0, relief_m: 20.0 }] {
+        for spread in [0.0001f64, 0.01, 1.0] {
+            let points: Vec<[f64; 3]> = []
+            for i in 0..1000u64 {
+                let (a, b) = (0.7 + spread * (i % 37).to_f64() / 37.0, 0.3 + 2.0 * spread * (i / 37).to_f64() / 27.0)
+                points.push([p.radius_m * a.cos() * b.cos(), p.radius_m * b.sin(), p.radius_m * a.sin() * b.cos()])
+            }
+            let all = p.heights(points)
+            assert all.len() == points.len()
+            for i in 0..points.len() { assert all[i].to_bits() == p.height_m(points[i][0], points[i][1], points[i][2]).to_bits() }
+        }
+    }
+}

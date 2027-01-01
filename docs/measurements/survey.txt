@@ -1,0 +1,31 @@
+sea and climate of seed 20270101 in 56 ms, sea 64.81037641570275 %
+      land and sea: Biome.Ice 9 % Biome.Ocean 65 % Biome.Tundra 3 % Biome.Taiga 1 % Biome.Desert 6 % Biome.Forest 3 % Biome.Steppe 5 % Biome.Alpine 2 % Biome.Savanna 3 % Biome.Rainforest 2 %
+ok    A01 height, moisture and sea are the same at 41 places in both orders
+      seed 7: sea 75.42237090981855 %, start (0.3987337662025341, -7.641096208509081): 133 m, 27 degrees, moisture 254, Biome.Rainforest, 214 km from the usual one
+ok    A02 another seed has other land and a dry start
+ok    A02 its coasts are wetter (163) than its inner land (103), and it has 10 biomes
+      orbit (2.0, -128.0): 1194 m, 21 degrees, moisture 176, Biome.Rainforest
+      bay (1.5750000000000002, -3.995): 9 m, 28 degrees, moisture 120, Biome.Savanna
+      shore (1.5811999999999997, -4.0095): -4 m, 28 degrees, moisture 121, Biome.Ocean
+      wet-side (2.23, -126.44999999999999): 648 m, 24 degrees, moisture 215, Biome.Rainforest
+      dry-side (2.23, -134.88): 606 m, 24 degrees, moisture 99, Biome.Savanna
+      peak (33.63, -37.85): 6980 m, -30 degrees, moisture 31, Biome.Ice
+      lowland (33.63, -18.870000000000005): 105 m, 11 degrees, moisture 71, Biome.Steppe
+      coast (-15.350000000000003, 107.46): 150 m, 23 degrees, moisture 180, Biome.Rainforest
+      inland (-15.349999999999998, 93.4): 209 m, 23 degrees, moisture 87, Biome.Savanna
+      date-line (24.259999999999998, 180.0): 903 m, 14 degrees, moisture 76, Biome.Steppe
+      pole (90.0, 0.0): 2464 m, -39 degrees, moisture 49, Biome.Ice
+ok    A04 a peak is colder than the low land at its latitude and has ice
+ok    A04 the side of a ridge towards the wind is wetter at the same height
+ok    A04 a coast is wetter than the inner land at the same latitude and warmth
+ok    A05 no step of moisture or warmth within 1 m over the date line (0.001809018739095336), an edge of the cube (0.0012340644155557356) and a pole (3.7246054773731885e-7)
+ok    A07 sea at 1200.0 m covers 64.81037641570275 %, the usual start is 124 m over it, the dry one 0 km away and 124 m high
+ok    A07 sea at 1415.0 m covers 68.99074276055502 %, the usual start is -91 m over it, the dry one 4 km away and 9 m high
+ok    A07 sea at 1500.0 m covers 70.25042828520944 %, the usual start is -176 m over it, the dry one 7 km away and 5 m high
+ok    A06 a closed basin stays dry: basin (1.5088156776637593, -3.8898117456884016): -26 m, 28 degrees, moisture 112, Biome.Savanna
+ok    A06 bay (1.5910000000000002, -4.014): 3 m, 28 degrees, moisture 122, Biome.Savanna
+ok    A06 a shaft at the coast is dry 11 m under the sea
+ok    A06 a tunnel of 615 m to the sea fills the shaft, 33601 cubic metres in 12.763 ms
+ok    A08 the cut at wet-side goes through 264 bricks and its wall has the materials [1, 2, 3] of the planet, none of them snow
+ok    A08 the cut at peak goes through 307 bricks and its wall has the materials [1, 2, 3] of the planet, none of them snow
+all checks passed

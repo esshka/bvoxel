@@ -44,8 +44,12 @@ priv fn play(dir: str, out: str) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.
     let d = adapter.request_device(required_features: mpm_gpu.required(mode).union(bvoxel.render.required()))?
     defer d.close()
     d.keep_errors()
-    let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?
+    let g = bvoxel.world.Geography.new(EARTH, LIVING) { tasks => bvoxel.world.measure_all(EARTH, tasks) }
+    let globe = bvoxel.render.Globe { radius_m: EARTH.radius_m, sea_m: LIVING.sea_m, faces: g.faces() }
+    let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT, .Rgba8UnormSrgb, .Some(globe))?
     defer bvoxel.render.Renderer.close(move r)
+    for s in g.finish(frame.origin) { r.put_window(s.window, s.pixels) }
+    say("the mine is ${g.ground_m(frame.origin).round()} m over the sea")?
     let start = frame.to_planet(0.0, 9000000.0, 0.0)
     let v = bvoxel.world.View.new(bplanet.Terrain.new(EARTH), bvoxel.world.Lens { eye: start, height_px: HEIGHT.to_f64(), fov_y: 0.9 })
 
@@ -57,7 +61,7 @@ priv fn first_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.render
                     frame: bvoxel.Frame, all: [bvoxel.Dig], dir: str, out: str) -> u64
     needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
-    let w = bvoxel.world.World.open(dir, EARTH)?
+    let w = bvoxel.world.World.open(dir, bvoxel.world.living(EARTH, LIVING))?
     defer bvoxel.world.World.close(move w)
     check(w.revision() == 0, "the save directory is new")?
     say(take(mut r, mut v, w.terrain(), frame, Shot { name: "1-orbit", eye: [0.0, 9000000.0, 9000000.0], target: [0.0, -5000000.0, 0.0], near: 1000.0, space: 1.0 }, .None, out)?)?
@@ -105,7 +109,7 @@ priv fn second_visit(d: bgpu.Device, mode: mpm.Accumulation, mut r: bvoxel.rende
     needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
     let clock = std.time.Timer.start()
-    let w = bvoxel.world.World.open(dir, EARTH)?
+    let w = bvoxel.world.World.open(dir, bvoxel.world.living(EARTH, LIVING))?
     defer bvoxel.world.World.close(move w)
     say("opened again in ${clock.elapsed_ms()} ms")?
     check(w.revision() == 4 && digest(w.terrain(), all) == before, "every sample of the mine came back")?

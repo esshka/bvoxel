@@ -17,7 +17,7 @@ priv fn plain(t: Terrain, n: bvoxel.Node, seams: u8) -> bvoxel.Mesh {
 
 priv fn sooner(t: Terrain, n: bvoxel.Node, seams: u8) -> bvoxel.Mesh {
     let c = t.cube(n, seams)
-    bvoxel.surface(8, seams, c.grids()) { grid, at => c.material(grid, at) }
+    bvoxel.surface(8, seams, c.grids()) { grid, at => c.rock(grid, at) }
 }
 
 priv fn same(a: bvoxel.Mesh, b: bvoxel.Mesh) -> bool {
@@ -101,5 +101,29 @@ test "boxes and bricks have the samples that come one by one" {
             }
             assert edited > 20
         }
+    }
+}
+
+test "a cube knows the first ground over its rock, also where it was dug" {
+    provide { std.tasks.PoolTasks } {
+        let p = Planet { seed: 7, radius_m: 300.0, relief_m: 20.0 }
+        let t = Terrain.new(p)
+        let (probe, all, dug) = (Probe.new(), 0u64, 0u64)
+        for i in 0..2000u64 {
+            let level = mix(1, i) % 4
+            let s = place(p, 100000 + i, 1i64 << level.to_i64())
+            if i % 4 == 0 { let _ = t.dig(bvoxel.Dig { from: s.scale(256), to: s.scale(256).add(bvoxel.Point.new(0, 3000, 0)), radius: 1500 }) }
+            let n = bvoxel.Node { level: level.to_u32(), at: s.div_floor(8i64 << level.to_i64()) }
+            let c = t.cube(n, 0)
+            for a in 0..c.materials[0].len() {
+                if c.materials[0][a] == 0 { continue }
+                let q = n.samples().lo.add(bvoxel.Point.new((a % 11).to_i64() - 1, (a / 11 % 11).to_i64() - 1, (a / 121).to_i64() - 1).scale(1i64 << level.to_i64()))
+                let (x, y, z) = metres(q)
+                assert (p.height_near(mut probe, x, y, z) - c.rock(0, a).ground_m.to_f64()).abs() < 0.00001
+                all += 1
+                if t.edited(bvoxel.Box { lo: q, hi: q }) { dug += 1 }
+            }
+        }
+        assert all > 5000 && dug > 500
     }
 }

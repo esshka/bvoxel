@@ -1,0 +1,308 @@
+/// How drops leave. Water of the pool that gets into the sea is a part of the
+/// sea from then on, or there would be two waters in one place. Where the sea
+/// is comes from bvoxel.world, the same as for the picture.
+///
+/// The solver lets go of a drop that is at a side or at the bottom, but it
+/// pushes it out of the rock first. On a slope that can throw a drop from the
+/// corner where the unused ones wait back into the pool. So just before a tick
+/// those drops go to a place where the push does not matter, see find_exit.
+namespace bvoxel.pool
+
+// Columns of the piece of ground on a side, 0.3 m wide.
+priv const COLUMNS: u32 = 64
+// Bricks on a side that cover the piece of ground however it is turned.
+priv const BRICKS: u32 = 19
+// Powers of two first, then 16 words of full and 16 of dry samples a brick.
+priv const POWERS: u32 = 32
+priv const WORDS: u32 = POWERS + 32 * BRICKS * BRICKS * BRICKS
+// A column without the sea. Higher than every drop.
+priv const NO_SEA: f32 = 1.0e9
+// Lower than every drop.
+priv const NO_LEVEL: f32 = -1.0e9
+// A drop on the ground of the sea can be a little under its computed height.
+priv const SLACK_M: f64 = 0.35
+
+pub linear struct Outlet {
+    priv device: bgpu.Device
+    priv resources: bgpu.Scope
+    priv place: bgpu.Buffer
+    priv floors: bgpu.Buffer
+    priv samples: bgpu.Buffer
+    priv work: bcompute_gpu.Dispatch
+    /// Columns or samples with the sea. Without any nothing has to run.
+    priv columns: u64 = 0
+    priv full: u64 = 0
+    /// No sample is full on the GPU either.
+    priv clean: bool = false
+    /// What the kernel gets as its place: three rows from cells of the fluid to
+    /// samples, then the height of the sea and where the drops go, in cells.
+    priv rows: Vec<f32>
+    priv exit: [f32; 3]
+    /// Unused drops wait that the solver has not seen yet.
+    priv fresh: bool = true
+}
+
+/// Sends each drop that is in the sea or waits in the corner to one place.
+priv fn outlet_module() -> bnaga.Module {
+    let k = bcompute.Kernel.new("bvoxel_outlet")
+    let drops = k.storage4("drops", 2 * DROPS.to_u32())
+    let place = k.uniform4("place", 4)
+    let floors = k.input("floors", COLUMNS * COLUMNS)
+    let samples = k.indices("samples", WORDS)
+    let id = k.lane()
+    let count = k.u(DROPS.to_u32())
+    let outside = k.at_least(id, count)
+    k.return_if(outside)
+    let (zero, one, two, four, eight) = (k.u(0), k.u(1), k.u(2), k.u(4), k.u(8))
+    let slot = k.times(id, two)
+    let drop = k.load4(drops.input, slot)
+    let p = k.xyz(drop)
+    let (px, py, pz) = (k.element(p, 0), k.element(p, 1), k.element(p, 2))
+    let last = k.u(3)
+    let level4 = k.load4(place, last)
+    let level3 = k.xyz(level4)
+    let level = k.element(level3, 0)
+    let below = k.greater(level, py)
+
+    // The sea over the ground that the planet had.
+    let wide = k.f(COLUMNS.to_f32() * CELL_M.to_f32() / SIZE_M.to_f32())
+    let (gx, gz) = (k.mul(px, wide), k.mul(pz, wide))
+    let (hx, hz) = (k.clamp(gx, 0.0, COLUMNS.to_f32() - 1.0), k.clamp(gz, 0.0, COLUMNS.to_f32() - 1.0))
+    let (cx, cz) = (k.index(hx), k.index(hz))
+    let side = k.u(COLUMNS)
+    let row = k.times(cz, side)
+    let column = k.plus(row, cx)
+    let ground = k.load(floors, column)
+    let over = k.greater(py, ground)
+
+    // The sea in what somebody dug. The corners around the drop, on the lattice.
+    let at: Vec<bcompute.U32> = []
+    for a in 0..3u32 {
+        let i = k.u(a)
+        let r = k.load4(place, i)
+        let axis = k.xyz(r)
+        let turned = k.dot(axis, p)
+        let shift = k.w(r)
+        let s = k.add(turned, shift)
+        let inside = k.clamp(s, 0.0, 8.0 * BRICKS.to_f32() - 2.0)
+        at.push(k.index(inside))
+    }
+    let bricks = k.u(BRICKS)
+    let size = k.u(32)
+    let first = k.u(POWERS)
+    let set = k.u(16)
+    let (full, dry) = (zero, zero)
+    for c in 0..8u32 {
+        let (dx, dy, dz) = (k.u(c & 1), k.u((c >> 1) & 1), k.u(c >> 2))
+        let (x, y, z) = (k.plus(at[0], dx), k.plus(at[1], dy), k.plus(at[2], dz))
+        let (bx, by, bz) = (k.quotient(x, eight), k.quotient(y, eight), k.quotient(z, eight))
+        let (lx, ly, lz) = (k.remainder(x, eight), k.remainder(y, eight), k.remainder(z, eight))
+        let layer = k.times(bz, bricks)
+        let line = k.plus(layer, by)
+        let lines = k.times(line, bricks)
+        let brick = k.plus(lines, bx)
+        let start = k.times(brick, size)
+        let begin = k.plus(first, start)
+        let pair = k.times(lz, two)
+        let half = k.quotient(ly, four)
+        let in_brick = k.plus(pair, half)
+        let word = k.plus(begin, in_brick)
+        let part = k.remainder(ly, four)
+        let bits = k.times(part, eight)
+        let bit = k.plus(bits, lx)
+        let power = k.load_u(samples, bit)
+        for which in 0..2u32 {
+            let from = if which == 0 { word } else { k.plus(word, set) }
+            let w = k.load_u(samples, from)
+            let down = k.quotient(w, power)
+            let has = k.remainder(down, two)
+            if which == 0 { full = k.plus(full, has) } else { dry = k.plus(dry, has) }
+        }
+    }
+    let some = k.nonzero_u(full)
+    // A thin wall has water on one side only. Then the drop can be on the other.
+    let none = k.equal(dry, zero)
+    let flooded = k.both(some, none)
+    let sea = k.either(over, flooded)
+    let sunk = k.both(below, sea)
+    // Every drop that waits is there, and no other one.
+    let edge = k.f(bphysics_gpu.DRAIN_PARK + 0.01)
+    let (wx, wy, wz) = (k.greater(edge, px), k.greater(edge, py), k.greater(edge, pz))
+    let low = k.both(wx, wz)
+    let waits = k.both(low, wy)
+    let gone = k.either(sunk, waits)
+    let to = k.vec3(k.element(level3, 1), k.element(level3, 2), k.w(level4))
+    k.when(gone) { mut s =>
+        let volume = s.f(1.0)
+        let record = s.vec4(to, volume)
+        s.store4(drops.output, slot, record)
+        // The last number of a record can be its name.
+        let next = s.plus(slot, one)
+        let motion = s.load4(drops.input, next)
+        let name = s.w(motion)
+        let still = s.f(0.0)
+        let rest = s.splat3(still)
+        let calm = s.vec4(rest, name)
+        s.store4(drops.output, next, calm)
+    }
+    k.finish()
+}
+
+pub fn Outlet.open(d: bgpu.Device, drops: bgpu.Buffer) -> Outlet needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let scope = bgpu.Scope.new()
+    errdefer scope.close(d)
+    let (storage, to) = (bgpu_types.BufferUsages.STORAGE, bgpu_types.BufferUsages.COPY_DST)
+    let place = scope.keep(d.create_buffer(label: "place of the pool", size: 64, usage: bgpu_types.BufferUsages.UNIFORM | to))
+    let floors = scope.keep(d.create_buffer(label: "ground of the sea", size: 4 * (COLUMNS * COLUMNS).to_u64(), usage: storage | to))
+    let samples = scope.keep(d.create_buffer(label: "sea in the rock", size: 4 * WORDS.to_u64(), usage: storage | to))
+    let pipeline = bcompute_gpu.Pipeline.compile(d, mut scope, outlet_module())?
+    let work = pipeline.bind(d, mut scope, [drops, place, floors, samples], DROPS.to_u32())?
+    Outlet { device: d.share(), resources: move scope, place, floors, samples, work, rows: no_place(), exit: [bphysics_gpu.DRAIN_PARK; 3] }
+}
+
+pub fn Outlet.close(move o: Outlet) needs { bgpu.Gpu, std.Log } {
+    let Outlet { device, resources, .. } = move o
+    resources.close(device)
+    device.close()
+}
+
+/// Another place, and nobody has told yet where the sea is there.
+pub fn Outlet.forget(mut o: Outlet) {
+    o.columns = 0
+    o.full = 0
+    o.rows = no_place()
+    o.fresh = true
+}
+
+priv fn no_place() -> Vec<f32> {
+    let out = Vec.filled(16, 0.0f32)
+    out[12] = NO_LEVEL
+    out
+}
+
+/// Call it for every new rock.
+pub fn Outlet.look_for_exit(mut o: Outlet, f: mpm.Field) { o.exit = find_exit(f) }
+
+// Where a drop without motion is after the solver pushed it out of the rock.
+priv fn pushed(f: mpm.Field, p: [f32; 3]) -> [f32; 3] {
+    let side = (f.side() + mpm.BRICK - 1) / mpm.BRICK
+    let node: [u32; 3] = [(p[0] - 0.5).to_u32() + 1, (p[1] - 0.5).to_u32() + 1, (p[2] - 0.5).to_u32() + 1]
+    let (b, l) = (mpm.BRICK, mpm.BRICK)
+    let page = f.pages()[(node[0] / b + side * (node[1] / b + side * (node[2] / b))).to_u64()]
+    let at = 4 * (page + node[0] % l + l * (node[1] % l + l * (node[2] % l))).to_u64()
+    let v = f.values()
+    let d = v[at + 3]
+    for a in 0..3u64 { d += v[at + a] * (p[a] - node[a].to_f32()) }
+    let way = std.f32.clamp(0.01 - d, 0.0, f.side().to_f32())
+    let out = p
+    for a in 0..3u64 { out[a] = std.f32.clamp(p[a] + way * v[at + a], 1.0, f.side().to_f32() - 2.0) }
+    out
+}
+
+/// A place at a side or at the bottom from where a drop is not pushed back
+/// into the pool, in cells. Usually the corner where they wait.
+priv fn find_exit(f: mpm.Field) -> [f32; 3] {
+    let park = bphysics_gpu.DRAIN_PARK
+    let n = f.side().to_f32()
+    let far = n - 2.5
+    // One cell inside of the line where the solver lets go.
+    let (low, high) = (bphysics_gpu.DRAIN_CELLS - 1.0, n - bphysics_gpu.DRAIN_CELLS)
+    let corner: [f32; 3] = [park; 3]
+    for level in 0..5u32 {
+        let y = park + 0.24 * n * level.to_f32()
+        for i in 0..32u32 {
+            let along = park + (far - park) * i.to_f32() / 31.0
+            let four: [[f32; 3]; 4] = [[park, y, along], [along, y, park], [far, y, along], [along, y, far]]
+            for p in four {
+                let q = pushed(f, p)
+                if q[0] < low || q[0] > high || q[1] < low || q[2] < low || q[2] > high { return p }
+            }
+        }
+    }
+    corner
+}
+
+/// The first brick around the piece of ground.
+priv fn first_brick(f: bvoxel.Frame, corner: [f64; 3]) -> bvoxel.Point {
+    let lo: [f64; 3] = [std.f64.INFINITY; 3]
+    for c in 0..8u32 {
+        let p = f.to_planet(corner[0] + SIZE_M * (c & 1).to_f64(), corner[1] + SIZE_M * ((c >> 1) & 1).to_f64(), corner[2] + SIZE_M * (c >> 2).to_f64())
+        for a in 0..3u64 { lo[a] = std.f64.min(lo[a], 4.0 * p[a]) }
+    }
+    bvoxel.Point.new(lo[0].floor().to_i64(), lo[1].floor().to_i64(), lo[2].floor().to_i64()).div_floor(8)
+}
+
+priv fn bricks_around(f: bvoxel.Frame, corner: [f64; 3]) -> bvoxel.Box {
+    let lo = first_brick(f, corner)
+    let n = BRICKS.to_i64() - 1
+    bvoxel.Box { lo, hi: lo.add(bvoxel.Point.new(n, n, n)) }
+}
+
+/// The place, and the sea over the first ground of the planet.
+pub fn Outlet.chart(mut o: Outlet, f: bvoxel.Frame, corner: [f64; 3], g: bvoxel.world.Geography) needs { bgpu.Gpu, std.Log, std.tasks.Tasks } {
+    let low = f.to_planet(corner[0], corner[1], corner[2])
+    let b = first_brick(f, corner)
+    let from: [f64; 3] = [8.0 * b.x.to_f64(), 8.0 * b.y.to_f64(), 8.0 * b.z.to_f64()]
+    let rows: Vec<f32> = Vec.with_capacity(16)
+    for a in 0..3u64 {
+        for axis in [f.x[a], f.y[a], f.z[a]] { rows.push((4.0 * CELL_M * axis).to_f32()) }
+        rows.push((4.0 * low[a] - from[a]).to_f32())
+    }
+    // Over 19 m the sea is flat.
+    let level = -g.above_sea_m(f.origin)
+    for x in [((level - corner[1]) / CELL_M).to_f32(), 0.0f32, 0.0, 0.0] { rows.push(x) }
+    o.rows = move rows
+    let lines: Vec<u32> = []
+    for j in 0..COLUMNS { lines.push(j) }
+    let step = SIZE_M / COLUMNS.to_f64()
+    let parts = std.tasks.par_map_dynamic(lines, 4, { j =>
+        let out: Vec<f32> = []
+        for i in 0..COLUMNS {
+            let p = f.to_planet(corner[0] + step * (i.to_f64() + 0.5), 0.0, corner[2] + step * (j.to_f64() + 0.5))
+            out.push(if g.is_sea(p) { ((level + g.ground_m(p) - SLACK_M - corner[1]) / CELL_M).to_f32() } else { NO_SEA })
+        }
+        out
+    })
+    let floors: Vec<f32> = []
+    o.columns = 0
+    for part in parts { for x in part {
+        if x < NO_SEA { o.columns += 1 }
+        floors.push(x)
+    } }
+    o.device.write_buffer(o.floors, 0, bgpu.bytes_of(floors))
+}
+
+/// The sea in what somebody dug.
+pub fn Outlet.fill(mut o: Outlet, f: bvoxel.Frame, corner: [f64; 3], sea: bvoxel.world.Flood) needs { bgpu.Gpu, std.Log } {
+    let words: Vec<u32> = []
+    for i in 0..POWERS { words.push(1u32 << i) }
+    let full = sea.pack(bricks_around(f, corner), mut words)
+    o.full = full
+    if full == 0 && o.clean { return }
+    o.clean = full == 0
+    o.device.write_buffer(o.samples, 0, bgpu.bytes_of(words))
+}
+
+/// Just before each tick.
+pub fn Outlet.run(mut o: Outlet) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    if o.columns == 0 && o.full == 0 && !o.fresh { return }
+    o.fresh = false
+    o.send(o.exit)?
+}
+
+/// Between ticks the drops wait in the corner, where no picture shows them.
+pub fn Outlet.hide(mut o: Outlet) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    if o.columns == 0 && o.full == 0 { return }
+    o.fresh = true
+    o.send([bphysics_gpu.DRAIN_PARK; 3])?
+}
+
+pub fn Outlet.send(mut o: Outlet, to: [f32; 3]) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    for a in 0..3u64 { o.rows[13 + a] = to[a] }
+    o.device.write_buffer(o.place, 0, bgpu.bytes_of(o.rows))
+    let encoder = o.device.create_command_encoder()
+    let pass = encoder.begin_compute_pass()
+    o.work.record(mut pass)
+    pass.end(mut encoder)
+    let _ = bcompute_gpu.submit(o.device, move encoder)?
+}

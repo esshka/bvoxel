@@ -1,6 +1,6 @@
 namespace bvoxel.render
 
-priv const UNIFORMS: u32 = 18
+priv const UNIFORMS: u32 = 32
 priv const RIGHT: u32 = 0
 priv const UP: u32 = 1
 priv const FORWARD: u32 = 2
@@ -9,12 +9,22 @@ priv const SUN: u32 = 4
 priv const CENTRE: u32 = 5
 priv const GRID: u32 = 6
 priv const SCREEN: u32 = 7
-// Axes of the water grid in planet space.
+// Axes of the water grid in planet space. After the first one how white the
+// picture is.
 priv const GRID_AXES: u32 = 8
 // Where the picture is in each octave of the ground noise.
 priv const DRIFT: u32 = 11
 // What lies behind this plane stays: normal and distance.
 priv const CUT: u32 = 17
+// The rest is for planets with a climate. Height of the eye over the sea, its
+// distance from the centre, and 1 if it is in the water.
+priv const SEA: u32 = 18
+// Time in seconds, and how much warmer it is than usual.
+priv const CLOCK: u32 = 19
+// Two axes and the middle of each window, with 1 after the last if it is there.
+priv const WINDOWS: u32 = 20
+// Where the picture is in each size of waves.
+priv const SURF: u32 = 29
 
 priv fn rgb(mut k: bcompute.Kernel, c: [f32; 3]) -> bcompute.Vec3 {
     let x = k.f(c[0])

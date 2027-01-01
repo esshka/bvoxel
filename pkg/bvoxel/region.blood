@@ -97,6 +97,9 @@ pub fn Region.limits(r: Region) -> Option<Box> {
     out
 }
 
+/// All bricks with edits.
+pub fn Region.addresses(r: Region) -> Vec<u32> { [leaf.address for leaf in r.leaves] }
+
 /// Supply one uniform word or one whole brick in x + 8*(y + 8*z) order.
 pub fn Region.put(mut r: Region, address: u32, values: [u32])
     requires address < BRICKS && (values.len() == 1 || values.len() == 512) {

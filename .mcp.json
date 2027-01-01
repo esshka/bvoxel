@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "bvoxel": { "command": "node", "args": ["tools/agent.mjs"] }
+  }
+}

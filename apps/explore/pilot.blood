@@ -2,7 +2,7 @@
 namespace explore
 
 /// What the person holds down now, and how the mouse moved since last time.
-@derive(Copy) priv struct Stick {
+@derive(Copy) pub struct Stick {
     ahead: f64 = 0.0
     right: f64 = 0.0
     up: f64 = 0.0
@@ -11,15 +11,17 @@ namespace explore
     tilt: f64 = 0.0
 }
 
-priv struct Pilot {
+pub struct Pilot {
     /// Metres from the centre of the planet.
-    eye: [f64; 3]
+    pub eye: [f64; 3]
     /// Level direction of view.
-    heading: [f64; 3]
-    pitch: f64 = 0.0
-    velocity: [f64; 3] = [0.0, 0.0, 0.0]
+    pub heading: [f64; 3]
+    pub pitch: f64 = 0.0
+    pub velocity: [f64; 3] = [0.0, 0.0, 0.0]
     /// Changed with the wheel.
-    gear: f64 = 1.0
+    pub gear: f64 = 1.0
+    /// Height of the eye over the sea, if there is sea under it.
+    pub sea_m: Option<f64> = .None
     probe: bplanet.Probe
 }
 
@@ -35,13 +37,13 @@ priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-priv fn new_pilot(eye: [f64; 3], towards: [f64; 3]) -> Pilot {
+pub fn new_pilot(eye: [f64; 3], towards: [f64; 3]) -> Pilot {
     let up = unit(eye)
     Pilot { eye, heading: unit(add(towards, up, -dot(towards, up))), probe: bplanet.Probe.new() }
 }
 
-priv fn view_up(p: Pilot) -> [f64; 3] { unit(p.eye) }
-priv fn look(p: Pilot) -> [f64; 3] { add(scaled(p.heading, p.pitch.cos()), view_up(p), p.pitch.sin()) }
+pub fn view_up(p: Pilot) -> [f64; 3] { unit(p.eye) }
+pub fn look(p: Pilot) -> [f64; 3] { add(scaled(p.heading, p.pitch.cos()), view_up(p), p.pitch.sin()) }
 priv fn scaled(v: [f64; 3], s: f64) -> [f64; 3] { [v[0] * s, v[1] * s, v[2] * s] }
 
 /// Height over the ground that the planet had before any dig.
@@ -52,7 +54,9 @@ priv fn height_m(p: Pilot, planet: bplanet.Planet) -> f64 {
 /// Near the ground a walk of a few metres per second, and far from it a speed
 /// that reaches the ground in about the same time from any height.
 priv fn speed_m_s(p: Pilot, planet: bplanet.Planet, fast: bool) -> f64 {
-    std.f64.clamp(height_m(p, planet), 6.0, 3000000.0) * p.gear * (if fast { 4.0f64 } else { 1.0f64 })
+    // Slow at both, the ground of the sea and its surface.
+    let height = std.f64.min(height_m(p, planet), if p.sea_m is .Some(m) { m.abs() } else { std.f64.INFINITY })
+    std.f64.clamp(height, 6.0, 3000000.0) * p.gear * (if fast { 4.0f64 } else { 1.0f64 })
 }
 
 priv fn fly(mut p: Pilot, t: bplanet.Terrain, s: Stick, dt: f64) {
@@ -103,7 +107,7 @@ priv fn rock_normal(t: bplanet.Terrain, mut probe: bplanet.Probe, at: [f64; 3]) 
 }
 
 /// The rock in the middle of the picture, if it is within reach.
-priv fn aim(mut p: Pilot, t: bplanet.Terrain, reach_m: f64) -> Option<[f64; 3]> {
+pub fn aim(mut p: Pilot, t: bplanet.Terrain, reach_m: f64) -> Option<[f64; 3]> {
     let dir = look(p)
     let gone = 0.0f64
     while gone < reach_m {
@@ -116,7 +120,7 @@ priv fn aim(mut p: Pilot, t: bplanet.Terrain, reach_m: f64) -> Option<[f64; 3]> 
     .None
 }
 
-priv fn hole(at: [f64; 3], radius_m: f64) -> bvoxel.Dig {
+pub fn hole(at: [f64; 3], radius_m: f64) -> bvoxel.Dig {
     let q = bvoxel.Point.new((at[0] * 1024.0).to_i64(), (at[1] * 1024.0).to_i64(), (at[2] * 1024.0).to_i64())
     bvoxel.Dig { from: q, to: q, radius: (radius_m * 1024.0).to_u32() }
 }

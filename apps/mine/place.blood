@@ -1,7 +1,9 @@
 /// Where the mine is, and what is dug there. Local metres, +Y up.
 namespace mine
 
-priv const EARTH: bplanet.Planet = bplanet.Planet { seed: 20270101 }
+priv const EARTH: bplanet.Planet = bplanet.Planet { seed: 20270101, snowy: false }
+/// The world of a new save directory of explore.
+priv const LIVING: bvoxel.world.Living = bvoxel.world.Living { sea_m: 1200.0 }
 priv const BASIN_R: f64 = 3.2
 priv const WATER_TOP: f64 = -0.6
 

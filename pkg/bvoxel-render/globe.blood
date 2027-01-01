@@ -1,0 +1,102 @@
+/// The sea and the climate of a planet on the GPU.
+namespace bvoxel.render
+
+/// What the pictures of a planet with a climate need.
+pub struct Globe {
+    pub radius_m: f64
+    /// Height of the sea over the radius.
+    pub sea_m: f64
+    pub warmer_c: f64 = 0.0
+    /// All rows from bclimate.Atlas.face_row.
+    pub faces: Vec<u8>
+}
+
+priv struct Ball {
+    radius_m: f64
+    sea_m: f64
+    warmer_c: f64
+    faces: bgpu.TextureView
+    windows: [bgpu.TextureView; 3]
+    shown: [Option<bclimate.Window>; 3]
+    smooth: bgpu.Sampler
+}
+
+priv fn picture(d: bgpu.Device, mut resources: bgpu.Scope, format: bgpu_types.TextureFormat, width: u64, height: u64) -> bgpu.TextureView
+    needs { bgpu.Gpu, std.Log } {
+    let texture = resources.keep(d.create_texture(size: .{ width: width.to_u32(), height: height.to_u32() }, format: format,
+        usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST))
+    resources.keep(d.create_view(texture))
+}
+
+priv fn upload(d: bgpu.Device, to: bgpu.TextureView, pixels: [u8], width: u64, height: u64) needs { bgpu.Gpu, std.Log } {
+    assert pixels.len() % (width * height) == 0
+    let row = (pixels.len() / height).to_u32()
+    d.write_texture(to.texture().as_image_copy(), pixels, .{ bytes_per_row: .Some(row) }, .{ width: width.to_u32(), height: height.to_u32() })
+}
+
+priv fn open_ball(d: bgpu.Device, mut resources: bgpu.Scope, g: Globe) -> Ball needs { bgpu.Gpu, std.Log } {
+    let faces = picture(d, mut resources, .Rg8Unorm, bclimate.FACES_WIDTH, bclimate.FACES_HEIGHT)
+    upload(d, faces, g.faces, bclimate.FACES_WIDTH, bclimate.FACES_HEIGHT)
+    let size = bclimate.WINDOW
+    let windows = [picture(d, mut resources, .R8Unorm, size, size), picture(d, mut resources, .R8Unorm, size, size), picture(d, mut resources, .R8Unorm, size, size)]
+    let smooth = resources.keep(d.create_sampler(mag_filter: .Linear, min_filter: .Linear))
+    Ball { radius_m: g.radius_m, sea_m: g.sea_m, warmer_c: g.warmer_c, faces, windows, shown: [.None; 3], smooth }
+}
+
+priv fn ball_entries() -> Vec<bgpu_types.BindGroupLayoutEntry> {
+    let visibility = bgpu_types.ShaderStages.FRAGMENT
+    let texture: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false }
+    [uniform_entry(), .{ binding: 1, visibility, ty: texture }, .{ binding: 2, visibility, ty: texture }, .{ binding: 3, visibility, ty: texture },
+     .{ binding: 4, visibility, ty: texture }, .{ binding: 5, visibility, ty: .Sampler(.Filtering) }]
+}
+
+priv fn ball_bindings(view_: bgpu.Buffer, b: Ball) -> Vec<bgpu.BindGroupEntry> {
+    [uniform_binding(view_), .{ binding: 1, resource: .TextureView(b.faces) }, .{ binding: 2, resource: .TextureView(b.windows[0]) },
+     .{ binding: 3, resource: .TextureView(b.windows[1]) }, .{ binding: 4, resource: .TextureView(b.windows[2]) },
+     .{ binding: 5, resource: .Sampler(b.smooth) }]
+}
+
+/// Shows the fine shape of the sea around a place. The one of the same scale
+/// before goes.
+pub fn Renderer.put_window(mut r: Renderer, w: bclimate.Window, pixels: [u8]) needs { bgpu.Gpu, std.Log } {
+    let .Some(ball) = r.ball else { return }
+    let i = w.scale.to_u64()
+    upload(r.device, ball.windows[i], pixels, bclimate.WINDOW, bclimate.WINDOW)
+    ball.shown[i] = .Some(w)
+    r.ball = .Some(ball)
+}
+
+// How fast the waves go, in metres per second.
+priv const DRIFTING: [[f64; 3]; 3] = [[0.31, 0.22, -0.27], [-0.55, 0.47, 0.61], [1.3, -0.9, 1.1]]
+
+priv fn push_ball(mut out: Vec<f32>, l: Lens, c: Camera, s: Scene, ball: Option<Ball>) {
+    let .Some(b) = ball else {
+        while out.len() < UNIFORMS.to_u64() * 4 { out.push(0.0) }
+        return
+    }
+    let radius = (c.eye[0] * c.eye[0] + c.eye[1] * c.eye[1] + c.eye[2] * c.eye[2]).sqrt()
+    push_row(mut out, [(radius - b.radius_m - b.sea_m).to_f32(), radius.to_f32(), if s.in_sea { 1.0 } else { 0.0 }], 0.0)
+    push_row(mut out, [s.time_s.to_f32(), b.warmer_c.to_f32(), 0.0], 0.0)
+    for w in b.shown {
+        if w is .Some(x) {
+            push_row(mut out, narrow(x.x), 0.0)
+            push_row(mut out, narrow(x.y), 0.0)
+            push_row(mut out, narrow(x.z), 1.0)
+        } else {
+            for _ in 0..2u32 { push_row(mut out, [0.0, 0.0, 0.0], 0.0) }
+            push_row(mut out, [0.0, 1.0, 0.0], 0.0)
+        }
+    }
+    let at: [i64; 3] = [l.anchor.cell.x, l.anchor.cell.y, l.anchor.cell.z]
+    for k in 0..SWELL.len() {
+        let drift: [f32; 3] = [0.0; 3]
+        for i in 0..3u64 { drift[i] = ((0.25 * at[i].to_f64() + s.time_s * DRIFTING[k][i]) / SWELL[k][0].to_f64()).rem_euclid(WAVES.to_f64()).to_f32() }
+        push_row(mut out, drift, 0.0)
+    }
+}
+
+// The root of a depth in parts of 64 km, see terrain_vertex.
+priv fn packed_depth(m: f64) -> u16 {
+    let part = (m.abs() / DEEPEST_M.to_f64()).sqrt()
+    snorm((if m < 0.0 { -part } else { part }).to_f32())
+}

@@ -52,3 +52,20 @@ test "you dig where you look, and a held button makes a tunnel" {
         assert height_m(p, t.planet()) < -2.0
     }
 }
+
+test "a flight over a pole and the date line never turns the picture at once" {
+    let t = small()
+    for (from, towards) in [([0.02f64, 1.0, 0.0], [-1.0f64, 0.0, 0.0]), ([-1.0, 0.0, 0.02], [0.0, 0.0, -1.0])] {
+        let p = new_pilot(over(t, from, 40.0), towards)
+        let (start, last) = (p.eye, look(p))
+        for _ in 0..240 {
+            fly(mut p, t, Stick { ahead: 1.0, up: 0.3 }, 1.0 / 60.0)
+            let now = look(p)
+            assert dot(now, last) > 0.99995
+            last = now
+        }
+        // It went to the other side.
+        let axis = if from[1] > 0.5 { 0u64 } else { 2u64 }
+        assert start[axis] > 0.0 && p.eye[axis] < 0.0
+    }
+}

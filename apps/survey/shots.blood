@@ -1,0 +1,117 @@
+namespace survey
+
+priv const WIDTH: u32 = 1280
+priv const HEIGHT: u32 = 720
+priv const FOV: f32 = 1.05
+
+/// One planet with everything that a picture needs.
+priv struct Studio { terrain: bplanet.Terrain, view_: bvoxel.world.View, geography: bvoxel.world.Geography, flood: bvoxel.world.Flood, dir: str }
+
+priv fn camera(s: bvoxel.world.Stand) -> bvoxel.render.Camera { bvoxel.render.Camera { eye: s.eye, forward: s.forward, up: s.up, fov_y: FOV } }
+
+priv fn shoot(mut r: bvoxel.render.Renderer, mut s: Studio, c: bvoxel.render.Camera, sun: [f64; 3], name: str)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let _ = s.view_.finish(s.terrain, bvoxel.world.Lens { eye: c.eye, height_px: HEIGHT.to_f64(), fov_y: c.fov_y.to_f64() })
+    for w in s.geography.finish(c.eye) { r.put_window(w.window, w.pixels) }
+    if s.flood.finish(s.terrain, s.geography) is .Some(box) { s.view_.touch(box) }
+    for n in s.view_.take_changes() { if s.view_.mesh(n) is .Some(m) { r.put(n, m, s.flood.shore(s.geography, n, m))? } else { r.drop(n) } }
+    let height = s.geography.height_m(c.eye)
+    let space = std.f64.smoothstep(15000.0, 150000.0, height)
+    let scene = bvoxel.render.Scene { sun: bvoxel.Frame.at(c.eye).direction(sun), haze_m: std.f64.max(6000.0, 20.0 * height).to_f32(), space: space.to_f32(), in_sea: s.geography.in_sea(c.eye) || s.flood.holds(s.geography, c.eye) }
+    let image = r.draw(c, scene)?
+    std.sys.Fs.write("${s.dir}/$name.png", bvoxel.render.png(WIDTH, HEIGHT, image))?
+}
+
+priv const SUN: [f64; 3] = [0.45, 0.75, 0.5]
+
+/// The route of a first visit, and one way down to the bay. A03.
+priv fn shoot_route(mut r: bvoxel.render.Renderer, mut s: Studio) needs { bgpu.Gpu, std.Log, std.sys.Fs, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let number = 1u32
+    for p in explore.route() {
+        shoot(mut r, mut s, camera(s.geography.stand(p.spot)), SUN, "route-${if number < 10 { "0" } else { "" }}$number-${p.name}")?
+        number += 1
+    }
+    number = 1
+    for height_m in [6000000.0f64, 1200000.0, 250000.0, 50000.0, 10000.0, 2000.0] {
+        shoot(mut r, mut s, camera(s.geography.stand(.{ lat: 1.591, lon: -4.014, height_m, tilt: -90.0 })), SUN, "down-$number")?
+        number += 1
+    }
+}
+
+priv fn dig(mut s: Studio, d: bvoxel.Dig) needs { std.tasks.Tasks } {
+    let _ = s.terrain.dig(d)
+    let c = bvoxel.world.Change { revision: 1, box: d.reach() }
+    s.view_.invalidate(s.terrain, c)
+    s.flood.publish(s.terrain, s.geography.living(), c)
+}
+
+/// A06: a dry basin under the sea level, and a shaft under it at the coast.
+priv fn shoot_dry(mut r: bvoxel.render.Renderer, mut s: Studio, mut report: Report)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let planet = s.terrain.planet()
+    let bay = (bvoxel.world.Spot { lat: 1.591, lon: -4.014, height_m: 0.0 }).direction()
+    let _ = s.geography.finish(scaled(bay, planet.radius_m + 1300.0))
+    if find_near(s.geography, bay, { h, w => h < -6.0 && w == bclimate.HOLLOW }) is .Some(p) {
+        let _ = s.geography.finish(scaled(p, planet.radius_m + 1300.0))
+        let at = bvoxel.world.degrees(p)
+        report.check("A06", !s.geography.is_sea(p) && s.geography.ground_m(p) < 0.0, "a closed basin stays dry: ${told(s.geography, "basin", p)}")?
+        shoot(mut r, mut s, camera(s.geography.stand(.{ lat: at.0 - 0.02, lon: at.1, height_m: 900.0, tilt: -22.0 })), SUN, "dry-1-basin")?
+    } else { report.check("A06", false, "no closed basin near the bay")? }
+    report.check("A06", s.geography.is_sea(bay) == (s.geography.ground_m(bay) < 0.0), told(s.geography, "bay", bay))?
+
+    if find_near(s.geography, bay, { h, w => h > 2.0 && h < 4.0 && w == bclimate.SHORE }) is .Some(p) {
+        let f = bvoxel.Frame.at(scaled(p, planet.radius_m + planet.height_m(p[0] * planet.radius_m, p[1] * planet.radius_m, p[2] * planet.radius_m)))
+        dig(mut s, bvoxel.Dig { from: f.quanta(0.0, 0.0, 0.0), to: f.quanta(0.0, -16.0, 0.0), radius: 3000 })
+        dig(mut s, bvoxel.Dig { from: f.quanta(0.0, -14.0, 0.0), to: f.quanta(14.0, -16.0, 0.0), radius: 2600 })
+        let low = f.to_planet(1.0, -14.5, 0.0)
+        report.check("A06", s.geography.above_sea_m(low) < -5.0 && !s.geography.in_sea(low), "a shaft at the coast is dry ${whole(-s.geography.above_sea_m(low))} m under the sea")?
+        let down: bvoxel.render.Camera = .{ eye: f.to_planet(0.0, 9.0, 7.0), forward: f.direction([0.0, -0.8, -0.6]), up: f.y, fov_y: FOV }
+        shoot(mut r, mut s, down, SUN, "dry-2-shaft")?
+        let inner: bvoxel.render.Camera = .{ eye: f.to_planet(12.0, -15.6, 0.0), forward: f.direction([-1.0, 0.1, 0.0]), up: f.y, fov_y: FOV }
+        shoot(mut r, mut s, inner, [-0.3, 0.9, 0.0], "dry-3-in-the-shaft")?
+        // Now a way for the sea.
+        let .Some(q) = find_near(s.geography, p, { h, w => h < -4.0 && w == bclimate.SEA }) else { return report.check("A06", false, "no sea near the shaft")? }
+        let deep = scaled(q, planet.radius_m + explore.SEA_M - 2.5)
+        let clock = std.time.Timer.start()
+        dig(mut s, bvoxel.Dig { from: bvoxel.Point.new((1024.0 * deep[0]).to_i64(), (1024.0 * deep[1]).to_i64(), (1024.0 * deep[2]).to_i64()), to: f.quanta(0.0, -6.5, 0.0), radius: 1500 })
+        let dug = clock.elapsed_ns()
+        let _ = s.flood.finish(s.terrain, s.geography)
+        let spent = clock.elapsed_ns() - dug
+        s.view_.touch(bvoxel.Box { lo: bvoxel.Point.new(-99999999, -99999999, -99999999), hi: bvoxel.Point.new(99999999, 99999999, 99999999) })
+        report.check("A06", s.flood.holds(s.geography, low), "a tunnel of ${whole(length_of(f.to_local(deep)))} m to the sea fills the shaft, ${s.flood.samples() / 64} cubic metres in ${(spent / 1000).to_f64() / 1000.0} ms")?
+        shoot(mut r, mut s, down, SUN, "dry-4-flooded")?
+        shoot(mut r, mut s, inner, [-0.3, 0.9, 0.0], "dry-5-in-the-flooded-shaft")?
+    } else { report.check("A06", false, "no low coast near the bay")? }
+}
+
+/// A08: a cut through soil and rock in two kinds of land.
+priv fn shoot_cuts(mut r: bvoxel.render.Renderer, mut s: Studio, mut report: Report)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let planet = s.terrain.planet()
+    for name in ["wet-side", "peak"] {
+        for p in explore.route() {
+            if p.name != name { continue }
+            let q = scaled(p.spot.direction(), planet.radius_m)
+            let f = bvoxel.Frame.at(scaled(p.spot.direction(), planet.radius_m + planet.height_m(q[0], q[1], q[2])))
+            dig(mut s, bvoxel.Dig { from: f.quanta(-5.0, 0.0, 0.0), to: f.quanta(5.0, 0.0, 0.0), radius: 3500 })
+            dig(mut s, bvoxel.Dig { from: f.quanta(0.0, -2.0, 0.0), to: f.quanta(0.0, -9.0, 0.0), radius: 2000 })
+            let probe = bplanet.Probe.new()
+            let kinds: Set<u16> = Set.new()
+            for k in 0..28u32 {
+                let w = f.to_planet(0.0, 1.5 - 0.35 * k.to_f64(), -3.9)
+                let at = bvoxel.Point.new((4.0 * w[0]).round().to_i64(), (4.0 * w[1]).round().to_i64(), (4.0 * w[2]).round().to_i64())
+                if s.terrain.sample(mut probe, at) < 0 { let _ = kinds.insert(s.terrain.material(mut probe, at)) }
+            }
+            let cubes: Set<bvoxel.Point> = Set.new()
+            for b in (bvoxel.Dig { from: f.quanta(-5.0, 0.0, 0.0), to: f.quanta(5.0, 0.0, 0.0), radius: 3500 }).bricks() { let _ = cubes.insert(b) }
+            report.check("A08", !kinds.contains(bplanet.SNOW) && kinds.contains(bplanet.SOIL) && kinds.contains(bplanet.DIRT) && kinds.contains(bplanet.ROCK) && cubes.len() > 1, "the cut at $name goes through ${cubes.len()} bricks and its wall has the materials ${kinds.items_view().to_vec()} of the planet, none of them snow")?
+            let c: bvoxel.render.Camera = .{ eye: f.to_planet(1.0, 4.0, 9.0), forward: f.direction([-0.1, -0.62, -0.78]), up: f.y, fov_y: FOV }
+            shoot(mut r, mut s, c, [0.2, 0.9, -0.3], "cut-$name")?
+            let inner: bvoxel.render.Camera = .{ eye: f.to_planet(0.0, -8.0, 0.0), forward: f.direction([0.0, 1.0, 0.05]), up: f.direction([1.0, 0.0, 0.0]), fov_y: 1.6 }
+            shoot(mut r, mut s, inner, [0.2, 0.9, -0.3], "cut-$name-from-below")?
+        }
+    }
+}
+
+priv fn length_of(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
+priv fn scaled(a: [f64; 3], s: f64) -> [f64; 3] { [a[0] * s, a[1] * s, a[2] * s] }

@@ -13,6 +13,36 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ### Added
 
+- A sea and a climate for new worlds. `bclimate`: where the sea can come to, down
+  to places of 50 m, and wind, rain, warmth and nine kinds of land.
+- `bvoxel_world`: `Profile` and `Living` say what a world is made of, and
+  `saved_profile` reads it from a save. `Geography` has the sea and the climate
+  of a planet and follows the eye. `Spot` is a camera that anybody can find again.
+- `bvoxel_render`: a `Globe` for `Renderer.open` and `Renderer.put_window`. The
+  sea has shallows, waves and a view from below. What covers the ground is worked
+  out for each pixel and never part of the rock.
+- `explore`: a route of eleven places with the key **G**, `--place`, `--seed`,
+  `--sea`, `--warmer`, `--no-sea` and `--rounds`. If the usual start is under the
+  sea you begin at the next good land. A save that does not open is explained in
+  words and never changed.
+- `survey`: checks the sea and the climate, and takes the pictures of the route.
+  `--look` can show the digs of a saved world.
+- The sea fills what somebody dug below its height, if there is a way for it.
+  `bvoxel_world`: `Flood`, `View.touch` and `Geography.spot`. `bvoxel_render`: a
+  fourth argument for `Renderer.put`, and `Scene.flash`.
+- `agent`: the game as a server of the Model Context Protocol, with one world that
+  stays open. Look, play, dig, pour, probe, slice, rewind and verify. It shares
+  `Game` with `explore`. `tools/agent.mjs` starts it, and again after each build.
+  It needs the packages `mcp` and `mcp.stdio` of Blood, see `package.lock`.
+- Poured water that reaches the sea becomes a part of it. `bvoxel_pool`:
+  `Pool.meet_sea`, `meet_flood`, `is_near` and `drops`. `bvoxel_world`:
+  `Flood.pack`. In the sea and through it `explore` pours no water.
+- `exchange`: checks what water, crate, rock and sea do to each other.
+- `explore`: a photo with the key **P** or F12. The file has the world and the
+  camera as a comment. `bvoxel_render.png` takes such a comment.
+- `bplanet`: `Planet.heights` for many points at once, `Planet.height_near`, and
+  `Planet.snowy`. `bvoxel_store`: `identity`.
+
 - A landing page for GitHub Pages, and guides for integration, design and
   measurements in `docs/`.
 - `make mac-app` and `make bundle`: `explore` as an application for macOS.
@@ -29,6 +59,13 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ### Changed
 
+- `World.open` takes a `Profile` and not a `Planet`. Worlds of version 0.1 open as
+  before, without a sea, and every sample and picture of them is the same.
+- New worlds have soil and not snow on high ground. Snow now comes from the climate.
+- `explore` keeps its holes in `saves/living`, the app for macOS in `living`.
+- `bvoxel.surface` asks for a `Rock` at both ends of an edge, and a `Vertex` knows
+  the height of the first ground there. `Cube.material` is now `Cube.rock`.
+
 - The view is 5 to 19 times faster with many threads, and its first load 10 to 14
   times. On one thread it is 7 to 18 times. Meshes, saves and the generator are
   the same to the last bit. See [the measurements](docs/benchmarks.md).
@@ -39,6 +76,11 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
   namespaces `bcompute.gpu`, `mpm.gpu` and `bphysics.gpu` are now `bcompute_gpu`,
   `mpm_gpu` and `bphysics_gpu`, also in the API of `bvoxel_gpu`.
 - `make` puts programs into `build/`. `out/` only has what they write.
+
+### Fixed
+
+- On a slope the drops that `bvoxel_pool` does not use came out of the rock as
+  extra water.
 
 ## [0.1.0] - 2027-01-01
 

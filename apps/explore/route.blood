@@ -1,0 +1,26 @@
+/// Places of the world that explore makes, in the order of a first visit.
+/// The key G goes to the next one, and --place to one by its name.
+namespace explore
+
+pub struct Place { pub name: str, pub about: str, pub spot: bvoxel.world.Spot }
+
+priv fn place(name: str, about: str, spot: bvoxel.world.Spot) -> Place { Place { name: name.clone(), about: about.clone(), spot } }
+
+pub fn route() -> Vec<Place> {
+    [place("orbit", "An island continent, dry in the west and wet in the east", .{ lat: 2.0, lon: -128.0, height_m: 7500000.0, tilt: -88.0 }),
+     place("bay", "A bay with islands, 100 km from the start", .{ lat: 1.575, lon: -3.995, height_m: 2600.0, turn: 25.0, tilt: -32.0 }),
+     place("shore", "The beach of the bay", .{ lat: 1.5812, lon: -4.0095, height_m: 5.0, turn: 205.0, tilt: -9.0 }),
+     place("wet-side", "Rain forest, where the wind comes from the sea", .{ lat: 2.23, lon: -126.45, height_m: 260.0, turn: 100.0, tilt: -14.0 }),
+     place("dry-side", "Savanna at the same height behind the mountains", .{ lat: 2.23, lon: -134.88, height_m: 260.0, turn: 280.0, tilt: -14.0 }),
+     place("peak", "Ice at 7 km, at the latitude of the next place", .{ lat: 33.63, lon: -37.85, height_m: 900.0, turn: 30.0, tilt: -16.0 }),
+     place("lowland", "Steppe near the sea", .{ lat: 33.63, lon: -18.87, height_m: 260.0, turn: 30.0, tilt: -14.0 }),
+     place("coast", "Forest at the sea", .{ lat: -15.35, lon: 107.46, height_m: 260.0, turn: 60.0, tilt: -14.0 }),
+     place("inland", "Savanna 1,500 km from that coast", .{ lat: -15.35, lon: 93.40, height_m: 260.0, turn: 60.0, tilt: -14.0 }),
+     place("date-line", "Where the longitude jumps from 180 to -180", .{ lat: 24.26, lon: 180.0, height_m: 1500.0, turn: 0.0, tilt: -20.0 }),
+     place("pole", "The north pole", .{ lat: 90.0, lon: 0.0, height_m: 400.0, turn: 0.0, tilt: -14.0 })]
+}
+
+test "every place has its own name" {
+    let names: Set<str> = Set.new()
+    for p in route() { assert names.insert(p.name.clone()) && p.spot.height_m > 0.0 }
+}

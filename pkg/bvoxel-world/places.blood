@@ -1,0 +1,77 @@
+/// Cameras over places that anybody can find again.
+namespace bvoxel.world
+
+@derive(Copy) pub struct Spot {
+    /// Degrees to the north, and around from +X towards +Z.
+    pub lat: f64
+    pub lon: f64
+    /// Over the sea or the ground, whatever is higher.
+    pub height_m: f64
+    /// Degrees from north to the right, and up.
+    pub turn: f64 = 0.0
+    pub tilt: f64 = -10.0
+}
+
+/// An eye in planet metres with two directions of unit length.
+@derive(Copy) pub struct Stand { pub eye: [f64; 3], pub forward: [f64; 3], pub up: [f64; 3] }
+
+priv fn scaled(a: [f64; 3], s: f64) -> [f64; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+priv fn plus(a: [f64; 3], b: [f64; 3], s: f64) -> [f64; 3] { [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]] }
+
+pub fn Spot.direction(s: Spot) -> [f64; 3] {
+    let (a, b) = (s.lat * std.f64.PI / 180.0, s.lon * std.f64.PI / 180.0)
+    [a.cos() * b.cos(), a.sin(), a.cos() * b.sin()]
+}
+
+/// The latitude and longitude of a direction, in degrees.
+pub fn degrees(p: [f64; 3]) -> (f64, f64) {
+    let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    (std.f64.asin(std.f64.clamp(p[1] / r, -1.0, 1.0)) * 180.0 / std.f64.PI, std.f64.atan2(p[2], p[0]) * 180.0 / std.f64.PI)
+}
+
+/// Height of an eye over the sea or the ground, whatever is higher there.
+/// Below 0 in the water or in a hole.
+pub fn Geography.height_m(g: Geography, eye: [f64; 3]) -> f64 {
+    let ground = g.ground_m(eye)
+    g.above_sea_m(eye) - (if ground < 0.0 && g.is_sea(eye) { 0.0 } else { ground })
+}
+
+/// Whether an eye is in the water of the sea, over its natural ground. See
+/// Flood.holds for what somebody dug.
+pub fn Geography.in_sea(g: Geography, eye: [f64; 3]) -> bool {
+    let over = g.above_sea_m(eye)
+    over < 0.0 && over > g.ground_m(eye) && g.is_sea(eye)
+}
+
+/// The camera of an eye that looks along `forward`, for Geography.stand.
+pub fn Geography.spot(g: Geography, eye: [f64; 3], forward: [f64; 3]) -> Spot {
+    let (lat, lon) = degrees(eye)
+    let s = g.stand(.{ lat, lon, height_m: 0.0, tilt: 0.0 })
+    let up = Spot.direction(.{ lat, lon, height_m: 0.0 })
+    let north = s.forward
+    let right: [f64; 3] = [north[1] * up[2] - north[2] * up[1], north[2] * up[0] - north[0] * up[2], north[0] * up[1] - north[1] * up[0]]
+    let along: [f64; 3] = [0.0; 3]
+    for a in 0..3u64 {
+        along[0] += forward[a] * north[a]
+        along[1] += forward[a] * right[a]
+        along[2] += forward[a] * up[a]
+    }
+    let degree = 180.0 / std.f64.PI
+    Spot { lat, lon, height_m: g.height_m(eye), turn: degree * std.f64.atan2(along[1], along[0]), tilt: degree * std.f64.asin(std.f64.clamp(along[2], -1.0, 1.0)) }
+}
+
+/// Near a pole any direction can be north.
+pub fn Geography.stand(g: Geography, s: Spot) -> Stand {
+    let up = s.direction()
+    let ground = g.ground_m(up)
+    let low = if ground < 0.0 && g.is_sea(up) { 0.0 } else { ground }
+    let b = s.lon * std.f64.PI / 180.0
+    let north: [f64; 3] = [-up[1] * b.cos(), (1.0 - up[1] * up[1]).sqrt(), -up[1] * b.sin()]
+    let right: [f64; 3] = [north[1] * up[2] - north[2] * up[1], north[2] * up[0] - north[0] * up[2], north[0] * up[1] - north[1] * up[0]]
+    let (t, p) = (s.turn * std.f64.PI / 180.0, s.tilt * std.f64.PI / 180.0)
+    let ahead = plus(scaled(north, t.cos()), right, t.sin())
+    Stand {
+        eye: scaled(up, g.planet.radius_m + g.living.sea_m + low + s.height_m),
+        forward: plus(scaled(ahead, p.cos()), up, p.sin()), up: plus(scaled(ahead, -p.sin()), up, p.cos()),
+    }
+}

@@ -34,6 +34,9 @@ pub const SNOW: u16 = 6
     pub seed: u64
     pub radius_m: f64 = 6371000.0
     pub relief_m: f64 = 4200.0
+    /// Puts a layer of snow on all high ground, as worlds without a climate
+    /// have it. Where there is a climate the ground is soil, and snow lies on it.
+    pub snowy: bool = true
 }
 
 pub fn Planet.valid(p: Planet) -> bool {
@@ -60,7 +63,8 @@ pub fn Planet.height_m(p: Planet, x: f64, y: f64, z: f64) -> f64 {
     p.height_near(mut probe, x, y, z)
 }
 
-priv fn Planet.height_near(p: Planet, mut probe: Probe, x: f64, y: f64, z: f64) -> f64 {
+/// The same with a probe from the points before.
+pub fn Planet.height_near(p: Planet, mut probe: Probe, x: f64, y: f64, z: f64) -> f64 {
     let r = (x * x + y * y + z * z).sqrt()
     if r < 1.0 { return 0.0 }
     let f = 2.0 / r
@@ -133,7 +137,7 @@ priv fn depth_m(p: Planet, x: f64, y: f64, z: f64, height: f64, slack_m: f64) ->
 
 // The material near the ground. Deeper there can be veins.
 priv fn skin(p: Planet, height: f64, depth: f64) -> Option<u16> {
-    if depth < 0.6 { return .Some(if height > 0.55 * p.relief_m { SNOW } else { SOIL }) }
+    if depth < 0.6 { return .Some(if p.snowy && height > 0.55 * p.relief_m { SNOW } else { SOIL }) }
     if depth < 2.5 { .Some(DIRT) } else { .None }
 }
 

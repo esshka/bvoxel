@@ -1,0 +1,274 @@
+/// Digs, and everything about the ground that no picture tells.
+namespace agent
+
+/// Digs at once. Without to_pixel, to_geo and by it is a ball.
+@derive(std.Json, std.JsonSchema) pub struct Bore {
+    /// Where it starts: a pixel of the last picture. Without pixel and geo the middle.
+    pixel: Option<Vec<f64>> = .None
+    geo: Option<Vec<f64>> = .None
+    /// Where a tunnel ends.
+    to_pixel: Option<Vec<f64>> = .None
+    to_geo: Option<Vec<f64>> = .None
+    /// The end as [east, up, north] in metres from the start. [0, -10, 0] is a shaft.
+    by: Option<Vec<f64>> = .None
+    radius_m: f64 = 1.5
+}
+
+/// Points to ask about.
+@derive(std.Json, std.JsonSchema) pub struct Probe {
+    /// Pixels of the last picture, [[x, y], ...]. Without pixels and points the middle.
+    pixels: Vec<Vec<f64>> = []
+    /// Points as [[latitude, longitude, metres over the sea], ...].
+    points: Vec<Vec<f64>> = []
+}
+
+/// A picture of the ground in letters.
+@derive(std.Json, std.JsonSchema) pub struct Slice {
+    /// The middle: a pixel of the last picture. Without pixel and geo the middle of it.
+    pixel: Option<Vec<f64>> = .None
+    geo: Option<Vec<f64>> = .None
+    /// Where the right side of the section goes, in degrees from north. Usually the right side of the camera.
+    turn: Option<f64> = .None
+    width_m: f64 = 30.0
+    /// How far it goes up and down from the middle.
+    up_m: f64 = 6.0
+    down_m: f64 = 10.0
+    /// Metres of a letter. The rock has samples every 0.25 m.
+    cell_m: f64 = 0.5
+    /// A level map at the height of the middle, with north at the top.
+    map: bool = false
+}
+
+@derive(std.Json, std.JsonSchema) pub struct Verify {}
+
+priv fn quanta(p: [f64; 3]) -> bvoxel.Point { bvoxel.Point.new((1024.0 * p[0]).round().to_i64(), (1024.0 * p[1]).round().to_i64(), (1024.0 * p[2]).round().to_i64()) }
+
+// Samples of air around a dig.
+priv fn air_in(t: bplanet.Terrain, bricks: [bvoxel.Point]) -> u64 needs { std.tasks.Tasks } {
+    let out = 0u64
+    for n in std.tasks.par_map_dynamic(bricks, 8, { b => {
+        let count = 0u64
+        for w in t.brick(b) { if bvoxel.distance_q(w) >= 0 { count += 1 } }
+        count
+    } }) { out += n }
+    out
+}
+
+// East, up and north at a point.
+priv fn axes(p: [f64; 3]) -> [[f64; 3]; 3] {
+    let up = unit(p)
+    let pole: [f64; 3] = [0.0, 1.0, 1.0e-9]
+    let north = unit(plus(pole, up, -dot(pole, up)))
+    [cross(north, up), up, north]
+}
+
+pub fn Session.bore(mut s: Session, a: Bore) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    if a.radius_m < 0.1 || a.radius_m > 32.0 { fail Wrong { message: "radius_m is between 0.1 and 32." } }
+    let from = s.target(a.geo, a.pixel)?
+    let to = from
+    if a.to_geo.is_some() || a.to_pixel.is_some() { to = s.target(a.to_geo, a.to_pixel)? } else if a.by is .Some(b) {
+        if b.len() != 3 { fail Wrong { message: "by needs three numbers: east, up, north." } }
+        let e = axes(from)
+        to = plus(plus(plus(from, e[0], b[0]), e[1], b[1]), e[2], b[2])
+    }
+    let d = bvoxel.Dig { from: quanta(from), to: quanta(to), radius: (1024.0 * a.radius_m).round().to_u32() }
+    let size = length(plus(to, from, -1.0))
+    if size > 20000.0 || !d.valid() { fail Wrong { message: "A tunnel is 20 km long at most." } }
+    let bricks = if size * a.radius_m * a.radius_m < 50000.0 { d.bricks() } else { [] }
+    let before = air_in(s.game.world.terrain(), bricks)
+    let wet = if s.game.land is .Some(l) { l.flood.samples() } else { 0 }
+    let _ = s.game.dig(d)?
+    s.note_dig(d)
+    s.game.settle(s.notes.height)?
+    s.write_notes()?
+    let gone = air_in(s.game.world.terrain(), bricks) - before
+    let full = if s.game.land is .Some(l) { l.flood.samples() } else { 0 }
+    let lines: Vec<str> = ["dug ${if size > 0.0 { "a tunnel of ${rounded(size, 100.0)} m" } else { "a ball" }} from geo ${s.geo(from)} to ${s.geo(to)}, radius ${a.radius_m} m. ${if bricks.is_empty() { "" } else { "${rounded(gone.to_f64() / 64.0, 10.0)} cubic metres of rock are gone. " }}Dig ${s.notes.digs.len()} since the start."]
+    if length(plus(from, s.game.pilot.eye, -1.0)) > 2000.0 { lines.push("The camera is far away. Go there with look before you ask about the sea in it.") }
+    if full > wet { lines.push("The sea came in: ${rounded((full - wet).to_f64() / 64.0, 10.0)} cubic metres, also in caves beside it.") }
+    Answer { lines }
+}
+
+priv fn water_name(w: u8) -> str {
+    if w == bclimate.SEA { "sea" } else if w == bclimate.SHORE { "shore" } else if w == bclimate.LAND { "land" } else { "hollow" }
+}
+
+pub fn Session.point(s: Session, p: [f64; 3], name: str) -> Vec<str> {
+    let t = s.game.world.terrain()
+    let probe = bplanet.Probe.new()
+    let planet = t.planet()
+    let q = sample_at(p)
+    let d = t.distance_m(mut probe, p)
+    let first = length(p) - planet.radius_m - planet.height_m(p[0], p[1], p[2])
+    let was = planet.distance_m(p[0], p[1], p[2])
+    let out: Vec<str> = ["$name at geo ${s.geo(p)}: ${if d < 0.0 { "${name_of(t.material(mut probe, q))}, ${rounded(-d, 1000.0)} m deep in the rock" } else { "air, ${rounded(d, 1000.0)} m from the rock" }}${if d >= 0.0 && was < 0.0 { ", somebody dug here" } else { "" }}"]
+    let b = q.div_floor(8)
+    out.push("  ${rounded(first.abs(), 100.0)} m ${if first < 0.0 { "under" } else { "over" }} the first ground. Sample ${q.x} ${q.y} ${q.z}, brick ${b.x} ${b.y} ${b.z}${if t.has_brick(b) { " changed by digs" } else { "" }}, planet metres ${rounded(p[0], 1000.0)} ${rounded(p[1], 1000.0)} ${rounded(p[2], 1000.0)}")
+    if s.game.land is .Some(l) {
+        let g: view bvoxel.world.Geography = l.geography
+        out.push("  charts of the sea at 3 km, 400 m and 50 m: ${water_name(g.water(0, p))}, ${water_name(g.water(1, p))}, ${water_name(g.water(2, p))}. The ground here is ${rounded(g.ground_m(p), 100.0)} m over the sea. ${if g.in_sea(p) { "In the sea" } else if l.flood.holds(g, p) { "In water that came through a dig" } else { "No sea water" }}")
+        out.push("  flood: ${l.flood.about(q)}")
+        let c = g.climate(p)
+        out.push("  ${g.biome(p)}, ${rounded(c.warmth_c, 10.0)} degrees, moisture ${rounded(c.moisture, 10.0)} of 254")
+    }
+    // The finest cube that has the point.
+    for x in s.game.view_.pieces() {
+        let box = x.node.samples()
+        if !box.touches(bvoxel.Box { lo: q, hi: q }) { continue }
+        let (v, i) = if s.game.view_.mesh(x.node) is .Some(m) { (m.vertices.len(), m.indices.len() / 3) } else { (0u64, 0u64) }
+        out.push("  drawn with cells of ${x.node.cell_m()} m, cube ${x.node.at.x} ${x.node.at.y} ${x.node.at.z} of level ${x.node.level}, seams ${x.seams}, $v vertices, $i triangles")
+        break
+    }
+    out
+}
+
+pub fn Session.probe(mut s: Session, a: Probe) -> Answer fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let out = Answer {}
+    if a.pixels.len() + a.points.len() > 40 { fail Wrong { message: "Ask about 40 points at most." } }
+    for p in a.points { out.add(s.point(s.from_geo(p)?, "point")) }
+    let pixels = a.pixels.clone()
+    if pixels.is_empty() && a.points.is_empty() { pixels.push([0.5 * s.notes.width.to_f64(), 0.5 * s.notes.height.to_f64()]) }
+    for x in pixels {
+        let dir = s.ray(x)?
+        let name = "pixel ${x[0]}, ${x[1]}"
+        if s.hit(s.game.pilot.eye, dir) is .Some((p, far)) {
+            out.add(s.point(p, "$name hits ${s.skin(p, dir)} after ${rounded(far, 100.0)} m"))
+        } else { out.lines.push("$name: the sky") }
+    }
+    out
+}
+
+pub fn Session.slice(mut s: Session, a: Slice) -> Answer fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    if a.cell_m < 0.05 || a.width_m <= 0.0 || a.up_m < 0.0 || a.down_m < 0.0 { fail Wrong { message: "cell_m is 0.05 at least, and no size is below 0." } }
+    let columns = std.num.max((a.width_m / a.cell_m).round().to_u64(), 1)
+    let rows = if a.map { columns / 2 } else { ((a.up_m + a.down_m) / a.cell_m).round().to_u64() + 1 }
+    if columns > 200 || rows > 120 { fail Wrong { message: "That is $columns by $rows letters. Take 200 by 120 at most, or larger cells." } }
+    let middle = s.target(a.geo, a.pixel)?
+    let e = axes(middle)
+    let t = s.game.world.terrain()
+    let planet = t.planet()
+    let probe = bplanet.Probe.new()
+    let turn = (a.turn ?? (s.game.spot().turn + 90.0)) * std.f64.PI / 180.0
+    let right = if a.map { e[0] } else { plus(plus([0.0, 0.0, 0.0], e[2], turn.cos()), e[0], turn.sin()) }
+    let eye = s.game.pilot.eye
+    let out = Answer { lines: [if a.map { "map at ${rounded(length(middle) - s.level(), 100.0)} m over the sea, north at the top, east to the right, middle at geo ${s.geo(middle)}" } else { "section to ${rounded((turn * 180.0 / std.f64.PI).rem_euclid(360.0), 10.0)} degrees from north, middle at geo ${s.geo(middle)}. On the left metres over the sea." }] }
+    let used: Set<str> = Set.new()
+    for r in 0..rows {
+        let high = if a.map { (0.5 * (rows - 1).to_f64() - r.to_f64()) * 2.0 * a.cell_m } else { a.up_m - r.to_f64() * a.cell_m }
+        let line = ""
+        if !a.map {
+            let label = "${rounded(length(middle) - s.level() + high, 10.0)}"
+            for _ in label.len()..9 { line.push(" ") }
+            line.push(label)
+            line.push(" ")
+        }
+        for c in 0..columns {
+            let side = (c.to_f64() - 0.5 * (columns - 1).to_f64()) * a.cell_m
+            let p = plus(plus(middle, right, side), if a.map { e[2] } else { e[1] }, high)
+            // Half the height of a letter.
+            let reach = if a.map { a.cell_m } else { 0.5 * a.cell_m }
+            let near_eye = plus(eye, p, -1.0)
+            let mark = near_eye[0].abs() <= reach && near_eye[1].abs() <= reach && near_eye[2].abs() <= reach
+            let letter = if mark { "@" } else if c == columns / 2 && high.abs() < 0.5 * a.cell_m + 0.001 { "+" } else { s.letter(t, planet, mut probe, p) }
+            let _ = used.insert(letter.clone())
+            line.push(letter)
+        }
+        out.lines.push(line)
+    }
+    let key: Vec<str> = []
+    for pair in [("+", "the middle"), ("@", "the camera"), (" ", "air"), ("~", "sea"), ("w", "sea that came through a dig"), (".", "dry and lower than the sea"), (":", "dug and dry"), ("s", "soil"), ("e", "earth"), ("r", "rock"), ("#", "deep rock"), ("o", "ore"), ("n", "snow")] {
+        if used.contains(pair.0) { key.push("${if pair.0 == " " { "blank" } else { pair.0 }} ${pair.1}") }
+    }
+    out.lines.push("${std.text.join(key, ", ")}. A letter is ${a.cell_m} m wide${if a.map { " and ${2.0 * a.cell_m} m high" } else { " and high" }}.")
+    out
+}
+
+pub fn Session.letter(s: Session, t: bplanet.Terrain, planet: bplanet.Planet, mut probe: bplanet.Probe, p: [f64; 3]) -> str {
+    let q = sample_at(p)
+    if t.sample(mut probe, q) < 0 {
+        return match t.material(mut probe, q) {
+            1 => "s"
+            2 => "e"
+            4 => "#"
+            5 => "o"
+            6 => "n"
+            _ => "r"
+        }
+    }
+    if s.game.land is .Some(l) {
+        if l.flood.is_wet(q) { return "w" }
+        // Where the sample is, and not the middle of the letter.
+        if l.geography.in_sea([0.25 * q.x.to_f64(), 0.25 * q.y.to_f64(), 0.25 * q.z.to_f64()]) { return "~" }
+    }
+    if planet.sample(mut probe, q) < 0 { return ":" }
+    if s.game.land.is_some() && length(p) < s.level() { "." } else { " " }
+}
+
+// Every sample that a dig changed, as one number.
+priv fn digest(t: bplanet.Terrain) -> (u64, u64) {
+    let bricks = t.bricks()
+    bricks.sort()
+    let sum = 0u64
+    for b in bricks { for w in t.brick(b) {
+        sum = std.u64.wrapping_mul(sum ^ w.to_u64(), 0x9E3779B97F4A7C15)
+        sum ^= sum >> 29
+    } }
+    (bricks.len(), sum)
+}
+
+priv fn same_mesh(a: bvoxel.Mesh, b: bvoxel.Mesh) -> bool {
+    if a.indices != b.indices || a.vertices.len() != b.vertices.len() { return false }
+    for i in 0..a.vertices.len() {
+        let (x, y) = (a.vertices[i], b.vertices[i])
+        if x.at != y.at || x.material != y.material { return false }
+    }
+    true
+}
+
+pub fn Session.verify(mut s: Session) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, explore.Meshes, bgpu.Gpu, std.Log } fails { Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
+    let out = Answer {}
+    let wrong = 0u32
+    let t = s.game.world.terrain()
+    // The files, as another program would read them.
+    let copy = fresh("check")?
+    copy_all(s.notes.now, copy)?
+    let w = bvoxel.world.World.open(copy, s.game.world.profile())?
+    let (here, there) = (digest(t), digest(w.terrain()))
+    let revisions = (s.game.world.revision(), w.revision())
+    bvoxel.world.World.close(move w)
+    drop_copy(copy)
+    let saved = here == there && revisions.0 == revisions.1
+    if !saved { wrong += 1 }
+    out.lines.push("${if saved { "ok   " } else { "WRONG" }} save: ${here.0} changed bricks and ${revisions.0} digs, ${if saved { "the same after opening its files again" } else { "but its files have ${there.0} bricks and ${revisions.1} digs" }}")
+
+    // A mesh that missed a dig would show old rock.
+    let edited = [p for p in s.game.view_.pieces() if bvoxel.world.is_edited(t, p.node)]
+    let fresh_ = bvoxel.world.build_all(t, edited)
+    let stale: Vec<str> = []
+    for i in 0..edited.len() {
+        let .Some(m) = s.game.view_.mesh(edited[i].node) else {
+            if !fresh_[i].indices.is_empty() { stale.push("${edited[i].node}") }
+            continue
+        }
+        if !same_mesh(m, fresh_[i]) { stale.push("${edited[i].node}") }
+    }
+    if !stale.is_empty() { wrong += 1 }
+    out.lines.push("${if stale.is_empty() { "ok   " } else { "WRONG" }} meshes: ${edited.len()} cubes with digs in them, ${stale.len()} are not like the rock${if stale.is_empty() { "" } else { ", such as ${stale[0]}" }}")
+
+    if s.game.land is .Some(l) {
+        let again = bvoxel.world.Flood.new(t, l.geography.living())
+        let _ = again.finish(t, l.geography)
+        let same = again.samples() == l.flood.samples()
+        if !same { wrong += 1 }
+        out.lines.push("${if same { "ok   " } else { "WRONG" }} flood: ${rounded(l.flood.samples().to_f64() / 64.0, 10.0)} cubic metres, and ${rounded(again.samples().to_f64() / 64.0, 10.0)} if all digs come at once")
+    }
+    let probe = bplanet.Probe.new()
+    let free = t.distance_m(mut probe, s.game.pilot.eye)
+    out.lines.push("${if free >= 0.0 { "ok   " } else { "note " }} camera: ${rounded(free, 100.0)} m from the rock${if free < 0.0 { ", so it is inside" } else { "" }}")
+    if s.water()? is .Some(line) { out.lines.push("      $line") }
+    let errors = s.device.take_errors()
+    if !errors.is_empty() { wrong += 1 }
+    out.lines.push("${if errors.is_empty() { "ok    GPU: no errors" } else { "WRONG GPU: ${errors[0].message}" }}")
+    out.lines.push(if wrong == 0 { "Everything agrees." } else { "$wrong things are wrong." })
+    out
+}

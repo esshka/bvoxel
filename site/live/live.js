@@ -31,7 +31,7 @@ function showHint() {
 }
 
 // The program runs until Escape or an error and gives its exit code.
-async function play(tour) {
+async function play(tour, place) {
   const host = new Host(), sleeps = f => new WebAssembly.Suspending(f)
   let failure = '', meshes
   const env = {
@@ -50,6 +50,13 @@ async function play(tour) {
     explore_page_take: at => {
       new Uint32Array(host.program.memory.buffer, at >>> 0, meshes.length).set(meshes)
       meshes = undefined
+    },
+    explore_page_save: (at, length) => {
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(new Blob([new Uint8Array(host.program.memory.buffer, at >>> 0, length >>> 0).slice()], { type: 'image/png' }))
+      a.download = `bvoxel-${new Date().toLocaleString('sv').replace(' ', '_').replaceAll(':', '-')}.png`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000)
     },
     explore_page_order: () => {},
     explore_page_answer: () => {},
@@ -87,7 +94,7 @@ async function play(tour) {
     host.program = exports
     tell('Preparing the GPU and the planet…')
     await next()
-    const code = await WebAssembly.promising(exports.explore_run)(tour ? 1 : 0)
+    const code = await WebAssembly.promising(exports.explore_run)(tour ? 1 : 0, place)
     if (code) throw Error(failure || `The program stopped with code ${code}.`)
   } finally {
     size.disconnect()
@@ -102,7 +109,7 @@ card.addEventListener('submit', async event => {
   start.disabled = true
   tell('Loading…')
   try {
-    await play(query.has('tour'))
+    await play(query.has('tour'), Math.max(0, parseInt(query.get('place')) || 0))
     tell('Stopped. Start again on a planet without holes.')
   } catch (error) {
     console.error(error)

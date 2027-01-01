@@ -1,0 +1,33 @@
+namespace agent
+
+test "the camera of a photo comes back from its file" {
+    let p = bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M })
+    let spot = bvoxel.world.Spot { lat: -1.32178, lon: 170.5, height_m: -2.25, turn: -155.0, tilt: 9.5 }
+    let file = bvoxel.render.png(2, 2, Vec.filled(16, 200u8), explore.caption(p, spot))
+    let .Some(c) = photo_camera(file) else { return assert false }
+    assert c == [-1.32178, 170.5, -2.25, -155.0, 9.5]
+    assert photo_camera(bvoxel.render.png(2, 2, Vec.filled(16, 200u8))) is .None
+}
+
+test "pictures are compared pixel by pixel" {
+    let a = Vec.filled(4 * 12, 90u8)
+    let b = a.clone()
+    assert difference(a, b, 4).1.starts_with("the same")
+    // The third pixel of the second row of four.
+    b[4 * 6 + 1] = 140
+    let (map, text) = difference(b, a, 4)
+    assert text.contains("by 50 of 255") && text.contains("between [2, 1] and [2, 1]")
+    assert map[4 * 6] > 200 && map[4 * 6 + 1] == 0 && map[0] == map[1]
+}
+
+test "every tool tells what it takes" {
+    let tools = catalog()?
+    assert tools.len() == 9
+    for t in tools { assert t.input_schema.as_str().contains("\"type\":\"object\"") && t.description.is_some() }
+}
+
+test "a strip has all its pictures" {
+    let all: Vec<Vec<u8>> = [Vec.filled(4 * 64, 10u8), Vec.filled(4 * 64, 20u8), Vec.filled(4 * 64, 30u8), Vec.filled(4 * 64, 40u8)]
+    let (pixels, w, h) = strip(all, 8, 8)
+    assert w == 12 && h == 8 && pixels[0] == 10 && pixels[4 * 4] == 20 && pixels[4 * 8] == 30 && pixels[4 * 12 * 4] == 40
+}

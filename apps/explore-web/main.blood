@@ -2,9 +2,9 @@ namespace explore_web
 
 /// Starts the window from JavaScript through WebAssembly.promising. The
 /// holes are kept in memory, so they last as long as the run.
-@export("explore_run") pub fn run(tour: u32) -> u32 {
+@export("explore_run") pub fn run(tour: u32, place: u32) -> u32 {
     provide { std.Unsafe, std.tasks.PoolTasks, std.sys.MemFs } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null, explore.Page } {
-        explore.run_in_page(tour != 0).to_u32()
+        explore.run_in_page(tour != 0, place).to_u32()
     } }
 }
 

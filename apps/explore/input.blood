@@ -1,27 +1,29 @@
 namespace explore
 
-priv struct Controls {
+pub struct Controls {
     held: Set<u32>
-    digging: bool = false
+    pub digging: bool = false
     /// Asked once with each press.
-    pour: bool = false
-    turn: f64 = 0.0
-    tilt: f64 = 0.0
-    gear: f64 = 1.0
-    radius_m: f64 = 1.5
+    pub pour: bool = false
+    travel: bool = false
+    photo: bool = false
+    pub turn: f64 = 0.0
+    pub tilt: f64 = 0.0
+    pub gear: f64 = 1.0
+    pub radius_m: f64 = 1.5
     /// The window has the mouse.
     aiming: bool = true
     quit: bool = false
 }
 
 // The actions are numbers, so that two keys can mean one.
-priv const AHEAD: u32 = 0
-priv const BACK: u32 = 1
-priv const LEFT: u32 = 2
-priv const RIGHT: u32 = 3
-priv const RISE: u32 = 4
-priv const SINK: u32 = 5
-priv const FAST: u32 = 6
+pub const AHEAD: u32 = 0
+pub const BACK: u32 = 1
+pub const LEFT: u32 = 2
+pub const RIGHT: u32 = 3
+pub const RISE: u32 = 4
+pub const SINK: u32 = 5
+pub const FAST: u32 = 6
 priv const RADIANS_PER_PIXEL: f64 = 0.0022
 
 // A Cyrillic layout has no Latin letters. Then macOS tells the place of the key.
@@ -38,9 +40,9 @@ priv fn action(k: bgpu_window.Key) -> Option<u32> {
     }
 }
 
-priv fn new_controls() -> Controls { Controls { held: Set.new() } }
+pub fn new_controls() -> Controls { Controls { held: Set.new() } }
 
-priv fn release_all(mut c: Controls) {
+pub fn release_all(mut c: Controls) {
     c.held = Set.new()
     c.digging = false
 }
@@ -58,6 +60,10 @@ priv fn react(mut c: Controls, e: bgpu_window.Event) {
         }
         // 3 is the place of F on macOS.
         .Key { key: .Char('F') | .Other(3), pressed: true } => c.pour = true
+        // 5 is the place of G on macOS.
+        .Key { key: .Char('G') | .Other(5), pressed: true } => c.travel = true
+        // 123 is F12 on Windows, and 35 the place of P on macOS.
+        .Key { key: .Char('P') | .Other(123) | .Other(35), pressed: true } => c.photo = true
         .Key { key, pressed } => {
             let .Some(a) = action(key) else { return }
             if pressed { let _ = c.held.insert(a) } else { let _ = c.held.remove(a) }

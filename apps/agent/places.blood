@@ -1,0 +1,122 @@
+/// From pixels and coordinates to points of the planet, and back to words.
+namespace agent
+
+priv fn plus(a: [f64; 3], b: [f64; 3], s: f64) -> [f64; 3] { [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]] }
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn length(a: [f64; 3]) -> f64 { dot(a, a).sqrt() }
+priv fn unit(a: [f64; 3]) -> [f64; 3] { plus([0.0, 0.0, 0.0], a, 1.0 / length(a)) }
+
+priv fn rounded(x: f64, parts: f64) -> f64 { (x * parts).round() / parts }
+
+/// The height 0 of all answers: the sea, or the radius without one.
+pub fn Session.level(s: Session) -> f64 {
+    let p = s.game.world.profile()
+    p.planet.radius_m + (if p.living is .Some(l) { l.sea_m } else { 0.0 })
+}
+
+// A hundred millionth of a degree is a millimetre.
+pub fn Session.geo(s: Session, p: [f64; 3]) -> str {
+    let (lat, lon) = bvoxel.world.degrees(p)
+    "[${rounded(lat, 1.0e8)}, ${rounded(lon, 1.0e8)}, ${rounded(length(p) - s.level(), 100.0)}]"
+}
+
+pub fn Session.from_geo(s: Session, g: [f64]) -> [f64; 3] fails { Wrong } {
+    if g.len() != 3 { fail Wrong { message: "geo needs three numbers: latitude, longitude, metres over the sea." } }
+    plus([0.0, 0.0, 0.0], bvoxel.world.Spot.direction(.{ lat: g[0], lon: g[1], height_m: 0.0 }), s.level() + g[2])
+}
+
+/// The camera of the last picture.
+pub fn Session.camera(s: Session) -> bvoxel.render.Camera { bvoxel.render.Camera { fov_y: (s.notes.fov * std.f64.PI / 180.0).to_f32(), ..s.game.camera() } }
+
+pub fn Session.ray(s: Session, pixel: [f64]) -> [f64; 3] fails { Wrong } {
+    let (w, h) = (s.notes.width.to_f64(), s.notes.height.to_f64())
+    if pixel.len() != 2 || pixel[0] < 0.0 || pixel[1] < 0.0 || pixel[0] > w || pixel[1] > h {
+        fail Wrong { message: "pixel needs x and y inside of ${s.notes.width} by ${s.notes.height}." }
+    }
+    let c = s.camera()
+    let right = unit(cross(c.forward, c.up))
+    let up = cross(right, c.forward)
+    let size = std.f64.tan(0.5 * c.fov_y.to_f64()) * 2.0 / h
+    unit(plus(plus(c.forward, right, size * (pixel[0] - 0.5 * w)), up, -size * (pixel[1] - 0.5 * h)))
+}
+
+/// The first rock on a ray, and how far it is. Works from orbit, too.
+pub fn Session.hit(s: Session, from: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let t = s.game.world.terrain()
+    let planet = t.planet()
+    let probe = bplanet.Probe.new()
+    let gone = 0.0f64
+    for _ in 0..6000u32 {
+        let p = plus(from, dir, gone)
+        let over = length(p) - planet.radius_m - planet.height_m(p[0], p[1], p[2])
+        // No hole reaches over the first ground, so the heights are enough far from it.
+        let d = if over > 40.0 { 0.6 * (over - 20.0) } else { t.distance_m(mut probe, p) }
+        if d < 0.02 { return .Some((p, gone)) }
+        gone += std.f64.max(0.5 * d, 0.02)
+        if over > 2.0e7 || (over > 30000.0 && dot(p, dir) > 0.0) { return .None }
+    }
+    .None
+}
+
+/// A point that somebody means: geo, or the rock behind a pixel, or the rock
+/// in the middle of the picture.
+pub fn Session.target(s: Session, geo: Option<Vec<f64>>, pixel: Option<Vec<f64>>) -> [f64; 3] fails { Wrong } {
+    if geo is .Some(g) {
+        if pixel.is_some() { fail Wrong { message: "Give either geo or pixel." } }
+        return s.from_geo(g)?
+    }
+    let middle: Vec<f64> = [0.5 * s.notes.width.to_f64(), 0.5 * s.notes.height.to_f64()]
+    let .Some((p, _)) = s.hit(s.game.pilot.eye, s.ray(pixel ?? middle)?) else { fail Wrong { message: "There is no rock there, only air." } }
+    p
+}
+
+priv fn name_of(material: u16) -> str {
+    match material {
+        1 => "soil"
+        2 => "earth"
+        3 => "rock"
+        4 => "deep rock"
+        5 => "ore"
+        6 => "snow"
+        _ => "material $material"
+    }
+}
+
+priv fn sample_at(p: [f64; 3]) -> bvoxel.Point { bvoxel.Point.new((4.0 * p[0]).round().to_i64(), (4.0 * p[1]).round().to_i64(), (4.0 * p[2]).round().to_i64()) }
+
+// The material just behind the surface.
+pub fn Session.skin(s: Session, p: [f64; 3], dir: [f64; 3]) -> str {
+    let t = s.game.world.terrain()
+    let probe = bplanet.Probe.new()
+    for k in 0..8u32 {
+        let q = sample_at(plus(p, dir, 0.1 * k.to_f64()))
+        if t.sample(mut probe, q) < 0 { return name_of(t.material(mut probe, q)) }
+    }
+    "a thin edge"
+}
+
+// What is around the eye, in two lines.
+pub fn Session.where_am_i(s: Session) -> str {
+    let c = s.game.spot()
+    let eye = s.game.pilot.eye
+    let probe = bplanet.Probe.new()
+    let free = s.game.world.terrain().distance_m(mut probe, eye)
+    let medium = if free < 0.0 { "inside the rock" } else if s.game.in_sea { "in the water of the sea" } else if s.game.height_m < -0.5 { "in a dry hole or cave" } else { "in the air" }
+    let land = if s.game.land is .Some(l) { ", ${l.geography.biome(eye)}" } else { "" }
+    "camera: geo ${s.geo(eye)}, ${rounded(c.height_m, 100.0)} m over the sea or ground, turn ${rounded(c.turn, 10.0)}, tilt ${rounded(c.tilt, 10.0)}; $medium$land, nearest rock ${rounded(free, 100.0)} m"
+}
+
+pub fn Session.in_the_middle(s: Session) -> str {
+    let dir = s.game.camera().forward
+    let .Some((p, far)) = s.hit(s.game.pilot.eye, dir) else { return "middle: the sky" }
+    let over = length(p) - s.level()
+    let under = if s.game.land is .Some(l) { if over < 0.0 { if l.is_under(plus(p, dir, -0.3)) { ", under water" } else { ", dry and lower than the sea" } } else { "" } } else { "" }
+    "middle: ${s.skin(p, dir)} after ${rounded(far, 100.0)} m at geo ${s.geo(p)}$under"
+}
+
+pub fn Session.water(s: Session) -> Option<str> needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    let .Some(p) = s.game.props else { return .None }
+    let at = p.frame.to_planet(p.boxes[0].to_f64(), p.boxes[1].to_f64(), p.boxes[2].to_f64())
+    .Some("crate at geo ${s.geo(at)}; ${s.game.basin.text()?}")
+}

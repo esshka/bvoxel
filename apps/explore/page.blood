@@ -11,6 +11,8 @@ pub shareable extern service Page {
     /// Has the workers build meshes, and gives the length of the answer. 0 if they cannot.
     @target(os: "wasm") fn build(pieces: [i64]) -> u32 = "explore_page_build"
     @target(os: "wasm") fn take(mut answer: [u32]) = "explore_page_take"
+    /// Gives the person a picture as a file.
+    @target(os: "wasm") fn save(png: [u8]) = "explore_page_save"
     // In a worker: its part of the pieces, and its part of the answer.
     @target(os: "wasm") fn order(mut pieces: [i64]) = "explore_page_order"
     @target(os: "wasm") fn answer(words: [u32]) = "explore_page_answer"
@@ -34,14 +36,21 @@ priv layer PageOutput: std.sys.Stdio needs { Page } {
 }
 
 /// Runs until Escape and gives the exit code. With `tour` it flies by itself and prints
-/// the times, like --tour without pictures.
-pub fn run_in_page(tour: bool) -> u8 needs { std.sys.Fs, std.tasks.Tasks, bgpu.Gpu, bgpu_window.System, std.Log, Page } {
-    let s = Settings { dir: "saves/earth", tour: if tour { .Some("") } else { .None } }
-    provide { std.sys.Env.Empty, PageClock, PageOutput, Workers } {
+/// the times, like --tour without pictures. `place` counts the places of the
+/// route from 1, and 0 is the usual start.
+pub fn run_in_page(tour: bool, place: u32) -> u8 needs { std.sys.Fs, std.tasks.Tasks, bgpu.Gpu, bgpu_window.System, std.Log, Page } {
+    let s = Settings { dir: DIRECTORY.clone(), tour: if tour { .Some("") } else { .None } }
+    let places = route()
+    if place > 0 && place.to_u64() <= places.len() { s.place = .Some(places[place.to_u64() - 1].name.clone()) }
+    provide { std.sys.Env.Empty, PageClock, PageOutput, Workers, Download } {
         try {
             run(s)?
             0
         } catch {
+            Refused { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
             bgpu.Error { kind, message, .. } => {
                 std.sys.Stdio.eprintln("$kind $message")
                 1

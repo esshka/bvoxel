@@ -1,0 +1,265 @@
+/// The planet with everything that lives on it, without a window. explore
+/// shows it to a person, and apps/agent to a program. Both play the same game.
+namespace explore
+
+/// Only for a planet with a sea.
+pub struct Land { pub geography: bvoxel.world.Geography, pub flood: bvoxel.world.Flood }
+
+pub linear struct Game {
+    pub world: bvoxel.world.World
+    pub land: Option<Land>
+    pub basin: Basin
+    pub view_: bvoxel.world.View
+    pub renderer: bvoxel.render.Renderer
+    pub pilot: Pilot
+    /// Towards the sun, in planet space.
+    pub sun: [f64; 3]
+    pub places: Vec<Place>
+    priv next_place: u64
+    /// The first picture of a place is not complete yet.
+    pub loading: bool
+    /// Seconds that the game ran.
+    pub time_s: f64
+    /// Height of the eye over the sea or the ground, whatever is higher.
+    pub height_m: f64
+    pub in_sea: bool
+    pub props: Option<bvoxel.render.Props>
+    /// What the person should know, a line each. Take it with take_news.
+    priv news: Vec<str>
+    priv budget: u64
+    priv cooldown: f64
+}
+
+/// What became of a wish for water.
+@derive(Copy, Eq) pub enum Pouring { Done, NoRoom, InSea }
+
+/// What one step of the game did, and how long parts of it took.
+@derive(Copy) pub struct Step {
+    pub dug: Option<bvoxel.Dig> = .None
+    pub poured: Option<Pouring> = .None
+    /// Cubes that wait for more detail.
+    pub waiting: u64 = 0
+    pub view_ns: u64 = 0
+    pub sea_ns: u64 = 0
+}
+
+/// Closes the world on a failure. `place` is a name of the route.
+pub fn Game.open(d: bgpu.Device, mode: mpm.Accumulation, move world: bvoxel.world.World, size: (u32, u32), format: bgpu_types.TextureFormat, place: Option<str>) -> Game
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Meshes, bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
+    errdefer bvoxel.world.World.close(move world)
+    let profile = world.profile()
+    let planet = profile.planet
+    let places = places_of(profile)
+    let news: Vec<str> = []
+    let clock = std.time.Timer.start()
+    let land: Option<Land> = .None
+    let globe: Option<bvoxel.render.Globe> = .None
+    let begin = BEGIN
+    if profile.living is .Some(l) {
+        let g = bvoxel.world.Geography.new(planet, l) { tasks => Meshes.measure(planet, tasks) }
+        globe = .Some(bvoxel.render.Globe { radius_m: planet.radius_m, sea_m: l.sea_m, warmer_c: l.warmer_c, faces: g.faces() })
+        let dry = g.dry_place(BEGIN)
+        begin = dry.at
+        if dry.moved_m > 0.0 {
+            news.push("The usual start is ${if g.ground_m(BEGIN) < 0.0 { "${(-g.ground_m(BEGIN)).round().to_i64()} m under the sea" } else { "on ice, on a high mountain or too near the sea" }}, so you start at the next good land, ${(dry.moved_m / 1000.0).round().to_i64()} km away.")
+        }
+        land = .Some(Land { geography: move g, flood: bvoxel.world.Flood.new(world.terrain(), l) })
+        news.push("sea and climate in ${clock.elapsed_ms()} ms")
+    }
+    let shape: Option<view bvoxel.render.Globe> = if globe is .Some(g) { .Some(g) } else { .None }
+    let renderer = bvoxel.render.Renderer.open(d, size.0, size.1, format, shape)?
+    errdefer bvoxel.render.Renderer.close(move renderer)
+    let pilot = start_pilot(planet, begin)
+    let next_place = 0u64
+    if place is .Some(name) {
+        for i in 0..places.len() { if places[i].name == name { next_place = i } }
+        if land is .Some(l) { pilot = pilot_at(l.geography.stand(places[next_place].spot)) }
+        next_place += 1
+    }
+    let basin = Basin.open(d, mode, world, pilot.eye)?
+    Game {
+        sun: bvoxel.Frame.at(pilot.eye).direction(SUN), view_: bvoxel.world.View.new(world.terrain(), lens_of(pilot, size.1)),
+        world: move world, land, basin: move basin, renderer: move renderer, pilot, places, next_place, loading: true, time_s: 0.0,
+        height_m: 0.0, in_sea: false, props: .None, news, budget: 96, cooldown: 0.0,
+    }
+}
+
+/// Does not write a checkpoint, see World.checkpoint.
+pub fn Game.close(move g: Game) needs { std.sys.Fs, bgpu.Gpu, std.Log } {
+    let Game { world, basin, renderer, .. } = move g
+    basin.close()
+    renderer.close()
+    world.close()
+}
+
+/// The places of the key G. Only the usual planet has them.
+pub fn places_of(p: bvoxel.world.Profile) -> Vec<Place> { if p == wanted(Settings { dir: "" }) { route() } else { [] } }
+
+pub fn Game.take_news(mut g: Game) -> Vec<str> { std.mem.replace(mut g.news, []) }
+
+/// Puts the eye somewhere else, in the light of that place.
+pub fn Game.jump(mut g: Game, move p: Pilot) {
+    let gear = g.pilot.gear
+    g.pilot = move p
+    g.pilot.gear = gear
+    g.sun = bvoxel.Frame.at(g.pilot.eye).direction(SUN)
+    g.loading = true
+}
+
+/// Saves a dig and shows it to everything that depends on the rock.
+pub fn Game.dig(mut g: Game, d: bvoxel.Dig) -> bvoxel.world.Change needs { std.sys.Fs, std.tasks.Tasks, bgpu.Gpu, std.Log }
+    fails { bvoxel.store.Error, std.sys.IoError, mpm.Invalid, bbox3d.WorldError } requires d.valid() {
+    let change = g.world.dig(d)?
+    g.basin.publish(g.world, change)?
+    g.view_.invalidate(g.world.terrain(), change)
+    if std.mem.replace(mut g.land, .None) is .Some(land) {
+        land.flood.publish(g.world.terrain(), land.geography.living(), change)
+        g.land = .Some(move land)
+    }
+    change
+}
+
+/// New water with the crate over a place on the rock. Not in the sea, which
+/// would take all of it at once, and not through it.
+pub fn Game.pour(mut g: Game, at: [f64; 3]) -> Pouring needs { std.tasks.Tasks, bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
+    let e = g.pilot.eye
+    if g.land is .Some(l) { if l.is_between(at, e) { return .InSea } }
+    if !g.basin.pour(g.world, at, e)? { return .NoRoom }
+    if g.land is .Some(l) { g.basin.meet(l, .None)? }
+    .Done
+}
+
+/// One frame of `dt` seconds for a picture that is `height` pixels high. With
+/// 0 nothing moves and only the picture becomes complete.
+pub fn Game.step(mut g: Game, mut c: Controls, dt: f64, height: u32) -> Step
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Meshes, bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, std.sys.IoError } {
+    let out = Step {}
+    let planet = g.world.profile().planet
+    g.time_s += dt
+    g.pilot.gear = c.gear
+    let stick = take_stick(mut c)
+    if dt > 0.0 { fly(mut g.pilot, g.world.terrain(), stick, dt) }
+    g.cooldown -= dt
+    if c.digging && g.cooldown <= 0.0 && !g.loading {
+        if aim(mut g.pilot, g.world.terrain(), REACH_M) is .Some(at) {
+            let d = hole(at, c.radius_m)
+            let _ = g.dig(d)?
+            out.dug = .Some(d)
+            g.cooldown = DIG_EVERY_S
+        }
+    }
+    if c.pour && !g.loading {
+        if aim(mut g.pilot, g.world.terrain(), REACH_M) is .Some(at) {
+            let done = g.pour(at)?
+            if done is .InSea { g.news.push("No water here, this is the sea. Pour it on land or into a dry hole.") }
+            out.poured = .Some(done)
+        }
+    }
+    c.pour = false
+    if c.travel && !g.places.is_empty() {
+        let next: Option<Pilot> = .None
+        let i = g.next_place % g.places.len()
+        if g.land is .Some(l) { next = .Some(pilot_at(l.geography.stand(g.places[i].spot))) }
+        if move next is .Some(p) {
+            g.jump(move p)
+            g.news.push("${g.places[i].name}: ${g.places[i].about}")
+            g.next_place += 1
+        }
+    }
+    c.travel = false
+    g.basin.live(dt)?
+    let clock = std.time.Timer.start()
+    let (lens, budget) = (lens_of(g.pilot, height), if g.loading { LOADING } else { g.budget })
+    let rock: view bplanet.Terrain = g.world.terrain()
+    let progress = g.view_.update_by(rock, lens, budget) { pieces => Meshes.build(rock, pieces) }
+    out.waiting = progress.waiting
+    out.view_ns = clock.elapsed_ns()
+    if !g.loading { g.budget = next_budget(g.budget, out.view_ns) }
+    g.height_m = height_m(g.pilot, planet)
+    g.in_sea = false
+    if std.mem.replace(mut g.land, .None) is .Some(l) {
+        let charts = if g.loading { 4 * CHARTS } else { CHARTS }
+        let tasks = l.geography.wants(g.pilot.eye, charts)
+        if !tasks.is_empty() { l.geography.learn(tasks, Meshes.measure(planet, tasks)) } else if l.geography.advance(charts) is .Some(w) {
+            g.renderer.put_window(w.window, w.pixels)
+            g.basin.meet(l, .None)?
+        }
+        g.height_m = l.geography.height_m(g.pilot.eye)
+        if l.flood.advance(g.world.terrain(), l.geography, if g.loading { 8 * SEEPING } else { SEEPING }) is .Some(box) {
+            g.view_.touch(box)
+            g.basin.meet(l, .Some(box))?
+        }
+        g.in_sea = l.is_under(g.pilot.eye)
+        g.pilot.sea_m = if l.geography.is_sea(g.pilot.eye) { .Some(l.geography.above_sea_m(g.pilot.eye)) } else { .None }
+        g.land = .Some(move l)
+    }
+    out.sea_ns = clock.elapsed_ns() - out.view_ns
+    for n in g.view_.take_changes() {
+        let .Some(m) = g.view_.mesh(n) else {
+            g.renderer.drop(n)
+            continue
+        }
+        let shore: Vec<bool> = if g.land is .Some(l) { l.flood.shore(l.geography, n, m) } else { [] }
+        g.renderer.put(n, m, shore)?
+    }
+    g.props = .None
+    if g.basin.props()? is .Some(p) {
+        // The crate is the first box.
+        if g.land is .Some(l) { p.in_sea = l.is_under(p.frame.to_planet(p.boxes[0].to_f64(), p.boxes[1].to_f64(), p.boxes[2].to_f64())) }
+        g.props = .Some(move p)
+    }
+    out
+}
+
+/// After the picture of a step. Returns whether the place is complete since now.
+pub fn Game.shown(mut g: Game, s: Step) -> bool {
+    if s.waiting != 0 || !g.loading { return false }
+    g.loading = false
+    true
+}
+
+/// Steps without time until the picture is complete, also the sea in it.
+pub fn Game.settle(mut g: Game, height: u32) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Meshes, bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, std.sys.IoError } {
+    let still = new_controls()
+    still.gear = g.pilot.gear
+    loop {
+        g.loading = true
+        let s = g.step(mut still, 0.0, height)?
+        let ready = if g.land is .Some(l) { l.geography.is_ready(g.pilot.eye) && l.flood.is_settled() } else { true }
+        if s.waiting == 0 && ready {
+            // What the sea changed last is in the picture, too.
+            let _ = g.step(mut still, 0.0, height)?
+            g.loading = false
+            return
+        }
+    }
+}
+
+// In the sea, or in what came from it into a hole.
+pub fn Land.is_under(l: Land, p: [f64; 3]) -> bool { l.geography.in_sea(p) || l.flood.holds(l.geography, p) }
+
+// Whether there is sea at a place on the rock or in the next metres towards an eye.
+priv fn Land.is_between(l: Land, at: [f64; 3], eye: [f64; 3]) -> bool {
+    let way = add(eye, at, -1.0)
+    let far = dot(way, way).sqrt()
+    let went = 0.3f64
+    while went < std.f64.max(std.f64.min(far, REACH_M), 0.4) {
+        if l.is_under(add(at, way, went / std.f64.max(far, 0.4))) { return true }
+        went += 0.5
+    }
+    false
+}
+
+pub fn Game.camera(g: Game) -> bvoxel.render.Camera { camera_of(g.pilot) }
+
+pub fn Game.scene(g: Game, aiming: bool) -> bvoxel.render.Scene { scene_at(g.height_m, aiming, g.sun, g.time_s, g.in_sea) }
+
+/// The camera in numbers, see bvoxel.world.Spot.
+pub fn Game.spot(g: Game) -> bvoxel.world.Spot {
+    let (lat, lon) = bvoxel.world.degrees(g.pilot.eye)
+    if g.land is .Some(l) { l.geography.spot(g.pilot.eye, look(g.pilot)) } else { bvoxel.world.Spot { lat, lon, height_m: g.height_m } }
+}

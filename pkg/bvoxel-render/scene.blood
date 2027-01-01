@@ -28,6 +28,12 @@ priv const PARTICLE_CELLS: f32 = 0.55
     pub space: f32 = 0.0
     pub cut: Option<Cut> = .None
     pub crosshair: bool = false
+    /// How white the picture is, from 0 to 1. For the moment after a photo.
+    pub flash: f32 = 0.0
+    /// Moves the waves of the sea.
+    pub time_s: f64 = 0.0
+    /// The eye is in the sea, and not in a dry hole under it.
+    pub in_sea: bool = false
 }
 
 /// What moves on one piece of ground, in its local metres.
@@ -36,6 +42,9 @@ pub struct Props {
     /// [[BOX_FLOATS]] floats for each box.
     pub boxes: Vec<f32> = []
     pub water: Option<Water> = .None
+    /// Whether the boxes are in the sea as far as they are below its height.
+    /// In a closed hole in dry land they are not.
+    pub in_sea: bool = false
 }
 
 /// Particle records of 32 bytes: position in cells and volume, then velocity and tag.
@@ -79,7 +88,7 @@ priv fn lens(c: Camera, width: u32, height: u32) -> Lens {
 
 priv fn push_row(mut out: Vec<f32>, v: [f32; 3], w: f32) { for x in [v[0], v[1], v[2], w] { out.push(x) } }
 
-priv fn uniforms(l: Lens, c: Camera, s: Scene, props: Option<view Props>, width: u32, height: u32) -> Vec<f32> {
+priv fn uniforms(l: Lens, c: Camera, s: Scene, props: Option<view Props>, ball: Option<Ball>, width: u32, height: u32) -> Vec<f32> {
     assert s.haze_m > 0.0 && s.space >= 0.0 && s.space <= 1.0
     let (w, h) = (width.to_f32(), height.to_f32())
     let a = l.anchor
@@ -102,7 +111,9 @@ priv fn uniforms(l: Lens, c: Camera, s: Scene, props: Option<view Props>, width:
     }
     push_row(mut out, origin, cell)
     push_row(mut out, [1.0 / w, 1.0 / h, PARTICLE_CELLS * cell], if s.crosshair { 1.0f32 } else { 0.0f32 })
-    for axis in axes { push_row(mut out, axis, 0.0) }
+    push_row(mut out, axes[0], s.flash)
+    push_row(mut out, axes[1], 0.0)
+    push_row(mut out, axes[2], 0.0)
     for octave in OCTAVES {
         let drift: [f32; 3] = [0.0; 3]
         let at: [i64; 3] = [a.cell.x, a.cell.y, a.cell.z]
@@ -114,6 +125,7 @@ priv fn uniforms(l: Lens, c: Camera, s: Scene, props: Option<view Props>, width:
         let p = seen(a, cut.point)
         push_row(mut out, n, n[0] * p[0] + n[1] * p[1] + n[2] * p[2])
     } else { push_row(mut out, [0.0, 0.0, 0.0], 1.0) }
+    push_ball(mut out, l, c, s, ball)
     out
 }
 
@@ -137,16 +149,16 @@ priv fn placed(a: Anchor, p: Props) -> Vec<f32> {
 
 priv fn triple(data: [f32], at: u64) -> [f32; 3] { [data[at], data[at + 1], data[at + 2]] }
 
-priv fn push_face(mut out: Vec<f32>, middle: [f32; 3], normal: [f32; 3], u: [f32; 3], v: [f32; 3], color: [f32; 3]) {
+priv fn push_face(mut out: Vec<f32>, middle: [f32; 3], normal: [f32; 3], u: [f32; 3], v: [f32; 3], color: [f32; 3], in_sea: bool) {
     for corner in [[-1.0f32, -1.0f32], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
         let p = plus(plus(middle, u, corner[0]), v, corner[1])
-        for x in [p[0], p[1], p[2], 1.0, normal[0], normal[1], normal[2], 0.0, color[0], color[1], color[2], 0.15] {
+        for x in [p[0], p[1], p[2], if in_sea { 0.0 } else { 1.0e6 }, normal[0], normal[1], normal[2], if in_sea { -2.0 } else { 0.0 }, color[0], color[1], color[2], 0.15] {
             out.push(x)
         }
     }
 }
 
-priv fn box_vertices(boxes: [f32]) -> Vec<f32> {
+priv fn box_vertices(boxes: [f32], in_sea: bool) -> Vec<f32> {
     assert boxes.len() % BOX_FLOATS == 0
     let out: Vec<f32> = Vec.with_capacity(boxes.len() / BOX_FLOATS * 36 * BOX_VERTEX_FLOATS)
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
@@ -160,7 +172,7 @@ priv fn box_vertices(boxes: [f32]) -> Vec<f32> {
             let u = plus(zero, triple(boxes, at + 6 + 3 * b), boxes[at + 3 + b])
             let v = plus(zero, triple(boxes, at + 6 + 3 * c), boxes[at + 3 + c])
             for sign in [1.0f32, -1.0f32] {
-                push_face(mut out, plus(centre, axis, sign * boxes[at + 3 + a]), plus(zero, axis, sign), u, v, color)
+                push_face(mut out, plus(centre, axis, sign * boxes[at + 3 + a]), plus(zero, axis, sign), u, v, color, in_sea)
             }
         }
     }

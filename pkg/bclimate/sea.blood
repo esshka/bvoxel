@@ -1,0 +1,309 @@
+/// Which low ground the sea can reach, finer than the cells of the atlas.
+/// Every answer belongs to a place. It never depends on who asked before, or
+/// on where the eye is.
+namespace bclimate
+
+/// Places per side of a tile.
+pub const TILE: u64 = 64
+/// Tiles per side of a face of the cube around the planet: places of 3 km,
+/// 400 m and 50 m on a planet like the Earth.
+pub const SCALES: [i32; 3] = [64, 512, 4096]
+/// From one scale to the next.
+priv const STEP: i32 = 8
+
+/// A square of 64 by 64 places. `x` and `y` can be one tile beyond the face.
+@derive(Copy, Eq, Hash, Show) pub struct Tile { pub scale: u32, pub face: u32, pub x: i32, pub y: i32 }
+
+/// A direction as a face of the cube and a place on it, in -1..1. Faces go
+/// in the order +X -X +Y -Y +Z -Z, and u is along the axis after that one.
+@derive(Copy) pub struct Spot { pub face: u32, pub u: f64, pub v: f64 }
+
+pub fn spot(p: [f64; 3]) -> Spot {
+    let axis = 0u64
+    for a in 1..3u64 { if p[a].abs() > p[axis].abs() { axis = a } }
+    let depth = std.f64.max(p[axis].abs(), 1.0e-300)
+    Spot { face: 2 * axis.to_u32() + (if p[axis] < 0.0 { 1u32 } else { 0u32 }), u: p[(axis + 1) % 3] / depth, v: p[(axis + 2) % 3] / depth }
+}
+
+/// Not of unit length. Works a little beyond the edges of the face, too.
+pub fn Spot.direction(s: Spot) -> [f64; 3] {
+    let p: [f64; 3] = [0.0; 3]
+    let axis = (s.face / 2).to_u64()
+    p[axis] = if s.face % 2 == 0 { 1.0 } else { -1.0 }
+    p[(axis + 1) % 3] = s.u
+    p[(axis + 2) % 3] = s.v
+    p
+}
+
+// Makes places of nearly the same size in the middle and at the corners of a
+// face, without an angle.
+priv const BEND: f64 = 0.27
+priv fn even(u: f64) -> f64 { (1.0 + BEND) * u / (1.0 + BEND * u * u) }
+priv fn uneven(s: f64) -> f64 { 2.0 * s / (1.0 + BEND + ((1.0 + BEND) * (1.0 + BEND) - 4.0 * BEND * s * s).sqrt()) }
+
+/// The tile of a direction, and the place in it.
+pub fn locate(scale: u32, p: [f64; 3]) -> (Tile, u64) {
+    let s = spot(p)
+    let n = SCALES[scale.to_u64()].to_i64() * TILE.to_i64()
+    let x = std.num.clamp((0.5 * (even(s.u) + 1.0) * n.to_f64()).floor().to_i64(), 0, n - 1)
+    let y = std.num.clamp((0.5 * (even(s.v) + 1.0) * n.to_f64()).floor().to_i64(), 0, n - 1)
+    (Tile { scale, face: s.face, x: (x / 64).to_i32(), y: (y / 64).to_i32() }, (x % 64 + 64 * (y % 64)).to_u64())
+}
+
+/// Direction of the middle of a place. It may be outside of the tile.
+priv fn place_direction(t: Tile, x: i64, y: i64) -> [f64; 3] {
+    let n = 32.0 * SCALES[t.scale.to_u64()].to_f64()
+    let u = uneven(((64 * t.x.to_i64() + x).to_f64() + 0.5) / n - 1.0)
+    let v = uneven(((64 * t.y.to_i64() + y).to_f64() + 0.5) / n - 1.0)
+    Spot { face: t.face, u, v }.direction()
+}
+
+/// The points that Sea.learn wants heights of, on a sphere.
+pub fn Tile.points(t: Tile, radius_m: f64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(TILE * TILE)
+    for i in 0..(TILE * TILE).to_i64() {
+        let p = place_direction(t, i % 64, i / 64)
+        let f = radius_m / (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+        out.push([p[0] * f, p[1] * f, p[2] * f])
+    }
+    out
+}
+
+pub struct Sea {
+    pub atlas: Atlas
+    priv heights: Map<Tile, Vec<f32>>
+    /// SEA, SHORE, LAND or HOLLOW for each place.
+    priv charts: Map<Tile, Vec<u8>>
+}
+
+pub fn Sea.new(move atlas: Atlas) -> Sea { Sea { atlas: move atlas, heights: Map.new(), charts: Map.new() } }
+
+// Rounds down, also for the tiles just beyond the edge.
+priv fn above(x: i32) -> i32 { (x + 2 * STEP) / STEP - 2 }
+priv fn parent(t: Tile) -> Tile { Tile { scale: t.scale - 1, face: t.face, x: above(t.x), y: above(t.y) } }
+
+priv fn neighbours(t: Tile) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for y in -1i32..=1 { for x in -1i32..=1 { out.push(Tile { x: t.x + x, y: t.y + y, ..t }) } }
+    out
+}
+
+priv fn add_needs(s: Sea, t: Tile, mut seen: Set<Tile>, mut out: Vec<Tile>) {
+    if s.charts.contains(t) || !seen.insert(t) { return }
+    let parents: Set<Tile> = Set.new()
+    for n in neighbours(t) {
+        if t.scale > 0 { let _ = parents.insert(parent(n)) }
+        if !s.heights.contains(n) && !out.contains(n) { out.push(n) }
+    }
+    for p in parents.items_view() { add_needs(s, p, mut seen, mut out) }
+}
+
+/// The tiles whose heights are missing before these can be charted.
+pub fn Sea.lacks(s: Sea, tiles: [Tile]) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let seen: Set<Tile> = Set.new()
+    for t in tiles { add_needs(s, t, mut seen, mut out) }
+    out
+}
+
+/// Heights over the radius, in the order of Tile.points.
+pub fn Sea.learn(mut s: Sea, t: Tile, move heights: Vec<f32>) requires heights.len() == TILE * TILE { s.heights.insert(t, move heights) }
+
+/// The tiles of the largest scale that must be charted next for these ones.
+/// None if all are done. Each can be charted without the others.
+pub fn Sea.uncharted(s: Sea, tiles: [Tile]) -> Vec<Tile> {
+    let out: Set<Tile> = Set.new()
+    for t in tiles { if !s.charts.contains(t) { let _ = out.insert(t) } }
+    let parents: Set<Tile> = Set.new()
+    for t in out.items_view() {
+        if t.scale > 0 { for n in neighbours(t) { let _ = parents.insert(parent(n)) } }
+    }
+    if !parents.is_empty() {
+        let first = s.uncharted(parents.items_view())
+        if !first.is_empty() { return first }
+    }
+    out.items_view().to_vec()
+}
+
+/// A chart from Sea.find.
+pub fn Sea.put(mut s: Sea, t: Tile, move chart: Vec<u8>) requires chart.len() == TILE * TILE { s.charts.insert(t, move chart) }
+
+// Places per side of a tile with its neighbours.
+priv const WIDE: u64 = 192
+
+/// Finds the sea in a tile. The water comes from the places that the scale
+/// above calls sea, and goes on over low ground in this tile and the ones
+/// around it. No height and no larger chart may be missing.
+pub fn Sea.find(s: Sea, t: Tile) -> Vec<u8> {
+    let water = Vec.filled(WIDE * WIDE, LAND)
+    let sea = s.atlas.sea_m.to_f32()
+    let low = 0u64
+    let all = neighbours(t)
+    for k in 0..9u64 {
+        let .Some(z) = s.heights.get_view(all[k]) else { continue }
+        let first = TILE * (k % 3) + WIDE * TILE * (k / 3)
+        for i in 0..TILE * TILE {
+            if z[i] >= sea { continue }
+            water[first + i % TILE + WIDE * (i / TILE)] = HOLLOW
+            low += 1
+        }
+    }
+    let out = Vec.filled(TILE * TILE, LAND)
+    if low == 0 { return out }
+    let queue: Vec<u32> = []
+    if t.scale == 0 { s.sources(t, mut water, mut queue) } else { s.parent_sources(all, mut water, mut queue) }
+    let next = 0u64
+    while next < queue.len() {
+        let i = queue[next].to_u64()
+        next += 1
+        let (x, y) = (i % WIDE, i / WIDE)
+        if x > 0 { wet(mut water, mut queue, i - 1) }
+        if x + 1 < WIDE { wet(mut water, mut queue, i + 1) }
+        if y > 0 { wet(mut water, mut queue, i - WIDE) }
+        if y + 1 < WIDE { wet(mut water, mut queue, i + WIDE) }
+    }
+    // At the finest scale a pond beside the coast stays dry.
+    if t.scale + 1 < SCALES.len().to_u32() { join_pockets(mut water) }
+    for i in 0..TILE * TILE {
+        let (x, y) = (TILE + i % TILE, TILE + i / TILE)
+        let w = water[x + WIDE * y]
+        out[i] = if w == LAND && near_sea(water, x, y) { SHORE } else { w }
+    }
+    out
+}
+
+// The most places of low ground that a large scale cannot tell from the sea
+// beside it.
+priv const POCKET: u64 = 24
+
+// Small low places at the coast. Only the next scale knows if there is a way.
+priv fn join_pockets(mut water: [u8]) {
+    let seen = Vec.filled(water.len(), false)
+    for first in 0..water.len() {
+        if water[first] != HOLLOW || seen[first] { continue }
+        let all: Vec<u32> = [first.to_u32()]
+        seen[first] = true
+        let (next, is_near) = (0u64, false)
+        while next < all.len() {
+            let i = all[next].to_u64()
+            next += 1
+            let (x, y) = (i % WIDE, i / WIDE)
+            if x < 2 || y < 2 || x + 3 > WIDE || y + 3 > WIDE { continue }
+            if !is_near && near_sea(water, x, y) { is_near = true }
+            for k in [i - 1, i + 1, i - WIDE, i + WIDE] {
+                if water[k] == HOLLOW && !seen[k] {
+                    seen[k] = true
+                    all.push(k.to_u32())
+                }
+            }
+        }
+        if is_near && all.len() <= POCKET { for i in all { water[i.to_u64()] = SHORE } }
+    }
+}
+
+// The ground has its own shape between the places, so the coast can be two
+// of them away from the last one that is sea.
+priv fn near_sea(water: [u8], x: u64, y: u64) -> bool {
+    for b in y - 2..y + 3 { for a in x - 2..x + 3 { if water[a + WIDE * b] == SEA { return true } } }
+    false
+}
+
+@inline priv fn wet(mut water: [u8], mut queue: Vec<u32>, i: u64) {
+    if water[i] != HOLLOW { return }
+    water[i] = SEA
+    queue.push(i.to_u32())
+}
+
+// The middle of each cell of the atlas that is sea.
+priv fn Sea.sources(s: Sea, t: Tile, mut water: [u8], mut queue: Vec<u32>) {
+    let a: view Atlas = s.atlas
+    let p = place_direction(t, 32, 32)
+    let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    let lat = std.f64.asin(p[1] / length)
+    let lon = std.f64.atan2(p[2], p[0])
+    // Half the diagonal of three tiles is less than this angle.
+    let reach = 5.0 / SCALES[0].to_f64()
+    let rows = a.height.to_f64() / std.f64.PI
+    let top = std.num.max(((0.5 * std.f64.PI - lat - reach) * rows).floor().to_i64(), 0)
+    let bottom = std.num.min(((0.5 * std.f64.PI - lat + reach) * rows).ceil().to_i64(), a.height.to_i64() - 1)
+    let width = a.width.to_i64()
+    for row in top..=bottom {
+        let down = std.f64.PI * (row.to_f64() + 0.5) / a.height.to_f64()
+        let thin = std.f64.sin(down)
+        let half = if thin < 2.0 * reach { width / 2 } else { std.num.min((1.6 * reach / thin * width.to_f64() / (2.0 * std.f64.PI)).ceil().to_i64(), width / 2) }
+        let middle = ((0.5 + 0.5 * lon / std.f64.PI) * width.to_f64()).floor().to_i64()
+        for k in -half..half {
+            let column = ((middle + k + 2 * width) % width).to_u64()
+            if a.water[row.to_u64() * a.width + column] != SEA { continue }
+            let q = spot_on(t.face, cell_direction(a.width, a.height, column, row.to_u64()))
+            let .Some((u, v)) = q else { continue }
+            let n = 32.0 * SCALES[0].to_f64()
+            let x = ((even(u) + 1.0) * n).floor().to_i64() - 64 * (t.x.to_i64() - 1)
+            let y = ((even(v) + 1.0) * n).floor().to_i64() - 64 * (t.y.to_i64() - 1)
+            if x < 0 || y < 0 || x >= WIDE.to_i64() || y >= WIDE.to_i64() { continue }
+            wet(mut water, mut queue, x.to_u64() + WIDE * y.to_u64())
+        }
+    }
+}
+
+// A direction on the plane of a face, if it is in front of it.
+priv fn spot_on(face: u32, p: [f64; 3]) -> Option<(f64, f64)> {
+    let axis = (face / 2).to_u64()
+    let depth = if face % 2 == 0 { p[axis] } else { -p[axis] }
+    if depth < 0.4 { return .None }
+    .Some((p[(axis + 1) % 3] / depth, p[(axis + 2) % 3] / depth))
+}
+
+// The four places in the middle of each larger one that is sea.
+priv fn Sea.parent_sources(s: Sea, all: [Tile], mut water: [u8], mut queue: Vec<u32>) {
+    for k in 0..9u64 {
+        let .Some(chart) = s.charts.get_view(parent(all[k])) else { continue }
+        // The part of the larger tile under this one.
+        let px = (all[k].x - STEP * above(all[k].x)).to_u64() * 8
+        let py = (all[k].y - STEP * above(all[k].y)).to_u64() * 8
+        for j in 0..8u64 {
+            for i in 0..8u64 {
+                if chart[px + i + TILE * (py + j)] != SEA { continue }
+                for c in 0..4u64 {
+                    let x = TILE * (k % 3) + 8 * i + 3 + c % 2
+                    let y = TILE * (k / 3) + 8 * j + 3 + c / 2
+                    wet(mut water, mut queue, x + WIDE * y)
+                }
+            }
+        }
+    }
+}
+
+/// Whether the places of a tile are known. Of one at the finest scale that
+/// is the last word.
+pub fn Sea.is_charted(s: Sea, t: Tile) -> bool { s.charts.contains(t) }
+
+/// What is known of a place at a scale, or else at the ones above.
+pub fn Sea.water_at(s: Sea, scale: u32, p: [f64; 3]) -> u8 {
+    for k in 0..=scale {
+        let (t, i) = locate(scale - k, p)
+        if s.charts.get_view(t) is .Some(c) { return c[i] }
+    }
+    if s.atlas.reach_at(p) >= 0.5 { SHORE } else { HOLLOW }
+}
+
+/// Forgets what nobody needs for these tiles.
+pub fn Sea.keep(mut s: Sea, tiles: [Tile]) {
+    let charts: Set<Tile> = Set.new()
+    let heights: Set<Tile> = Set.new()
+    for t in tiles {
+        let k = t
+        loop {
+            if !charts.insert(k) { break }
+            for n in neighbours(k) { let _ = heights.insert(n) }
+            if k.scale == 0 { break }
+            k = parent(k)
+        }
+    }
+    let old_charts = [t for t in s.charts.keys_view() if !charts.contains(t)]
+    for t in old_charts { let _ = s.charts.remove(t) }
+    let old_heights = [t for t in s.heights.keys_view() if !heights.contains(t)]
+    for t in old_heights { let _ = s.heights.remove(t) }
+}
+
+pub fn Sea.tiles(s: Sea) -> u64 { s.heights.len() }

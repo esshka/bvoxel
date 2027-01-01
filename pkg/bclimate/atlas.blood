@@ -1,0 +1,270 @@
+/// The whole planet in cells of 26 km: which ones are sea, and how much
+/// water the wind brings to the others. Row 0 is in the north, +Y. Columns go
+/// around from -X over -Z, +X and +Z.
+namespace bclimate
+
+pub const WIDTH: u64 = 1536
+pub const HEIGHT: u64 = 768
+
+/// What the water does at a place.
+/// Under the sea level, and there is a way for the water.
+pub const SEA: u8 = 255
+/// Land with the sea beside it.
+pub const SHORE: u8 = 254
+pub const LAND: u8 = 1
+/// Under the sea level behind land that is higher.
+pub const HOLLOW: u8 = 0
+
+pub struct Atlas {
+    pub width: u64
+    pub height: u64
+    pub sea_m: f64
+    pub water: Vec<u8>
+    /// 0 to 254. Over the sea near land it is what the coast has.
+    pub moisture: Vec<u8>
+}
+
+/// The direction of the middle of a cell.
+pub fn cell_direction(width: u64, height: u64, x: u64, y: u64) -> [f64; 3] {
+    let lat = std.f64.PI * (0.5 - (y.to_f64() + 0.5) / height.to_f64())
+    let lon = std.f64.PI * ((2.0 * x.to_f64() + 1.0) / width.to_f64() - 1.0)
+    [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()]
+}
+
+// Water goes from cell to cell over four sides, and around the planet. It
+// starts at the deepest one.
+priv fn flood(z: [f32], w: u64, sea: f32) -> Vec<u8> {
+    let n = z.len()
+    let out = Vec.filled(n, LAND)
+    let low = 0u64
+    for i in 0..n {
+        if z[i] < sea { out[i] = HOLLOW }
+        if z[i] < z[low] { low = i }
+    }
+    if z[low] >= sea { return out }
+    let queue: Vec<u32> = [low.to_u32()]
+    out[low] = SEA
+    let next = 0u64
+    while next < queue.len() {
+        let i = queue[next].to_u64()
+        next += 1
+        let left = if i % w == 0 { i + w - 1 } else { i - 1 }
+        let right = if i % w == w - 1 { i + 1 - w } else { i + 1 }
+        let up = if i >= w { i - w } else { i }
+        let down = if i < n - w { i + w } else { i }
+        for k in [left, right, up, down] {
+            if out[k] != HOLLOW { continue }
+            out[k] = SEA
+            queue.push(k.to_u32())
+        }
+    }
+    for y in 0..n / w {
+        for x in 0..w {
+            if out[y * w + x] == LAND && beside_sea(out, w, x, y) { out[y * w + x] = SHORE }
+        }
+    }
+    out
+}
+
+priv fn beside_sea(water: [u8], w: u64, x: u64, y: u64) -> bool {
+    let h = water.len() / w
+    for b in (if y == 0 { 0u64 } else { y - 1 })..std.num.min(y + 2, h) {
+        for a in 0..3u64 { if water[b * w + (x + a + w - 1) % w] == SEA { return true } }
+    }
+    false
+}
+
+priv fn bell(x: f64) -> f64 { std.f64.exp(-x * x) }
+
+/// Two winds along each circle of latitude and a weaker one across. Air takes
+/// water over the sea, loses it over land, and most of it where land rises.
+pub fn bake(z: [f32], width: u64, height: u64, sea_m: f64) -> Atlas
+    requires width >= 4 && height >= 2 && width <= 16384 && height <= 8192 && z.len() == width * height {
+    let water = flood(z, width, sea_m.to_f32())
+    let rain = Vec.filled(z.len(), 0.0f32)
+    blow_along(z, water, width, height, sea_m, mut rain)
+    blow_across(water, width, height, mut rain)
+    for _ in 0..3 { smooth(water, width, mut rain) }
+    for i in 0..rain.len() { if water[i] == SEA && rain[i] == 0.0 { rain[i] = MARITIME } }
+    even_poles(rain.len() / width, mut rain)
+    let moisture = Vec.filled(z.len(), 0u8)
+    for i in 0..z.len() { moisture[i] = (254.0 * std.f32.clamp(0.085 + rain[i], 0.0, 1.0)).round().to_u8() }
+    Atlas { width, height, sea_m, water, moisture }
+}
+
+// The part of the air that changes places with the one beside it, at each
+// step. Without it every coast would throw a shadow with straight edges.
+priv const MIXING: f32 = 0.33
+
+priv fn stir(mut m: [f32], mut old: [f32], is_round: bool) {
+    let n = m.len()
+    for i in 0..n { old[i] = m[i] }
+    for i in 0..n {
+        let low = if i > 0 { i - 1 } else if is_round { n - 1 } else { i }
+        let high = if i + 1 < n { i + 1 } else if is_round { 0u64 } else { i }
+        m[i] = old[i] + MIXING * (old[low] + old[high] - 2.0 * old[i])
+    }
+}
+
+priv fn blow_along(z: [f32], water: [u8], width: u64, height: u64, sea_m: f64, mut rain: [f32]) {
+    let sea = sea_m.to_f32()
+    // For each row: the share of the wind from the west, rain, and what the
+    // air keeps of its water, and of its thirst, in one cell.
+    let west: Vec<f32> = []
+    let belt: Vec<f32> = []
+    let decay: Vec<f32> = []
+    let refill: Vec<f32> = []
+    for y in 0..height {
+        let deg = (90.0 - (y.to_f64() + 0.5) * 180.0 / height.to_f64()).abs()
+        let dx = 40030.0 * std.f64.cos(deg * std.f64.PI / 180.0) / width.to_f64()
+        // Most air comes from the west in the middle latitudes, else from the east.
+        west.push((0.08 + 0.84 * bell((deg - 48.0) / 16.0)).to_f32())
+        // Wet around the equator, dry beside it, wet again farther out.
+        belt.push((0.67 + 0.53 * bell(deg / 15.0) - 0.45 * bell((deg - 28.0) / 9.0) + 0.21 * bell((deg - 51.0) / 12.0)).to_f32())
+        decay.push(std.f64.exp(-dx / 1900.0).to_f32())
+        refill.push(std.f64.exp(-dx / 170.0).to_f32())
+    }
+    for from_east in [false, true] {
+        let m = Vec.filled(height, 0.0f32)
+        let old = Vec.filled(height, 0.0f32)
+        let before = Vec.filled(height, sea)
+        // The first time around only finds out what the air carries.
+        for step in 0..width * 2 {
+            let x = if from_east { width - 1 - step % width } else { step % width }
+            for y in 0..height {
+                let i = y * width + x
+                if water[i] == SEA {
+                    m[y] = 1.0 - (1.0 - m[y]) * refill[y]
+                    before[y] = sea
+                    continue
+                }
+                let lift = std.f32.clamp((z[i] - before[y]) / 950.0, 0.0, 1.0)
+                let share = if from_east { 1.0 - west[y] } else { west[y] }
+                if step >= width { rain[i] += belt[y] * share * m[y] * (0.68 + 0.9 * lift) }
+                m[y] *= decay[y] * (1.0 - 0.20 * lift)
+                before[y] = z[i]
+            }
+            stir(mut m, mut old, false)
+        }
+    }
+}
+
+priv fn blow_across(water: [u8], width: u64, height: u64, mut rain: [f32]) {
+    let dy = 20015.0 / height.to_f64()
+    let decay = std.f64.exp(-dy / 1700.0).to_f32()
+    let refill = std.f64.exp(-dy / 170.0).to_f32()
+    for from_south in [false, true] {
+        let m = Vec.filled(width, 0.0f32)
+        let old = Vec.filled(width, 0.0f32)
+        for k in 0..height {
+            let row = width * (if from_south { height - 1 - k } else { k })
+            for x in 0..width {
+                if water[row + x] == SEA { m[x] = 1.0 - (1.0 - m[x]) * refill } else {
+                    rain[row + x] += 0.12 * m[x]
+                    m[x] *= decay
+                }
+            }
+            stir(mut m, mut old, true)
+        }
+    }
+}
+
+// The mean of the land around each cell. So the sea gets the values of its
+// coasts, and no small island is a desert because its cell is water.
+priv fn smooth(water: [u8], width: u64, mut rain: Vec<f32>) {
+    let height = water.len() / width
+    let old = rain.clone()
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x
+            let (sum, count) = (0.0f32, 0.0f32)
+            if water[i] != SEA || old[i] > 0.0 {
+                sum = 2.0 * old[i]
+                count = 2.0
+            }
+            for b in (if y == 0 { 0u64 } else { y - 1 })..std.num.min(y + 2, height) {
+                for a in 0..3u64 {
+                    let k = b * width + (x + a + width - 1) % width
+                    if water[k] != SEA || old[k] > 0.0 {
+                        sum += old[k]
+                        count += 1.0
+                    }
+                }
+            }
+            if count > 0.0 { rain[i] = sum / count }
+        }
+    }
+}
+
+// What open water far from land counts as.
+priv const MARITIME: f32 = 0.5
+
+// The cells of a row get thin towards a pole. There each one takes the mean of
+// as many as are as wide as one at the equator, and the last row is all one.
+priv fn even_poles(height: u64, mut rain: [f32]) {
+    let width = rain.len() / height
+    for y in 0..height {
+        let thin = std.f64.sin(std.f64.PI * (y.to_f64() + 0.5) / height.to_f64())
+        let reach = if y == 0 || y + 1 == height { width / 2 } else { std.num.min((0.5 / thin).to_u64(), width / 2) }
+        if reach == 0 { continue }
+        // Sums up to each cell, around the planet and on.
+        let sums = Vec.filled(3 * width + 1, 0.0f64)
+        for k in 0..3 * width { sums[k + 1] = sums[k] + rain[y * width + k % width].to_f64() }
+        for x in 0..width {
+            let (a, b) = (width + x - reach, width + x + reach + (if 2 * reach < width { 1u64 } else { 0u64 }))
+            rain[y * width + x] = ((sums[b] - sums[a]) / (b - a).to_f64()).to_f32()
+        }
+    }
+}
+
+/// The four cells around a direction and their weights. Beyond a pole the
+/// row goes on at the other side of the planet.
+priv fn around(a: Atlas, p: [f64; 3]) -> ([u64; 4], [f64; 4]) {
+    let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    let lat = if r > 0.0 { std.f64.asin(std.f64.clamp(p[1] / r, -1.0, 1.0)) } else { 0.0f64 }
+    let lon = if p[0] == 0.0 && p[2] == 0.0 { 0.0f64 } else { std.f64.atan2(p[2], p[0]) }
+    let fx = (0.5 + 0.5 * lon / std.f64.PI) * a.width.to_f64() - 0.5
+    let fy = (0.5 - lat / std.f64.PI) * a.height.to_f64() - 0.5
+    let (x, y) = (fx.floor(), fy.floor())
+    let (u, v) = (fx - x, fy - y)
+    let at: [u64; 4] = [0; 4]
+    for k in 0..4u64 {
+        let row = y.to_i64() + (k / 2).to_i64()
+        let column = x.to_i64() + (k % 2).to_i64()
+        if row < 0 || row >= a.height.to_i64() {
+            row = if row < 0 { -1 - row } else { 2 * a.height.to_i64() - 1 - row }
+            column += (a.width / 2).to_i64()
+        }
+        at[k] = row.to_u64() * a.width + ((column + a.width.to_i64()) % a.width.to_i64()).to_u64()
+    }
+    (at, [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v])
+}
+
+/// From 0 to 254, without steps between the cells.
+pub fn Atlas.moisture_at(a: Atlas, p: [f64; 3]) -> f64 {
+    let (at, weight) = around(a, p)
+    let sum = 0.0f64
+    for k in 0..4u64 { sum += weight[k] * a.moisture[at[k]].to_f64() }
+    sum
+}
+
+/// 1 where the sea can be, 0 where no water comes to. Only right to a cell.
+pub fn Atlas.reach_at(a: Atlas, p: [f64; 3]) -> f64 {
+    let (at, weight) = around(a, p)
+    let sum = 0.0f64
+    for k in 0..4u64 { if a.water[at[k]] >= SHORE { sum += weight[k] } }
+    sum
+}
+
+/// Share of the surface that is sea.
+pub fn Atlas.sea_share(a: Atlas) -> f64 {
+    let (sea, all) = (0.0f64, 0.0f64)
+    for y in 0..a.height {
+        let size = std.f64.sin(std.f64.PI * (y.to_f64() + 0.5) / a.height.to_f64())
+        for x in 0..a.width {
+            all += size
+            if a.water[y * a.width + x] == SEA { sea += size }
+        }
+    }
+    sea / all
+}

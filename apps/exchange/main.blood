@@ -1,0 +1,58 @@
+/// Checks what rock, water, crate and sea do to each other, A09 and A14 to A16
+/// of the release. Each comparison changes one thing only. Needs a GPU, but no
+/// window. The names of parts let several runs share the work.
+namespace exchange
+
+priv const USAGE: str = """
+usage: exchange NEW_DIR [coupling] [ground] [views] [sea]    all parts without a name
+"""
+
+pub struct Report { wrong: u64 = 0 }
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+pub fn Report.check(mut r: Report, id: str, ok: bool, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { r.wrong += 1 }
+    say("${if ok { "ok   " } else { "WRONG" }} $id $what")?
+}
+
+/// Two digits after the point.
+priv fn short(x: f64) -> f64 { (100.0 * x).round() / 100.0 }
+
+priv fn profile() -> bvoxel.world.Profile { bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M }) }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let all: Vec<str> = ["coupling", "ground", "views", "sea"]
+    let parts = if args.len() > 1 { args[1..args.len()].to_vec() } else { [x.clone() for x in all] }
+    for p in parts { if !all.contains(p) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    } }
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let dir = args[0].clone()
+    std.sys.Fs.make_dir_all(dir)?
+    let report = Report {}
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { explore.Threads, bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.from_env()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let mode = mpm_gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm_gpu.required(mode).union(bvoxel.render.required()))?
+        defer d.close()
+        d.keep_errors()
+        if parts.contains("coupling") { check_coupling(mut report, d, mode, dir)? }
+        if parts.contains("ground") { check_ground(mut report, d, mode, dir)? }
+        if parts.contains("views") { check_views(mut report, d, mode, dir)? }
+        if parts.contains("sea") { check_sea(mut report, d, mode, dir)? }
+        let errors = d.take_errors()
+        if !errors.is_empty() { fail errors[0].clone() }
+    } }
+    say(if report.wrong == 0 { "all checks passed" } else { "${report.wrong} checks are WRONG" })?
+    if report.wrong == 0 { 0 } else { 1 }
+}

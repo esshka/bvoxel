@@ -34,13 +34,16 @@ pub fn View.new(t: bplanet.Terrain, lens: Lens) -> View {
 
 pub fn View.cubes(v: View) -> u64 { v.shells.len() }
 
+/// All cubes of the surface. For checks.
+pub fn View.pieces(v: View) -> Vec<bvoxel.Piece> { v.tree.pieces() }
+
 /// Whether an edit can change the mesh. Without one it only depends on the planet.
 pub fn is_edited(t: bplanet.Terrain, n: bvoxel.Node) -> bool { t.edited(n.samples().grow(1i64 << n.level.to_i64())) }
 
 /// The mesh that the view shows for a piece.
 pub fn build(t: bplanet.Terrain, p: bvoxel.Piece) -> bvoxel.Mesh {
     let c = t.cube(p.node, p.seams)
-    bvoxel.surface(8, p.seams, c.grids()) { grid, at => c.material(grid, at) }
+    bvoxel.surface(8, p.seams, c.grids()) { grid, at => c.rock(grid, at) }
 }
 
 /// The meshes of some pieces, in order. A frame has few of them, and then one
@@ -54,6 +57,12 @@ pub fn build_all(t: bplanet.Terrain, pieces: [bvoxel.Piece]) -> Vec<bvoxel.Mesh>
 pub fn View.invalidate(mut v: View, t: bplanet.Terrain, c: Change) {
     let probe = bplanet.Probe.new()
     for n in v.tree.edited(c.box, { n => t.judge_near(mut probe, n) }) { let _ = v.shells.remove(n) }
+}
+
+/// Gives the cubes in a box once more with take_changes, for a picture that
+/// shows more than their rock.
+pub fn View.touch(mut v: View, box: bvoxel.Box) {
+    for n in v.shells.keys_view() { if n.samples().touches(box) { let _ = v.changed.insert(n) } }
 }
 
 /// Follow the camera and build about `budget` meshes at most, the most visible

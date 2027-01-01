@@ -21,7 +21,7 @@ priv fn same_rock(a: bplanet.Terrain, b: bplanet.Terrain) -> bool {
 }
 
 priv fn first_session() needs { std.sys.Fs, std.tasks.Tasks } fails { Damage, bvoxel.store.Error, std.sys.IoError } {
-    let w = World.open("save", moon())?
+    let w = World.open("save", Profile { planet: moon() })?
     defer World.close(move w)
     for i in 0..3u64 { assert w.dig(digs()[i])?.revision == i + 1 }
     assert w.terrain().regions().len() == 8
@@ -30,7 +30,7 @@ priv fn first_session() needs { std.sys.Fs, std.tasks.Tasks } fails { Damage, bv
 }
 
 priv fn reopened(rock: bplanet.Terrain) needs { std.sys.Fs, std.tasks.Tasks } fails { Damage, bvoxel.store.Error, std.sys.IoError } {
-    let w = World.open("save", moon())?
+    let w = World.open("save", Profile { planet: moon() })?
     defer World.close(move w)
     assert w.revision() == 5 && same_rock(w.terrain(), rock)
     // After a replay this must include what only the journal had.
@@ -45,7 +45,7 @@ test "a mine across regions is the same after each way to open it again" {
         reopened(rock)?
         reopened(rock)?
         let refused = try {
-            World.open("save", bplanet.Planet { seed: 6, ..moon() })?.close()
+            World.open("save", Profile { planet: bplanet.Planet { seed: 6, ..moon() } })?.close()
             false
         } catch {
             bvoxel.store.Error.IdentityMismatch => true
@@ -124,5 +124,102 @@ test "the whole planet stays closed in every frame of a flight with digs" {
         let levels: Set<u32> = Set.new()
         for p in v.tree.pieces() { let _ = levels.insert(p.node.level) }
         assert levels.len() >= 4
+    }
+}
+
+// What version 0.1 wrote for a world of this seed, from a file of it.
+priv fn old_identity(seed: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BVW1")
+    b.push_u32_le(1)
+    b.push_u32_le(1)
+    b.push_u64_le(seed)
+    b.push_u64_le(0x41584DAE00000000)
+    b.push_u64_le(0x40B0680000000000)
+    b.into_vec()
+}
+
+test "a saved world tells its profile, and an old one stays without a sea" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let old = Profile { planet: bplanet.Planet { seed: 20270101 } }
+        assert identity(old) == old_identity(20270101) && profile_of(old_identity(20270101)) == .Some(old)
+        let new = living(old.planet, Living { sea_m: 1200.0, warmer_c: -2.5 })
+        assert profile_of(identity(new)) == .Some(new) && identity(new) != identity(old)
+        // Another version of the generator is not ours to guess.
+        let later = old_identity(20270101)
+        later[4] = 2
+        assert profile_of(later) is .None && profile_of([1, 2, 3]) is .None
+
+        assert saved_profile("nowhere")? is .None
+        for p in [old, new] {
+            let dir = if p == old { "old" } else { "new" }
+            World.open(dir, p)?.close()
+            assert saved_profile(dir)? == .Some(p)
+            let refused = try {
+                World.open(dir, if p == old { new } else { old })?.close()
+                false
+            } catch {
+                bvoxel.store.Error.IdentityMismatch => true
+                _ => ?
+            }
+            assert refused && saved_profile(dir)? == .Some(p)
+        }
+    }
+}
+
+test "the same rock with and without a sea, but snow only where the old worlds had it" {
+    let old = bplanet.Planet { seed: 20270101 }
+    let new = living(old, Living { sea_m: 1200.0 }).planet
+    let probe = bplanet.Probe.new()
+    let snow = 0u64
+    for i in 0..3000u64 {
+        let a = 0.002 * i.to_f64()
+        let d: [f64; 3] = [a.cos(), 0.3 * (5.0 * a).sin(), a.sin()]
+        let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        let h = old.height_m(old.radius_m * d[0], old.radius_m * d[1], old.radius_m * d[2])
+        let f = 4.0 * (old.radius_m + h - 0.3) / r
+        let s = bvoxel.Point.new((d[0] * f).to_i64(), (d[1] * f).to_i64(), (d[2] * f).to_i64())
+        assert old.sample(mut probe, s) == new.sample(mut probe, s)
+        let (a_, b_) = (old.material(mut probe, s), new.material(mut probe, s))
+        assert b_ != bplanet.SNOW && (a_ == b_ || (a_ == bplanet.SNOW && b_ == bplanet.SOIL))
+        if a_ == bplanet.SNOW { snow += 1 }
+    }
+    assert snow > 50
+}
+
+test "the sea is where the ground is low, in steps or at once" {
+    provide { std.tasks.PoolTasks } {
+        let p = living(bplanet.Planet { seed: 20270101 }, Living { sea_m: 1200.0 })
+        let g = Geography.new(p.planet, Living { sea_m: 1200.0 }) { tasks => measure_all(p.planet, tasks) }
+        assert (100.0 * g.atlas().sea_share() - 64.8).abs() < 0.1
+        let eye = g.stand(Spot { lat: 1.591, lon: -4.014, height_m: 100.0 }).eye
+        let at_once = g.finish(eye)
+        assert at_once.len() == 3
+        // The same a little at a time, as in a window.
+        let other = Geography.new(p.planet, Living { sea_m: 1200.0 }) { tasks => measure_all(p.planet, tasks) }
+        let steps: Vec<Sheet> = []
+        let frames = 0u32
+        while steps.len() < 3 {
+            let tasks = other.wants(eye, 7)
+            if tasks.is_empty() { if other.advance(7) is .Some(s) { steps.push(s) } } else { other.learn(tasks, measure_all(p.planet, tasks)) }
+            frames += 1
+        }
+        assert frames > 50
+        for i in 0..3u64 { assert steps[i].pixels == at_once[i].pixels }
+        // Sea only lies over low ground, and a start is never under it.
+        let sea = 0u64
+        for i in 0..2000u64 {
+            let q = (Spot { lat: 1.591 + 0.0001 * (i % 50).to_f64() - 0.0025, lon: -4.014 + 0.0001 * (i / 50).to_f64(), height_m: 0.0 }).direction()
+            if g.is_sea(q) {
+                assert g.ground_m(q) < 0.0 && g.biome(q) == .Ocean
+                sea += 1
+            }
+        }
+        assert sea > 100 && sea < 1900
+        for sea_m in [1200.0f64, 1500.0] {
+            let h = Geography.new(p.planet, Living { sea_m }) { tasks => measure_all(p.planet, tasks) }
+            let start = h.dry_place([6340103.4, -768.0, -640000.7])
+            assert h.ground_m(start.at) >= 3.0 && (start.moved_m == 0.0) == (sea_m == 1200.0)
+        }
     }
 }

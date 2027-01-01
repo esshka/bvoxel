@@ -1,0 +1,26 @@
+Package {
+    name: "exchange"
+    version: "0.1.0"
+    src: "."
+    entry: "exchange.main"
+    deps: [
+        Dep { name: "explore", caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock], allow_ffi: true }
+        Dep { name: "bvoxel" }
+        Dep { name: "bclimate" }
+        Dep { name: "bplanet", caps: [.Scheduler] }
+        Dep { name: "bvoxel_store" }
+        Dep { name: "bvoxel_physics", caps: [.Scheduler] }
+        Dep { name: "bvoxel_world", caps: [.Scheduler] }
+        Dep { name: "bvoxel_pool", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bvoxel_render", caps: [.Env], allow_ffi: true }
+        Dep { name: "bphysics", caps: [.Scheduler] }
+        Dep { name: "bphysics_gpu", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "mpm", caps: [.Scheduler] }
+        Dep { name: "mpm_gpu", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bbox3d", caps: [.Scheduler] }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_types", caps: [.Env] }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]
+    ffi: Ffi {}
+}

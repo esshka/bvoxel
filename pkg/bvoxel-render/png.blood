@@ -9,8 +9,9 @@ priv fn chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
     out.push_u32_be(std.hash.crc32(body))
 }
 
-/// A PNG file of tightly packed RGBA8 rows, top row first.
-pub fn png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+/// A PNG file of tightly packed RGBA8 rows, top row first. `comment` is for
+/// programs that read the text in a picture.
+pub fn png(width: u32, height: u32, rgba: [u8], comment: str = "") -> Vec<u8> {
     let stride = width.to_u64() * 4
     assert width > 0 && height > 0 && rgba.len() == stride * height.to_u64()
     let header = std.bytes.Bytes.new()
@@ -25,6 +26,7 @@ pub fn png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
     chunk(mut out, "IHDR", header)
+    if !comment.is_empty() { chunk(mut out, "tEXt", std.bytes.of_str("Comment\0$comment")) }
     chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(rows))
     chunk(mut out, "IEND", [])
     out.into_vec()

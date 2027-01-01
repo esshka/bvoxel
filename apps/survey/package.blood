@@ -1,0 +1,20 @@
+Package {
+    name: "survey"
+    version: "0.1.0"
+    src: "."
+    entry: "survey.main"
+    deps: [
+        Dep { name: "explore", caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock], allow_ffi: true }
+        Dep { name: "bvoxel" }
+        Dep { name: "bclimate" }
+        Dep { name: "bplanet", caps: [.Scheduler] }
+        Dep { name: "bvoxel_store" }
+        Dep { name: "bvoxel_world", caps: [.Scheduler] }
+        Dep { name: "bvoxel_render", caps: [.Env], allow_ffi: true }
+        Dep { name: "bcompute_gpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+        Dep { name: "bgpu_types", caps: [.Env] }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]
+    ffi: Ffi {}
+}

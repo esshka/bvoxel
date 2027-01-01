@@ -1,0 +1,8 @@
+/// Where the sea, the heat and the rain of a planet are. No capabilities and
+/// no planet: it only asks for heights.
+Package {
+    name: "bclimate"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

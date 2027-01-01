@@ -51,6 +51,8 @@ pub struct Cube {
     priv grids: Vec<bvoxel.Grid>
     /// Right at the samples in the rock which the mesh asks for.
     priv materials: Vec<Vec<u16>>
+    /// Height of the ground over the radius there, before any dig.
+    priv grounds: Vec<Vec<f32>>
 }
 
 /// The samples of a grid that come from edits, in rows as from Grid.reads.
@@ -111,7 +113,7 @@ pub fn Terrain.cube(t: Terrain, n: bvoxel.Node, seams: u8) -> Cube {
     let ring = box.grow(stride)
     // The corner of a coarse cell is this much below the ground it stands for.
     let slack_m = if n.level == 0 { 0.0f64 } else { 1.74 * n.cell_m() }
-    let c = Cube { grids: [], materials: [] }
+    let c = Cube { grids: [], materials: [], grounds: [] }
     let k = new_work(t.planet(), ring)
     let bores = new_bores(t.planet(), box)
     let edited = t.edited(ring)
@@ -125,13 +127,16 @@ pub fn Terrain.cube(t: Terrain, n: bvoxel.Node, seams: u8) -> Cube {
         k.outline(mut bores, all[i], mut g, mut known)
         let edits = if edited { overlay(t, all[i], mut g, mut known) } else { Edits { rows: [], words: [] } }
         let materials: Vec<u16> = []
+        let grounds: Vec<f32> = []
         if g.crossed() {
             let reads = g.reads()
             k.finish(all[i], mut g, mut known, reads.distances)
             materials = k.paint(all[i], g, edits, reads.materials, slack_m)
+            grounds = k.grounds(all[i], g, edits, reads.distances)
         }
         c.grids.push(move g)
         c.materials.push(move materials)
+        c.grounds.push(move grounds)
     }
     c
 }
@@ -441,6 +446,36 @@ priv fn Work.dig_veins(mut k: Work, depths: [f64; 64], mut out: [u16]) {
     k.late.batch.count = 0
 }
 
-/// The material of a sample in the rock at the end of a crossed edge, from its
-/// grid and its place there.
-pub fn Cube.material(c: Cube, grid: u64, at: u64) -> u16 { c.materials[grid][at] }
+// The height of the ground in the direction of the given samples.
+priv fn Work.grounds(k: Work, place: Place, g: bvoxel.Grid, edits: Edits, rows: [u64]) -> Vec<f32> {
+    let out = Vec.filled(g.values.len(), 0.0f32)
+    for row in 0..rows.len() {
+        let bits = rows[row]
+        while bits != 0 {
+            let at = std.u64.trailing_zeros(bits) + g.w * row
+            bits &= bits - 1
+            out[at] = k.heights[at].to_f32()
+        }
+    }
+    if edits.rows.is_empty() { return out }
+    // Nobody has asked for it yet where edits replaced the sample.
+    let probe = Probe.new()
+    for row in 0..rows.len() {
+        let bits = rows[row] & edits.rows[row]
+        while bits != 0 {
+            let u = std.u64.trailing_zeros(bits)
+            bits &= bits - 1
+            let m: [f64; 3] = [0.0; 3]
+            m[place.axes[0]] = place.m[0][u]
+            m[place.axes[1]] = place.m[1][row % g.h]
+            m[place.axes[2]] = place.m[2][row / g.h]
+            out[u + g.w * row] = k.patch.planet.height_near(mut probe, m[0], m[1], m[2]).to_f32()
+        }
+    }
+    out
+}
+
+/// The material of a sample at the end of a crossed edge, from its grid and
+/// its place there, 0 if it is air, and the height of the ground over the radius that
+/// the planet had there before any dig.
+pub fn Cube.rock(c: Cube, grid: u64, at: u64) -> bvoxel.Rock { bvoxel.Rock { material: c.materials[grid][at], ground_m: c.grounds[grid][at] } }

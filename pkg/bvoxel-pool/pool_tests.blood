@@ -11,7 +11,7 @@ test "water runs off the edge, stays in a pit, and follows a dig" {
         let d = adapter.request_device(required_features: mpm_gpu.required(mode))?
         defer d.close()
         d.keep_errors()
-        let w = bvoxel.world.World.open("save", small().planet())?
+        let w = bvoxel.world.World.open("save", bvoxel.world.Profile { planet: small().planet() })?
         defer bvoxel.world.World.close(move w)
         // A pit of 2.5 m, and the ball of water over it is larger than the pit.
         let _ = w.dig(bubble(place(0.0), 2.5))?
@@ -46,5 +46,124 @@ test "water runs off the edge, stays in a pit, and follows a dig" {
         p.run(60)?
         let fallen = p.count(-1.0)?
         assert fallen.in_rock == 0 && fallen.low == 0 && fallen.total > 90000
+    } }
+}
+
+// Metres to the north of the line of the sea, and over the sea.
+priv struct Beach { up: [f64; 3], north: [f64; 3], level_m: f64 }
+priv fn Beach.at(b: Beach, north_m: f64, over_m: f64) -> [f64; 3] {
+    let out: [f64; 3] = [0.0; 3]
+    for a in 0..3u64 { out[a] = (b.level_m + over_m) * b.up[a] + north_m * b.north[a] }
+    out
+}
+priv fn Beach.point(b: Beach, north_m: f64, over_m: f64) -> bvoxel.Point {
+    let p = b.at(north_m, over_m)
+    bvoxel.Point.new((1024.0 * p[0]).to_i64(), (1024.0 * p[1]).to_i64(), (1024.0 * p[2]).to_i64())
+}
+
+@tag("gpu")
+test "drops in the sea become sea, and the ones beside it stay" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.MemFs } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let mode = mpm_gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm_gpu.required(mode))?
+        defer d.close()
+        d.keep_errors()
+        let planet = bplanet.Planet { seed: 20270101, snowy: false }
+        let l = bvoxel.world.Living { sea_m: 1200.0 }
+        let g = bvoxel.world.Geography.new(planet, l) { tasks => bvoxel.world.measure_all(planet, tasks) }
+        // A beach with the sea to the south. Local metres with the sea at 0.
+        let spot = bvoxel.world.Spot { lat: -1.3217, lon: -6.8403, height_m: 0.0, tilt: 0.0 }
+        let (up, r) = (spot.direction(), planet.radius_m + l.sea_m)
+        let _ = g.finish(up)
+        let north = g.stand(spot).forward
+        let b = Beach { up, north, level_m: r }
+        let w = bvoxel.world.World.open("save", bvoxel.world.living(planet, l))?
+        defer bvoxel.world.World.close(move w)
+        // Two pits with half a metre of rock between them.
+        let _ = w.dig(bvoxel.Dig { from: b.point(16.0, 3.0), to: b.point(16.0, -5.0), radius: 2048 })?
+        let _ = w.dig(bvoxel.Dig { from: b.point(20.5, 3.0), to: b.point(20.5, -5.0), radius: 2048 })?
+        let f = bvoxel.world.Flood.new(w.terrain(), l)
+        let _ = f.finish(w.terrain(), g)
+        let drops: Vec<[f64; 3]> = []
+        let frame = bvoxel.Frame.at(b.at(18.0, 0.0))
+        let probe = bplanet.Probe.new()
+        for k in 0..28u32 { for j in 0..60u32 { for i in 0..64u32 {
+            let p = b.at(13.9 + 0.13 * i.to_f64(), -6.9 + 0.13 * j.to_f64())
+            let q = frame.to_local(p)
+            // Across the line from pit to pit.
+            let side = 0.13 * k.to_f64() - 1.8
+            let east: [f64; 3] = [up[1] * north[2] - up[2] * north[1], up[2] * north[0] - up[0] * north[2], up[0] * north[1] - up[1] * north[0]]
+            let here: [f64; 3] = [p[0] + side * east[0], p[1] + side * east[1], p[2] + side * east[2]]
+            if w.terrain().distance_m(mut probe, here) > 0.12 && q[1] < 2.0 { drops.push(frame.to_local(here)) }
+        } } }
+        assert drops.len() > 30000 && drops.len() < DROPS
+        let poured = drops.len()
+        let p = Pool.open(d, mode, w, Start { frame, corner: [-9.6, -13.5, -9.6], drops, crate: [0.0, 4.0, 0.0] })?
+        defer Pool.close(move p)
+        // No way for the sea yet, so nothing goes.
+        p.meet_sea(g, f)?
+        assert p.drops()?.len() == poured
+
+        // A canal from the sea into the near pit only.
+        let change = w.dig(bvoxel.Dig { from: b.point(-30.0, -1.5), to: b.point(16.0, -1.5), radius: 1024 })?
+        p.publish(w, change)?
+        f.publish(w.terrain(), l, change)
+        let .Some(box) = f.finish(w.terrain(), g) else { return assert false }
+        assert p.is_near(box)
+        let (before, wet) = (p.drops()?, 0u64)
+        for q in before { if g.in_sea(q) || f.holds(g, q) { wet += 1 } }
+        assert wet > 10000 && before.len() - wet > 10000
+        p.meet_flood(f)?
+        let (after, still) = (p.drops()?, 0u64)
+        for q in after { if g.in_sea(q) || f.holds(g, q) { still += 1 } }
+        // All that is dry is there, and no more than the last ones at a wall are wet.
+        assert after.len() - still == before.len() - wet
+        assert still * 500 < wet
+        // Water over the sea falls into it, and none of it comes back.
+        p.run(240)?
+        let (later, sunk) = (p.drops()?, 0u64)
+        for q in later { if g.in_sea(q) || f.holds(g, q) { sunk += 1 } }
+        assert later.len() < after.len() && later.len() > 5000 && sunk * 200 < wet
+    } }
+}
+
+@tag("gpu")
+test "drops that nobody uses stay away on a slope" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.MemFs } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let mode = mpm_gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm_gpu.required(mode))?
+        defer d.close()
+        d.keep_errors()
+        let w = bvoxel.world.World.open("save", bvoxel.world.Profile { planet: small().planet() })?
+        defer bvoxel.world.World.close(move w)
+        let level = bvoxel.Frame.at(place(0.0))
+        let p = Pool.open(d, mode, w, dry(place(0.0)))?
+        defer Pool.close(move p)
+        // The same ground, turned by 35 degrees towards each corner. One of them
+        // leads from the waiting drops right into the middle.
+        for turn in 0..4u32 {
+            let (e, n) = (if turn < 2 { 0.405f64 } else { -0.405 }, if turn % 2 == 0 { 0.405f64 } else { -0.405 })
+            let h = (1.0 - e * e - n * n).sqrt()
+            let l = (h * h + e * e).sqrt()
+            let frame = bvoxel.Frame {
+                origin: level.origin, y: level.direction([e, h, n]), x: level.direction([h / l, -e / l, 0.0]),
+                z: level.direction([-e * n / l, -h * n / l, l]),
+            }
+            let drops: Vec<[f64; 3]> = []
+            for i in 0..1000u32 { drops.push([0.1 * (i % 10).to_f64(), 1.5 + 0.1 * (i / 100).to_f64(), 0.1 * (i / 10 % 10).to_f64()]) }
+            p.move_to(w, Start { frame, corner: CORNER, drops, crate: [0.0, 4.0, 0.0] })?
+            p.run(2)?
+            assert p.count(0.0)?.total == 1000
+            p.run(40)?
+            assert p.count(0.0)?.total <= 1000
+        }
     } }
 }

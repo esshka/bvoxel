@@ -1,0 +1,23 @@
+mine at 6340103.400025612 -768.0008963933149 -640000.746994429 m, region corner 7.437632723711431 m down
+the mine is 124.0 m over the sea
+ok    the save directory is new
+1-orbit: 406 cubes, 406 built in 1 ms
+2-flight: 16616 cubes, 16602 built in 50 ms
+ok    the gallery changed 8 regions
+ground ready in 68 ms
+water: 107229 drops, 0 ran down, 0 in the rock, at most 0 cm deep
+ok    the basin holds its water
+3-basin: 25571 cubes, 11565 built in 28 ms
+4-closed: 26192 cubes, 956 built in 2 ms
+live dig: saved and cut in 1 ms, colliders and water field in 6 ms
+5-breakthrough: 26192 cubes, 120 built in 0 ms
+water: 107229 drops, 107229 ran down, 0 in the rock, at most 1 cm deep
+ok    most of the water went down the new shaft
+ok    no water is in the rock
+6-flooded: 26192 cubes, 0 built in 0 ms
+opened again in 7 ms
+ok    every sample of the mine came back
+water: 107229 drops, 107229 ran down, 0 in the rock, at most 0 cm deep
+ok    water runs through the saved mine
+7-inside: 26472 cubes, 554 built in 2 ms
+8-leaving: 25414 cubes, 1966 built in 7 ms
