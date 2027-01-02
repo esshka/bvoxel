@@ -108,8 +108,8 @@ pub fn Game.jump(mut g: Game, move p: Pilot) {
 }
 
 /// Saves a dig and shows it to everything that depends on the rock.
-pub fn Game.dig(mut g: Game, d: bvoxel.Dig) -> bvoxel.world.Change needs { std.sys.Fs, std.tasks.Tasks, bgpu.Gpu, std.Log }
-    fails { bvoxel.store.Error, std.sys.IoError, mpm.Invalid, bbox3d.WorldError } requires d.valid() {
+pub fn Game.dig(mut g: Game, d: bvoxel.Dig) -> bvoxel.world.Change needs { std.sys.Fs, std.tasks.Tasks, Meshes, bgpu.Gpu, std.Log }
+    fails { bgpu.Error, bvoxel.store.Error, std.sys.IoError, mpm.Invalid, bbox3d.WorldError } requires d.valid() {
     let change = g.world.dig(d)?
     g.basin.publish(g.world, change)?
     g.view_.invalidate(g.world.terrain(), change)
@@ -117,18 +117,62 @@ pub fn Game.dig(mut g: Game, d: bvoxel.Dig) -> bvoxel.world.Change needs { std.s
         land.flood.publish(g.world.terrain(), land.geography.living(), change)
         g.land = .Some(move land)
     }
+    if g.connect() is .Some(box) { if g.land is .Some(l) { g.basin.meet(l, .Some(box))? } }
     change
+}
+
+/// Lets the sea into every dig from where it can get to the water of the
+/// basin, in the same moment for every eye. What is elsewhere can wait for
+/// Game.step, because only pictures show it.
+priv fn Game.connect(mut g: Game) -> Option<bvoxel.Box> needs { std.tasks.Tasks, Meshes } {
+    let planet = g.world.profile().planet
+    let .Some(l) = std.mem.replace(mut g.land, .None) else { return .None }
+    let changed: Option<bvoxel.Box> = .None
+    loop {
+        let tiles = l.flood.ahead()
+        if tiles.is_empty() { break }
+        chart(mut l.geography, planet, tiles)
+        if l.flood.connect(g.world.terrain(), l.geography) is .Some(box) {
+            changed = .Some(if changed is .Some(o) { o.join(box) } else { box })
+        }
+    }
+    g.land = .Some(move l)
+    if changed is .Some(box) { g.view_.touch(box) }
+    changed
+}
+
+priv fn chart(mut g: bvoxel.world.Geography, planet: bplanet.Planet, tiles: [bclimate.Tile]) needs { std.tasks.Tasks, Meshes } {
+    let lacks = g.lacks(tiles)
+    if !lacks.is_empty() { g.learn(lacks, Meshes.measure(planet, lacks)) }
+    g.chart(tiles)
 }
 
 /// New water with the crate over a place on the rock. Not in the sea, which
 /// would take all of it at once, and not through it.
-pub fn Game.pour(mut g: Game, at: [f64; 3]) -> Pouring needs { std.tasks.Tasks, bgpu.Gpu, std.Log }
+pub fn Game.pour(mut g: Game, at: [f64; 3]) -> Pouring needs { std.tasks.Tasks, Meshes, bgpu.Gpu, std.Log }
     fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError } {
-    let e = g.pilot.eye
-    if g.land is .Some(l) { if l.is_between(at, e) { return .InSea } }
-    if !g.basin.pour(g.world, at, e)? { return .NoRoom }
-    if g.land is .Some(l) { g.basin.meet(l, .None)? }
-    .Done
+    let (e, planet) = (g.pilot.eye, g.world.profile().planet)
+    let (points, bricks) = bvoxel.pool.ground_of(at)
+    let tiles = bvoxel.world.tiles_of(points)
+    // What the sea is here must be known before the water comes, and not only
+    // when the eye has its charts.
+    if std.mem.replace(mut g.land, .None) is .Some(l) {
+        let all = tiles.clone()
+        for t in bvoxel.world.tiles_of([e]) { all.push(t) }
+        chart(mut l.geography, planet, all)
+        l.flood.watch(.Some(bricks))
+        g.land = .Some(move l)
+    }
+    let _ = g.connect()
+    let in_sea = if g.land is .Some(l) { l.is_between(at, e) } else { false }
+    let done = !in_sea && g.basin.pour(g.world, at, e)?
+    if std.mem.replace(mut g.land, .None) is .Some(l) {
+        // Without new water the old one is still there.
+        if done { l.geography.hold(move tiles) } else { l.flood.watch(g.basin.bricks()) }
+        g.land = .Some(move l)
+    }
+    if done { if g.land is .Some(l) { g.basin.meet(l, .None)? } }
+    if done { .Done } else if in_sea { .InSea } else { .NoRoom }
 }
 
 /// One frame of `dt` seconds for a picture that is `height` pixels high. With
@@ -184,13 +228,12 @@ pub fn Game.step(mut g: Game, mut c: Controls, dt: f64, height: u32) -> Step
         let charts = if g.loading { 4 * CHARTS } else { CHARTS }
         let tasks = l.geography.wants(g.pilot.eye, charts)
         if !tasks.is_empty() { l.geography.learn(tasks, Meshes.measure(planet, tasks)) } else if l.geography.advance(charts) is .Some(w) {
+            // For the picture only. The basin has charts of its own.
             g.renderer.put_window(w.window, w.pixels)
-            g.basin.meet(l, .None)?
         }
         g.height_m = l.geography.height_m(g.pilot.eye)
         if l.flood.advance(g.world.terrain(), l.geography, if g.loading { 8 * SEEPING } else { SEEPING }) is .Some(box) {
             g.view_.touch(box)
-            g.basin.meet(l, .Some(box))?
         }
         g.in_sea = l.is_under(g.pilot.eye)
         g.pilot.sea_m = if l.geography.is_sea(g.pilot.eye) { .Some(l.geography.above_sea_m(g.pilot.eye)) } else { .None }

@@ -28,6 +28,8 @@ pub linear struct Outlet {
     priv place: bgpu.Buffer
     priv floors: bgpu.Buffer
     priv samples: bgpu.Buffer
+    /// One number: the drops that became sea since forget.
+    priv taken: bgpu.Buffer
     priv work: bcompute_gpu.Dispatch
     /// Columns or samples with the sea. Without any nothing has to run.
     priv columns: u64 = 0
@@ -49,6 +51,7 @@ priv fn outlet_module() -> bnaga.Module {
     let place = k.uniform4("place", 4)
     let floors = k.input("floors", COLUMNS * COLUMNS)
     let samples = k.indices("samples", WORDS)
+    let taken = k.counter("taken", 1)
     let id = k.lane()
     let count = k.u(DROPS.to_u32())
     let outside = k.at_least(id, count)
@@ -131,6 +134,12 @@ priv fn outlet_module() -> bnaga.Module {
     let low = k.both(wx, wz)
     let waits = k.both(low, wy)
     let gone = k.either(sunk, waits)
+    k.when(sunk) { mut s =>
+        // The corner can be under the sea, and who waits there left before.
+        let (no, yes) = (s.u(0), s.u(1))
+        let new = s.choose_u(waits, no, yes)
+        s.atomic_add_u(taken, no, new)
+    }
     let to = k.vec3(k.element(level3, 1), k.element(level3, 2), k.w(level4))
     k.when(gone) { mut s =>
         let volume = s.f(1.0)
@@ -155,9 +164,10 @@ pub fn Outlet.open(d: bgpu.Device, drops: bgpu.Buffer) -> Outlet needs { bgpu.Gp
     let place = scope.keep(d.create_buffer(label: "place of the pool", size: 64, usage: bgpu_types.BufferUsages.UNIFORM | to))
     let floors = scope.keep(d.create_buffer(label: "ground of the sea", size: 4 * (COLUMNS * COLUMNS).to_u64(), usage: storage | to))
     let samples = scope.keep(d.create_buffer(label: "sea in the rock", size: 4 * WORDS.to_u64(), usage: storage | to))
+    let taken = scope.keep(d.create_buffer(label: "drops that became sea", size: 4, usage: storage | to | bgpu_types.BufferUsages.COPY_SRC))
     let pipeline = bcompute_gpu.Pipeline.compile(d, mut scope, outlet_module())?
-    let work = pipeline.bind(d, mut scope, [drops, place, floors, samples], DROPS.to_u32())?
-    Outlet { device: d.share(), resources: move scope, place, floors, samples, work, rows: no_place(), exit: [bphysics_gpu.DRAIN_PARK; 3] }
+    let work = pipeline.bind(d, mut scope, [drops, place, floors, samples, taken], DROPS.to_u32())?
+    Outlet { device: d.share(), resources: move scope, place, floors, samples, taken, work, rows: no_place(), exit: [bphysics_gpu.DRAIN_PARK; 3] }
 }
 
 pub fn Outlet.close(move o: Outlet) needs { bgpu.Gpu, std.Log } {
@@ -167,7 +177,8 @@ pub fn Outlet.close(move o: Outlet) needs { bgpu.Gpu, std.Log } {
 }
 
 /// Another place, and nobody has told yet where the sea is there.
-pub fn Outlet.forget(mut o: Outlet) {
+pub fn Outlet.forget(mut o: Outlet) needs { bgpu.Gpu, std.Log } {
+    o.device.write_buffer(o.taken, 0, bgpu.bytes_of([0u32]))
     o.columns = 0
     o.full = 0
     o.rows = no_place()
@@ -238,7 +249,19 @@ priv fn bricks_around(f: bvoxel.Frame, corner: [f64; 3]) -> bvoxel.Box {
     bvoxel.Box { lo, hi: lo.add(bvoxel.Point.new(n, n, n)) }
 }
 
-/// The place, and the sea over the first ground of the planet.
+priv fn column(f: bvoxel.Frame, corner: [f64; 3], i: u32, j: u32) -> [f64; 3] {
+    let step = SIZE_M / COLUMNS.to_f64()
+    f.to_planet(corner[0] + step * (i.to_f64() + 0.5), 0.0, corner[2] + step * (j.to_f64() + 0.5))
+}
+
+priv fn columns(f: bvoxel.Frame, corner: [f64; 3]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for j in 0..COLUMNS { for i in 0..COLUMNS { out.push(column(f, corner, i, j)) } }
+    out
+}
+
+/// The place, and the sea over the first ground of the planet. Only where the
+/// finest chart says so, see Geography.has_sea.
 pub fn Outlet.chart(mut o: Outlet, f: bvoxel.Frame, corner: [f64; 3], g: bvoxel.world.Geography) needs { bgpu.Gpu, std.Log, std.tasks.Tasks } {
     let low = f.to_planet(corner[0], corner[1], corner[2])
     let b = first_brick(f, corner)
@@ -254,12 +277,11 @@ pub fn Outlet.chart(mut o: Outlet, f: bvoxel.Frame, corner: [f64; 3], g: bvoxel.
     o.rows = move rows
     let lines: Vec<u32> = []
     for j in 0..COLUMNS { lines.push(j) }
-    let step = SIZE_M / COLUMNS.to_f64()
     let parts = std.tasks.par_map_dynamic(lines, 4, { j =>
         let out: Vec<f32> = []
         for i in 0..COLUMNS {
-            let p = f.to_planet(corner[0] + step * (i.to_f64() + 0.5), 0.0, corner[2] + step * (j.to_f64() + 0.5))
-            out.push(if g.is_sea(p) { ((level + g.ground_m(p) - SLACK_M - corner[1]) / CELL_M).to_f32() } else { NO_SEA })
+            let p = column(f, corner, i, j)
+            out.push(if g.has_sea(p) { ((level + g.ground_m(p) - SLACK_M - corner[1]) / CELL_M).to_f32() } else { NO_SEA })
         }
         out
     })
@@ -281,6 +303,11 @@ pub fn Outlet.fill(mut o: Outlet, f: bvoxel.Frame, corner: [f64; 3], sea: bvoxel
     if full == 0 && o.clean { return }
     o.clean = full == 0
     o.device.write_buffer(o.samples, 0, bgpu.bytes_of(words))
+}
+
+/// Waits for the GPU. How many drops became sea since forget.
+pub fn Outlet.count(o: Outlet) -> u64 needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    bgpu.to_u32s(o.device.download_buffer(o.taken)?)[0].to_u64()
 }
 
 /// Just before each tick.

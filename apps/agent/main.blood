@@ -118,7 +118,7 @@ priv fn serve(d: bgpu.Device, mode: mpm.Accumulation, mut r: mcp.stdio.Runner, m
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error, Wrong, bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, bvoxel.world.Damage, std.sys.IoError } {
     let tools = catalog()?
-    let config = mcp.Session.Config.new("bvoxel", "0.1.0")
+    let config = mcp.Session.Config.new("bvoxel", "0.2.1")
     config.instructions = .Some(ABOUT.clone())
     config.max_outbound_bytes = 67108864
     let m = mcp.Session.new(move config, mcp.Catalog.new(mcp.Catalog.Spec { tools: tools.clone() })?)?

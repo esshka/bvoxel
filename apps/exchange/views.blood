@@ -84,6 +84,12 @@ priv fn check_views(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: 
     r.check("A15", alike(still, slow), "30 pictures per second in place of 60: ${slow.text()}")?
 }
 
+// A quarter of the ground of a pool.
+priv const BESIDE_SEA: u64 = 1024
+// Most of the water runs over the edge of the pool before it gets that low. But
+// so many drops must get into the sea there.
+priv const SOME_SEA: u64 = 5000
+
 /// The drops of a game, and how many are where none may be.
 @derive(Copy) priv struct Found { all: u64, in_sea: u64, in_rock: u64 }
 
@@ -107,15 +113,25 @@ priv fn wait(mut g: explore.Game, seconds: u32) needs { bgpu.Gpu, std.Log, explo
     for _ in 0..60 * seconds { let _ = g.step(mut c, 1.0 / 60.0, 450)? }
 }
 
-// The nearest ground to the eye that is between two heights over the sea.
-priv fn find_beach(eye: [f64; 3], low_m: f64, high_m: f64) -> Option<(bvoxel.Frame, f64)> {
+// How much of the ground of a pool at a place is under the sea, of 4096 columns.
+priv fn sea_columns(g: explore.Game, at: [f64; 3]) -> u64 {
+    let out = 0u64
+    if g.land is .Some(l) { for p in bvoxel.pool.ground_of(at).0 { if l.geography.has_sea(p) { out += 1 } } }
+    out
+}
+
+// The nearest ground to the eye that is between two heights over the sea, and
+// with at least so many columns of sea beside it. Water that runs down from
+// there gets into the sea, and not only over the edge of the pool.
+priv fn find_beach(g: explore.Game, low_m: f64, high_m: f64, columns: u64) -> Option<(bvoxel.Frame, f64)> {
+    let eye = g.pilot.eye
     let around = bvoxel.Frame.at(eye)
     for i in 1..200u32 { for a in 0..64u32 {
         let (w, far) = (2.0 * std.f64.PI * a.to_f64() / 64.0, 5.0 * i.to_f64())
         let f = ground_at(around.to_planet(far * std.f64.cos(w), 0.0, far * std.f64.sin(w)))
         let o = f.origin
         let over = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt() - explore.EARTH.radius_m - explore.SEA_M
-        if over > low_m && over < high_m { return .Some((f, over)) }
+        if over > low_m && over < high_m && (columns == 0 || sea_columns(g, o) >= columns) { return .Some((f, over)) }
     } }
     .None
 }
@@ -132,7 +148,7 @@ priv fn check_sea(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: st
     r.check("A16", sunk is .InSea && g.props.is_none(), "no water is poured into the sea")?
 
     // Down the beach into the sea.
-    let .Some((beach, over)) = find_beach(shore, 0.4, 1.0) else { return r.check("A16", false, "no beach")? }
+    let .Some((beach, over)) = find_beach(g, 0.1, 1.0, BESIDE_SEA) else { return r.check("A16", false, "no beach")? }
     let poured = g.pour(beach.origin)?
     let start = find_drops(g)?.all
     let (worst, rock, last, more) = (0u64, 0u64, start, false)
@@ -146,8 +162,10 @@ priv fn check_sea(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: st
     }
     r.check("A16", poured is .Done && start > 50000 && last < start && worst * 100 < start, "on a beach ${short(over)} m over the sea $start drops run down, after 8 s $last are on land, and never more than $worst were in the sea at once")?
     r.check("A16", !more && rock == 0, "no drop comes back, and none is in the rock")?
+    let t = g.basin.tally()?
+    r.check("A16", t.sea > SOME_SEA, "the sea takes water there: ${t.text()}")?
 
-    let .Some((f, up)) = find_beach(shore, 1.5, 3.5) else { return r.check("A16", false, "no dry land")? }
+    let .Some((f, up)) = find_beach(g, 1.5, 3.5, 0) else { return r.check("A16", false, "no dry land")? }
     let _ = g.dig(bore(f, [0.0, 2.0, 0.0], [0.0, -3.0 - up, 0.0], 2.5))?
     let filled = g.pour(f.to_planet(0.0, -5.5 - up, 0.0))?
     wait(mut g, 4)?

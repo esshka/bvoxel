@@ -30,6 +30,8 @@ pub linear struct Pool {
     priv outlet: Outlet
     priv frame: bvoxel.Frame
     priv corner: [f64; 3]
+    /// Drops at the start.
+    priv poured: u64
 }
 
 priv fn pos(p: [f64; 3]) -> bbox3d.Pos { bbox3d.Pos.new(p[0].to_f32(), p[1].to_f32(), p[2].to_f32()) }
@@ -65,7 +67,7 @@ pub fn Pool.open(d: bgpu.Device, mode: mpm.Accumulation, w: bvoxel.world.World, 
     errdefer sim.close()
     let outlet = Outlet.open(d, sim.particle_buffer())?
     outlet.look_for_exit(ground.field())
-    Pool { outlet: move outlet, bodies: move bodies, crate, ground: move ground, sim: move sim, frame: s.frame.clone(), corner: s.corner }
+    Pool { outlet: move outlet, bodies: move bodies, crate, ground: move ground, sim: move sim, frame: s.frame.clone(), corner: s.corner, poured: s.drops.len() }
 }
 
 /// New water and the crate in another place, on the rock of today. The corner
@@ -77,6 +79,7 @@ pub fn Pool.move_to(mut p: Pool, w: bvoxel.world.World, s: Start)
     let liquid = p.sim.liquid().clone()
     p.ground = bvoxel.world.Ground.open(w, mut p.bodies, s.frame, liquid)?
     p.frame = s.frame.clone()
+    p.poured = s.drops.len()
     p.bodies.set_transform(p.crate, pos(s.crate), bbox3d.Quat.IDENTITY)?
     p.bodies.set_linear_velocity(p.crate, bbox3d.Vec3.ZERO)?
     p.bodies.set_angular_velocity(p.crate, bbox3d.Vec3.ZERO)?
@@ -86,9 +89,10 @@ pub fn Pool.move_to(mut p: Pool, w: bvoxel.world.World, s: Start)
     p.outlet.look_for_exit(p.ground.field())
 }
 
-/// Only for a planet with a sea. Call it after open and move_to, and when the
-/// sea or its charts changed near the pool. The drops that are in the sea go at
-/// once, and later each one that gets there. The sea stays as high as it is.
+/// Only for a planet with a sea. Call it after open and move_to, when the
+/// charts for points() are there, see Geography.chart. Without them no drop goes
+/// into the sea. The drops that are in the sea go at once, and later each one
+/// that gets there. The sea stays as high as it is.
 pub fn Pool.meet_sea(mut p: Pool, g: bvoxel.world.Geography, f: bvoxel.world.Flood)
     needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error } {
     p.outlet.chart(p.frame, p.corner, g)
@@ -101,6 +105,13 @@ pub fn Pool.meet_flood(mut p: Pool, f: bvoxel.world.Flood) needs { bgpu.Gpu, std
     p.outlet.fill(p.frame, p.corner, f)
     p.outlet.hide()?
 }
+
+/// Places all over the piece of ground, in planet metres. Hold the charts of
+/// them while the pool is in use, see Geography.hold.
+pub fn Pool.points(p: Pool) -> Vec<[f64; 3]> { columns(p.frame, p.corner) }
+
+/// The bricks around the piece of ground, for Flood.watch.
+pub fn Pool.bricks(p: Pool) -> bvoxel.Box { bricks_around(p.frame, p.corner) }
 
 /// Whether a box of samples is at the piece of ground.
 pub fn Pool.is_near(p: Pool, box: bvoxel.Box) -> bool {
@@ -154,6 +165,20 @@ pub fn Pool.count(p: Pool, below_m: f64) -> Count needs { bgpu.Gpu, std.Log } fa
         out.worst_m = std.f64.min(out.worst_m, d)
     }
     out
+}
+
+/// Where the drops of the start are now: still here, in the sea, or over an
+/// edge of the piece of ground.
+@derive(Copy, Eq) pub struct Tally { pub poured: u64, pub here: u64, pub sea: u64, pub edge: u64 }
+
+pub fn Tally.text(t: Tally) -> str { "${t.here} of ${t.poured} drops here, ${t.sea} in the sea, ${t.edge} over the edge" }
+
+/// Waits for the GPU. For checks.
+pub fn Pool.tally(p: Pool) -> Tally needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } {
+    let (here, sea) = (p.drops()?.len(), p.outlet.count()?)
+    // More than all is a drop that was counted twice, or came back.
+    assert here + sea <= p.poured
+    Tally { poured: p.poured, here, sea, edge: p.poured - here - sea }
 }
 
 /// Waits for the GPU. The drops that are still here, in planet metres. For checks.

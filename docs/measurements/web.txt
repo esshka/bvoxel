@@ -1,0 +1,76 @@
+A12 of release 0.2.1: the rebuilt page in a browser against the native program
+
+January 2, 2027. Ryzen 9 9950X, RTX 4080 SUPER (driver 621.47), Windows 11, Blood 0.0.30, LLD 23.1.7.
+Commit f98ee8a with the changes of 0.2.1 that were in the working tree, not committed yet.
+Native: blood build --release explore.main, Vulkan. Browser: Chrome 159.0.8154.113, headless, WebGPU on
+the same card (nvidia lovelace, no fallback adapter), site/ from a local server, an empty profile.
+
+THE FILE
+  site/live/explore.wasm  3056560 bytes (1219519 with gzip)
+  sha256 50fa3cd78e8323eac9c6a12de86c569085932ef3d1f15fefb85f3d5d9344e71a
+  Built with the command of `make web`. A build from a fresh copy of the tree gives the same bytes, and
+  the page got a file with this digest. The file of f98ee8a comes out of its own sources byte for byte
+  (sha256 7175ebcf...), so it was right for 0.2 and only too old for 0.2.1. notices.txt did not change.
+  apps/explore is a part of it, also bench.blood. After any change there or in pkg: make web again.
+
+THE SAME VIEWS
+  explore NEW_DIR --place NAME --tour DIR   against   live/?tour&place=N, photos of the key P at the same
+  frames. 1600 x 900, steps of 1/60 s. The tour flies, pours at 770, digs from 900 to 1019, pours at 1030.
+  Percent of the pixels that differ by more than 2 of 255, without the circle in the middle:
+
+  frame          1    230    330    470    719    785 |   895    950   1020 |  1200
+  start      0.046  0.055  0.035  0.003  0.017  0.076 | 15.94  23.21  21.85 | 0.156
+  orbit      0.039  0.022  0.029  0.009  0.015  0.167 | 0.079  0.079  0.079 | 0.079   no water was poured
+  bay        0.027  0.037  0.019  0.000  0.006  0.004 | 34.75  26.30  10.83 | 0.149
+  shore      0.043  0.020  0.111  0.002  0.007  0.026 | 0.056  0.026  0.026 | 0.026   the sea came in
+  wet-side   0.013  0.039  0.000  0.000  0.058  0.000 | 11.19  19.17  16.18 | 0.203
+  dry-side   0.014  0.006  0.005  0.000  0.230  0.012 | 32.09  34.54  25.02 | 0.128
+  peak       0.006  0.002  0.004  0.000  0.113  0.469 |  8.56  19.86  21.35 | 0.574
+  lowland    0.039  0.021  0.013  0.000  0.857  0.004 | 24.72  28.49  20.75 | 0.111
+  coast      0.025  0.016  0.011  0.000  0.271  0.001 | 23.89  37.56  23.52 | 0.163
+  inland     0.018  0.084  0.010  0.000  0.015  0.027 | 23.50  37.44  24.38 | 0.026
+  date-line  0.019  0.022  0.008  0.000  0.242  0.059 | 27.18  32.19  20.66 | 0.148
+  pole       0.003  0.002  0.009  0.000  0.006  0.021 |  9.72  15.63  10.84 | 0.098
+
+  Frame 719 is right after the fall from space, where detail still comes in and the browser is later.
+  The program says the same at the end of 11 of the 12 tours, to the drop. At inland 35,528 and 35,527
+  drops are left. The cubes in the last picture are the same but at orbit (1409 and 1403) and coast
+  (1104 and 1105).
+
+WATER THAT MOVES (895 to 1020)
+  This is how the water is, and not the browser. The native program differs from itself as much if the
+  camera looks 0.00003 radians higher, which moves the place of the water by 2 mm at most:
+
+  more than 2 of 255 at      785    895    950   1020   1200
+  bay, browser             0.004  34.75  26.30  10.83  0.149
+  bay, native, other look  0.025  35.31  26.00  10.31  0.189
+  coast, browser           0.001  23.89  37.56  23.52  0.163
+  coast, native, other     0.019  20.80  34.88  21.14  0.209
+
+  Two native runs differ by 1 of 255 at most. Drops, counted in a copy of the sources that prints them
+  (the order is native, browser, native with the look 0.00003 higher):
+
+  bay, frame 905, drops here         47,657   47,661   47,655   of 103,401
+  bay, frame 1010                    13,162   13,320   13,340
+  peak, frame 905                    48,487   48,516   48,481   of 103,392
+  shore, frame 905, in the sea       38,954   38,980   38,995   of 103,394, none left here
+  No drop was in the rock. Where the crate ends differs by metres in all three.
+
+LIVE, WITH KEYS AND MOUSE
+  Shipped file, place=3: turned 26 degrees, flew 195 m to the sandbank, poured, dug, flew back and up, went
+  to the next place, two times Escape, started again. The page was right each time, and the new planet had
+  no hole. The counter of drops that became sea, read from the GPU: 0 before, then 142, 4,820, 7,783 and
+  8,111. A photo arrives as a file with the same bytes. Pictures of this part were compared by eye only.
+
+ERRORS
+  None in 12 tours and the live run: no exception, no WebGPU error, no lost device, no failed request.
+  Chrome warns once per start that it ignores powerPreference on Windows, crbug.com/369219127.
+
+TIMES, NOT A MEASUREMENT OF A13
+  The screen of headless Chrome takes a picture each 6 ms. New water stops the page for about 0.8 s, and
+  for 0.07 s in the native program. After that some 13 frames with water take more than 20 ms. The file of
+  0.2 does the same: 774 and 785 ms for new water, and 818 and 788 ms now. So 0.2.1 did not make it slower.
+
+NOT TESTED
+  A real lock of the mouse: headless Chrome has none, so the test answered that one call itself.
+  A window on a screen, touch, Firefox, Safari, Edge, and other graphics cards.

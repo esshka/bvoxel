@@ -28,11 +28,15 @@ pub struct Flood {
     /// The ones that wait for a chart of the sea.
     priv waiting: Map<bclimate.Tile, Vec<bvoxel.Point>>
     priv box: Option<bvoxel.Box>
+    /// Blocks around the water that somebody plays with, see watch.
+    priv pool: Option<bvoxel.Box>
+    /// The near blocks from where water can get there, or come from there.
+    priv linked: Set<bvoxel.Point>
 }
 
 /// With all digs of a world so far.
 pub fn Flood.new(t: bplanet.Terrain, l: Living) -> Flood {
-    let f = Flood { places: Map.new(), cells: [], near: Set.new(), stopped: Map.new(), asked: Set.new(), waiting: Map.new(), box: .None }
+    let f = Flood { places: Map.new(), cells: [], near: Set.new(), stopped: Map.new(), asked: Set.new(), waiting: Map.new(), box: .None, pool: .None, linked: Set.new() }
     for b in t.bricks() { f.ask(t.planet(), l, b) }
     f
 }
@@ -54,11 +58,71 @@ priv const HALF_M: f64 = 1.6
 priv fn Flood.ask(mut f: Flood, p: bplanet.Planet, l: Living, b: bvoxel.Point) {
     if length(middle(b)) - HALF_M > p.radius_m + l.sea_m { return }
     let block = b.div_floor(8)
+    let new: Vec<bvoxel.Point> = []
     for n in (bvoxel.Box { lo: block, hi: block }).grow(1).cells(1) {
         if !f.near.insert(n) { continue }
+        new.push(n)
         for s in f.stopped.remove(n) ?? [] { let _ = f.asked.insert(s) }
     }
     let _ = f.asked.insert(b)
+    for n in new { if f.is_beside_linked(n) { f.link(n) } }
+}
+
+priv fn Flood.is_beside_linked(f: Flood, block: bvoxel.Point) -> bool {
+    if f.pool is .Some(p) { if p.touches(bvoxel.Box { lo: block, hi: block }) { return true } }
+    for side in 0..6u64 { if f.linked.contains(beside(block, side)) { return true } }
+    false
+}
+
+// Water goes from brick to brick through their sides, and only in near blocks.
+priv fn Flood.link(mut f: Flood, first: bvoxel.Point) {
+    let open: Vec<bvoxel.Point> = [first]
+    while !open.is_empty() {
+        let b = open.pop() ?? first
+        if !f.near.contains(b) || !f.linked.insert(b) { continue }
+        for side in 0..6u64 { open.push(beside(b, side)) }
+    }
+}
+
+/// Where the water is that somebody plays with, as a box of bricks, or none.
+/// See connect.
+pub fn Flood.watch(mut f: Flood, bricks: Option<bvoxel.Box>) {
+    f.linked = Set.new()
+    f.pool = .None
+    let .Some(b) = bricks else { return }
+    let blocks = bvoxel.Box { lo: b.lo.div_floor(8), hi: b.hi.div_floor(8) }
+    f.pool = .Some(blocks)
+    for n in blocks.cells(1) { f.link(n) }
+}
+
+/// The tiles that connect needs next. None if the sea is everywhere from where
+/// it can get to the watched place, and none of that waits for a later call.
+pub fn Flood.ahead(f: Flood) -> Vec<bclimate.Tile> {
+    let out: Vec<[f64; 3]> = []
+    for b in f.asked.items_view() { if f.linked.contains(b.div_floor(8)) { out.push(middle(b)) } }
+    for tile in f.waiting.keys_view() {
+        let .Some(all) = f.waiting.get_view(tile) else { continue }
+        for b in all { if f.linked.contains(b.div_floor(8)) { out.push(middle(b)) } }
+    }
+    tiles_of(out)
+}
+
+/// Goes on only in digs from where water can get to the watched place, and
+/// there as far as the charts go. Call it after watch and publish until ahead
+/// returns nothing. Then the water does not depend on the charts that the eye
+/// needs, or on how many pictures there were since a dig. Returns a box as
+/// advance does.
+pub fn Flood.connect(mut f: Flood, t: bplanet.Terrain, g: Geography) -> Option<bvoxel.Box> needs { std.tasks.Tasks } {
+    let now: Vec<bvoxel.Point> = []
+    for b in f.asked.items_view() { if f.linked.contains(b.div_floor(8)) && g.sea.is_charted(bclimate.locate(2, middle(b)).0) { now.push(b) } }
+    for b in now { let _ = f.asked.remove(b) }
+    for tile in [k for k in f.waiting.keys_view() if g.sea.is_charted(k)] {
+        let rest: Vec<bvoxel.Point> = []
+        for b in f.waiting.remove(tile) ?? [] { if f.linked.contains(b.div_floor(8)) { now.push(b) } else { rest.push(b) } }
+        if !rest.is_empty() { f.waiting.insert(tile, move rest) }
+    }
+    if now.is_empty() { return .None }
+    f.read(t, g, now)
 }
 
 // A brick beside open rock.
@@ -183,6 +247,11 @@ pub fn Flood.advance(mut f: Flood, t: bplanet.Terrain, g: Geography, budget: u64
         if !g.sea.is_charted(tile) { f.waiting.push_entry(tile, b) } else if now.len() < budget { now.push(b) } else { let _ = later.insert(b) }
     }
     f.asked = move later
+    f.read(t, g, now)
+}
+
+// Looks at the rock of charted bricks, and lets the water go on from there.
+priv fn Flood.read(mut f: Flood, t: bplanet.Terrain, g: Geography, now: [bvoxel.Point]) -> Option<bvoxel.Box> needs { std.tasks.Tasks } {
     let found = std.tasks.par_map_dynamic(now, 1, { b => read_cell(t, g, b) })
     let work: Vec<bvoxel.Point> = []
     for i in 0..now.len() {

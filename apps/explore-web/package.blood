@@ -1,7 +1,7 @@
 /// The window as a WebAssembly module for site/live. `make web` builds it.
 Package {
     name: "explore_web"
-    version: "0.1.0"
+    version: "0.2.1"
     src: "."
     entry: "explore_web.run"
     deps: [

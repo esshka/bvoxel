@@ -39,7 +39,12 @@ if !tasks.is_empty() { g.learn(tasks, bvoxel.world.measure_all(planet, tasks)) }
 else if g.advance(12) is .Some(s) { renderer.put_window(s.window, s.pixels) }
 ```
 
-`Geography.climate`, `biome` and `is_sea` answer for any direction and need no GPU. `is_sea` is exact to 50 m in the region that the eye has reached, and to 26 km elsewhere. Call `finish` before you ask about another place. `Scene.in_sea` comes from `Geography.in_sea`, and `Scene.time_s` moves the waves. For the sea in tunnels and pits keep a `Flood`:
+`Geography.climate`, `biome`, `is_sea` and `has_sea` answer for any direction and need no GPU. Two of them are about the sea:
+
+- `is_sea` is for pictures. It is exact to 50 m in the region that the eye has reached, and to 26 km elsewhere, so the answer for one place can change when the eye moves.
+- `has_sea` is for everything that changes the game. It only trusts the finest chart, and without that chart it says no. `Geography.chart` makes the chart of any place, and `Geography.hold` keeps it, see [Water and the sea](#water-and-the-sea).
+
+`Scene.in_sea` comes from `Geography.in_sea`, and `Scene.time_s` moves the waves. For the sea in tunnels and pits keep a `Flood`:
 
 ```blood
 let flood = bvoxel.world.Flood.new(world.terrain(), l)
@@ -66,7 +71,7 @@ pool.publish(world, change)?              // colliders, then the contact field o
 view_.invalidate(world.terrain(), change) // the next View.update builds the new surface
 ```
 
-Call these in this order, between two ticks. An open pool needs every change of the world, also one that is far away. The exception is a pool that gets a new place with `Pool.move_to` before its next tick, because that reads the rock again.
+Call these in this order, between two ticks. With a sea, the flood and the pool come next, see [Water and the sea](#water-and-the-sea). An open pool needs every change of the world, also one that is far away. The exception is a pool that gets a new place with `Pool.move_to` before its next tick, because that reads the rock again.
 
 ## Water
 
@@ -87,16 +92,79 @@ let _ = renderer.show(target, camera, scene, .Some(props))?
 
 A pool is 19.2 m wide and reaches from 13.5 m under its place to 5.7 m over it. It holds at most 110,592 drops. Water that reaches a side or the bottom leaves for good.
 
-On a planet with a sea the pool must know where the sea is, or its water and the sea are in one place. Call `Pool.meet_sea` after `open` with water, after each `move_to`, and when `Geography.advance` returned a sheet. Call `Pool.meet_flood` when `Flood.advance` returned a box near the pool:
+### Water and the sea
+
+On a planet with a sea the pool must know where the sea is, or its water and the sea are in one place. Water that reaches the sea is then a part of it. Who looks, and from where, must not change that. So the pool needs the finest charts of its own ground, and a flood that is complete in every dig from where the sea can get to it. Two functions do this:
 
 ```blood
-if flood.advance(world.terrain(), g, 48) is .Some(box) {
+/// Charts tiles wherever the eye is.
+fn chart(mut g: bvoxel.world.Geography, planet: bplanet.Planet, tiles: [bclimate.Tile]) needs { std.tasks.Tasks } {
+    let lacks = g.lacks(tiles)
+    if !lacks.is_empty() { g.learn(lacks, bvoxel.world.measure_all(planet, lacks)) }
+    g.chart(tiles)
+}
+
+/// Lets the sea into every dig from where it can get to the watched pool.
+fn connect(mut flood: bvoxel.world.Flood, t: bplanet.Terrain, mut g: bvoxel.world.Geography, planet: bplanet.Planet) -> Option<bvoxel.Box> needs { std.tasks.Tasks } {
+    let out: Option<bvoxel.Box> = .None
+    loop {
+        let tiles = flood.ahead()
+        if tiles.is_empty() { return out }
+        chart(mut g, planet, tiles)
+        if flood.connect(t, g) is .Some(box) { out = .Some(if out is .Some(o) { o.join(box) } else { box }) }
+    }
+}
+```
+
+After `Pool.open` with water and after each `Pool.move_to`, before the next `Pool.run`:
+
+```blood
+let tiles = bvoxel.world.tiles_of(pool.points())
+chart(mut g, planet, tiles)
+g.hold(move tiles)
+flood.watch(.Some(pool.bricks()))
+if connect(mut flood, world.terrain(), mut g, planet) is .Some(box) { view_.touch(box) }
+pool.meet_sea(g, flood)?
+```
+
+After each dig:
+
+```blood
+let change = world.dig(dig)?
+pool.publish(world, change)?
+view_.invalidate(world.terrain(), change)
+flood.publish(world.terrain(), l, change)
+if connect(mut flood, world.terrain(), mut g, planet) is .Some(box) {
     view_.touch(box)
     if pool.is_near(box) { pool.meet_flood(flood)? }
 }
 ```
 
-Water that reaches the sea is then a part of it.
+- `Pool.meet_sea` copies what the charts say at that moment. Without the charts of `Pool.points` it finds no sea, and the sea takes no drop over the natural ground.
+- `Geography.hold` keeps those charts when the eye goes away, so a later `meet_sea` gives the same answer. Each call replaces the tiles of the one before. `hold([])` lets them go, and `Flood.watch(.None)` ends the watch.
+- A sheet from `Geography.advance` is for the picture. Do not call `meet_sea` for it.
+- Keep `Flood.advance` in each frame for the digs elsewhere. After `connect` nothing that it still has to do can reach the pool.
+- `connect` does all its work in that call, so a long tunnel costs time in the frame of its dig.
+- `bvoxel.pool.ground_of(place)` gives the points and the bricks before there is water. [Game.pour](../apps/explore/game.blood) uses it to refuse water in the sea.
+
+### Where the water went
+
+`Pool.tally` tells what became of the drops since the last `open` or `move_to`:
+
+```blood
+let t = pool.tally()?
+assert t.here + t.sea + t.edge == t.poured
+std.sys.Stdio.eprintln(t.text())
+```
+
+| Field | Drops |
+|---|---|
+| `poured` | At the start |
+| `here` | Still in the pool |
+| `sea` | Became sea, over natural ground or in a flooded dig |
+| `edge` | Left through a side or the bottom of the pool |
+
+The GPU counts `sea`, and `edge` is what is left over. A drop is 0.42 litres at the start. `Flood.samples` counts the sea in digs, 64 samples in a cubic metre. That water is not part of the tally: the sea has no limit, its level stays, and drops that it takes do not raise it. `tally` waits for the GPU, so use it for checks and not in a frame.
 
 ## Saving
 

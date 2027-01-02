@@ -1,0 +1,120 @@
+/// A08 at a border that everybody can find again: two regions of the store
+/// meet in a plane every 256 m along each axis of the planet.
+namespace survey
+
+priv const REGION_M: f64 = 256.0
+priv const REGION_SAMPLES: i64 = 1024
+
+/// A place on the ground in the plane between two regions. The x axis of the
+/// frame goes from one region to the other.
+priv struct Seam { frame: bvoxel.Frame, axis: u64, plane: i64 }
+
+/// The nearest one to a direction, for the plane that stands most upright there.
+priv fn seam_near(planet: bplanet.Planet, direction: [f64; 3]) -> Seam {
+    let p = scaled(direction, planet.radius_m)
+    let axis = 0u64
+    for a in 1..3u64 { if direction[a].abs() < direction[axis].abs() { axis = a } }
+    let plane = (p[axis] / REGION_M).round()
+    let fixed = REGION_M * plane
+    // The ground is a little higher or lower than at the place before.
+    for _ in 0..8u32 {
+        let r = planet.radius_m + planet.height_m(p[0], p[1], p[2])
+        p[axis] = 0.0
+        let k = ((r * r - fixed * fixed) / dot_of(p, p)).sqrt()
+        p = scaled(p, k)
+        p[axis] = fixed
+    }
+    Seam { frame: bvoxel.Frame.at(p), axis, plane: plane.to_i64() }
+}
+
+/// A trench along x, and a shaft in its middle.
+priv fn cut_digs(f: bvoxel.Frame) -> [bvoxel.Dig; 2] {
+    [bvoxel.Dig { from: f.quanta(-5.0, 0.0, 0.0), to: f.quanta(5.0, 0.0, 0.0), radius: 3500 },
+     bvoxel.Dig { from: f.quanta(0.0, -2.0, 0.0), to: f.quanta(0.0, -9.0, 0.0), radius: 2000 }]
+}
+
+priv fn sample_at(w: [f64; 3]) -> bvoxel.Point { bvoxel.Point.new((4.0 * w[0]).round().to_i64(), (4.0 * w[1]).round().to_i64(), (4.0 * w[2]).round().to_i64()) }
+
+/// The rock that somebody in the trench sees on its far wall.
+@derive(Copy, Eq) priv struct Stone { at: bvoxel.Point, distance: i32, material: u16 }
+
+priv fn wall_of(t: bplanet.Terrain, f: bvoxel.Frame) -> Vec<Stone> {
+    let probe = bplanet.Probe.new()
+    let out: Vec<Stone> = []
+    for j in 0..44i32 { for i in -20..21i32 {
+        for k in 0..28i32 {
+            let at = sample_at(f.to_planet(0.25 * i.to_f64(), 1.0 - 0.25 * j.to_f64(), -0.25 * k.to_f64()))
+            let q = t.sample(mut probe, at)
+            if q >= 0 { continue }
+            // Without air before it, it is in the rock and nobody sees it.
+            if k > 0 { out.push(Stone { at, distance: q, material: t.material(mut probe, at) }) }
+            break
+        }
+    } }
+    out
+}
+
+priv fn along(p: bvoxel.Point, axis: u64) -> i64 { [p.x, p.y, p.z][axis] }
+
+/// What the wall is made of on both sides of the plane.
+priv struct Section { seen: [u64; 2], kinds: [Set<u16>; 2], regions: [Set<bvoxel.Point>; 2], foreign: u64, step: i32, usual: i32 }
+
+priv fn section_of(t: bplanet.Terrain, s: Seam, wall: [Stone]) -> Section {
+    let out = Section { seen: [0, 0], kinds: [Set.new(), Set.new()], regions: [Set.new(), Set.new()], foreign: 0, step: 0, usual: 0 }
+    let probe = bplanet.Probe.new()
+    let border = s.plane * REGION_SAMPLES
+    let one: [i64; 3] = [0; 3]
+    one[s.axis] = 1
+    let next = bvoxel.Point.new(one[0], one[1], one[2])
+    for w in wall {
+        let side = if along(w.at, s.axis) < border { 0u64 } else { 1u64 }
+        out.seen[side] += 1
+        let _ = out.kinds[side].insert(w.material)
+        if t.has_brick(w.at.div_floor(8)) { let _ = out.regions[side].insert(bvoxel.locate(w.at).region_id) }
+        // A dig takes rock away, and never makes another kind of it.
+        if w.material != t.planet().material(mut probe, w.at) { out.foreign += 1 }
+        // To the neighbour on the other side a distance changes as it does elsewhere.
+        let change = (t.sample(mut probe, w.at.add(next)) - w.distance).abs()
+        if along(w.at, s.axis) == border - 1 { out.step = std.num.max(out.step, change) } else { out.usual = std.num.max(out.usual, change) }
+    }
+    out
+}
+
+priv fn goes_through(s: Section) -> bool {
+    for k in 0..2u64 {
+        if s.seen[k] < 200 || s.regions[k].len() != 1 || s.kinds[k].contains(bplanet.SNOW) { return false }
+        for m in [bplanet.SOIL, bplanet.DIRT, bplanet.ROCK] { if !s.kinds[k].contains(m) { return false } }
+    }
+    s.regions[0].items_view()[0] != s.regions[1].items_view()[0] && s.foreign == 0 && s.step > 0 && s.step <= std.num.max(s.usual, 256)
+}
+
+priv fn region_name(p: bvoxel.Point) -> str { "(${p.x}, ${p.y}, ${p.z})" }
+
+priv fn section_text(s: Section) -> str {
+    let names = [if r.is_empty() { "none" } else { region_name(r.items_view()[0]) } for r in s.regions]
+    "regions ${names[0]} and ${names[1]}, ${s.seen[0]} and ${s.seen[1]} samples of the wall with the materials ${s.kinds[0].items_view().to_vec()} and ${s.kinds[1].items_view().to_vec()}, ${s.foreign} of them not of the planet, a step of ${s.step} over the border and up to ${s.usual} elsewhere"
+}
+
+/// The wall after the world was saved and opened again. One dig is in a
+/// snapshot then, and the other one only in the journal.
+priv fn saved_wall(p: bvoxel.world.Profile, f: bvoxel.Frame) -> (Vec<Stone>, u64) needs { std.tasks.Tasks } fails { bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let digs = cut_digs(f)
+        let w = bvoxel.world.World.open("seam", p)?
+        {
+            errdefer bvoxel.world.World.close(move w)
+            let _ = w.dig(digs[0])?
+            w.checkpoint()?
+            let _ = w.dig(digs[1])?
+        }
+        w.close()
+        let again = bvoxel.world.World.open("seam", p)?
+        defer bvoxel.world.World.close(move again)
+        (wall_of(again.terrain(), f), again.terrain().regions().len())
+    }
+}
+
+/// A thin post in the plane of the border, before the top of the far wall.
+priv fn post(f: bvoxel.Frame) -> bvoxel.render.Props {
+    bvoxel.render.Props { frame: f.clone(), boxes: [0.0, 0.2, -3.2, 0.03, 1.2, 0.03, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.9, 0.1, 0.05] }
+}

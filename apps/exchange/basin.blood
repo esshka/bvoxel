@@ -1,0 +1,146 @@
+/// A06, A15 and A16 together: only a way to the sea takes water out of a pool,
+/// and never who looks at it, from where, and how fine.
+namespace exchange
+
+// Low ground that the coarse maps take for sea. Its own chart knows better.
+priv const BASIN: bvoxel.world.Spot = bvoxel.world.Spot { lat: 1.5088156776637593, lon: -3.8898117456884016, height_m: 0.0 }
+// Over a pole. All charts of the basin that only the eye needs are gone then.
+priv const FAR: [f64; 3] = [0.0, 6372200.0, 0.0]
+
+priv fn go_far(mut g: explore.Game) { g.jump(explore.new_pilot(FAR, [1.0, 0.0, 0.0])) }
+priv fn go_near(mut g: explore.Game, f: bvoxel.Frame) { g.jump(explore.new_pilot(f.to_planet(0.0, 6.0, 0.0), f.z)) }
+
+/// Seconds of the game. An eye that moves flies off, is far away, looks with
+/// more lines from there, and comes back.
+priv fn live(mut g: explore.Game, f: bvoxel.Frame, seconds: u32, moves: bool)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, std.sys.IoError } {
+    let c = explore.new_controls()
+    let frames = 60 * seconds
+    for i in 0..frames {
+        explore.release_all(mut c)
+        if moves {
+            explore.hold(mut c, explore.RISE)
+            explore.hold(mut c, explore.FAST)
+            if i == frames / 4 { go_far(mut g) }
+            if i == 3 * frames / 4 { go_near(mut g, f) }
+        }
+        let _ = g.step(mut c, 1.0 / 60.0, if moves && i > frames / 2 { 1440 } else { 450 })?
+    }
+}
+
+/// A closed basin under the level of the sea.
+priv fn check_closed(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let g = open_game(d, mode, "$dir/closed", "shore", 450)?
+    defer explore.Game.close(move g)
+    let (u, k) = (BASIN.direction(), explore.EARTH.radius_m)
+    let f = ground_at([k * u[0], k * u[1], k * u[2]])
+    let ends: Vec<bvoxel.pool.Tally> = []
+    for moves in [false, true] {
+        go_near(mut g, f)
+        g.settle(450)?
+        let poured = g.pour(f.origin)?
+        r.check("A06", poured is .Done && g.basin.tally()?.poured > 100000, "water in a closed basin ${short(-(if g.land is .Some(l) { l.geography.ground_m(f.origin) } else { 0.0 }))} m under the sea")?
+        // Pictures without time, at the start and after the water ran for a while.
+        for seconds in [0u32, 2] {
+            live(mut g, f, seconds, moves)?
+            let near = g.basin.tally()?
+            let seen: Vec<bvoxel.pool.Tally> = [near]
+            for lines in [450u32, 1440] {
+                go_far(mut g)
+                g.settle(lines)?
+                seen.push(g.basin.tally()?)
+                go_near(mut g, f)
+                g.settle(lines)?
+                seen.push(g.basin.tally()?)
+            }
+            let same = true
+            for t in seen { if t != near { same = false } }
+            r.check("A15", same && near.sea == 0 && (seconds > 0 || near.here == near.poured), "after $seconds s, ${if moves { "moving" } else { "still" }} eye, no time between near, far, back at 450 lines, far, back at 1440: ${std.text.join(["${t.here}" for t in seen], ", ")} drops, ${near.sea} in the sea, ${near.edge} over the edge")?
+        }
+        ends.push(g.basin.tally()?)
+    }
+    r.check("A15", near_same(ends[0], ends[1]) && ends[0].edge > 0, "after 2 s an eye that stands still: ${ends[0].text()}. One that flies away and back: ${ends[1].text()}")?
+}
+
+// Some drops may differ on another GPU, but not where the water goes.
+priv fn near_same(a: bvoxel.pool.Tally, b: bvoxel.pool.Tally) -> bool {
+    let slack = a.poured / 100
+    a.poured == b.poured && apart(a.here, b.here) <= slack && apart(a.sea, b.sea) <= slack && apart(a.edge, b.edge) <= slack
+}
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The open shore, where the sea must take the water.
+priv fn check_shore(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let g = open_game(d, mode, "$dir/open", "shore", 450)?
+    defer explore.Game.close(move g)
+    let .Some((f, _)) = find_beach(g, 0.1, 1.0, BESIDE_SEA) else { return r.check("A16", false, "no beach")? }
+    say("      the sea covers ${sea_columns(g, f.origin)} of 4096 columns there")?
+    let ends: Vec<bvoxel.pool.Tally> = []
+    for moves in [false, true] {
+        go_near(mut g, f)
+        g.settle(450)?
+        let poured = g.pour(f.origin)?
+        live(mut g, f, 4, moves)?
+        ends.push(g.basin.tally()?)
+        r.check("A16", poured is .Done && ends[ends.len() - 1].sea > SOME_SEA, "the sea at an open shore takes water, ${if moves { "moving" } else { "still" }} eye: ${ends[ends.len() - 1].text()}")?
+    }
+    r.check("A15", near_same(ends[0], ends[1]), "and as much of it for both")?
+}
+
+/// Where the eye is when somebody opens a way to the sea.
+@derive(Copy, Eq) priv enum Eye { Stays, Leaves, Away }
+
+@derive(Copy) priv struct Canal { closed: bvoxel.pool.Tally, opened: bvoxel.pool.Tally, later: bvoxel.pool.Tally, sea_samples: u64 }
+
+/// A pit with water near the shore, and a tunnel to the sea.
+priv fn open_canal(d: bgpu.Device, mode: mpm.Accumulation, dir: str, eye: Eye) -> Option<Canal>
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let g = open_game(d, mode, dir, "shore", 450)?
+    defer explore.Game.close(move g)
+    let shore = g.pilot.eye
+    let .Some((f, up)) = find_beach(g, 1.5, 3.5, 0) else { return .None }
+    let _ = g.dig(bore(f, [0.0, 2.0, 0.0], [0.0, -3.0 - up, 0.0], 2.5))?
+    if !(g.pour(f.to_planet(0.0, -5.5 - up, 0.0))? is .Done) { return .None }
+    live(mut g, f, 1, false)?
+    if eye == .Away {
+        go_far(mut g)
+        g.settle(450)?
+    }
+    let closed = g.basin.tally()?
+    let e = f.to_local(shore)
+    let _ = g.dig(bore(f, [0.0, -2.5 - up, 0.0], [e[0], -2.5 - up, e[2]], 1.0))?
+    if eye == .Leaves { go_far(mut g) }
+    // One picture without time.
+    let _ = g.step(mut explore.new_controls(), 0.0, 450)?
+    let opened = g.basin.tally()?
+    live(mut g, f, 2, false)?
+    .Some(Canal { closed, opened, later: g.basin.tally()?, sea_samples: flooded(g) })
+}
+
+priv fn check_canal(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let first: Option<Canal> = .None
+    for (eye, name, what) in [(Eye.Stays, "canal-stays", "stays"), (Eye.Leaves, "canal-leaves", "leaves right after the dig"), (Eye.Away, "canal-away", "is far away before the dig")] {
+        let .Some(c) = open_canal(d, mode, "$dir/$name", eye)? else { return r.check("A16", false, "no dry land at the shore")? }
+        r.check("A16", c.closed.sea == 0 && c.closed.here > 50000 && c.opened.sea * 2 > c.closed.here && c.later.sea >= c.opened.sea && c.later.edge == c.closed.edge && c.sea_samples > 1000,
+                "a canal lets the sea in when the eye $what. Before: ${c.closed.text()}. At once: ${c.opened.text()}. 2 s later: ${c.later.text()}, and ${c.sea_samples / 64} cubic metres of sea")?
+        if first is .Some(a) {
+            r.check("A15", near_same(a.closed, c.closed) && near_same(a.opened, c.opened) && near_same(a.later, c.later) && a.sea_samples == c.sea_samples, "the same as for an eye that stays")?
+        } else { first = .Some(c) }
+    }
+}
+
+priv fn check_basin(mut r: Report, d: bgpu.Device, mode: mpm.Accumulation, dir: str)
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    check_closed(mut r, d, mode, dir)?
+    check_shore(mut r, d, mode, dir)?
+    check_canal(mut r, d, mode, dir)?
+}

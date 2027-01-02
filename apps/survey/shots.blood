@@ -9,8 +9,8 @@ priv struct Studio { terrain: bplanet.Terrain, view_: bvoxel.world.View, geograp
 
 priv fn camera(s: bvoxel.world.Stand) -> bvoxel.render.Camera { bvoxel.render.Camera { eye: s.eye, forward: s.forward, up: s.up, fov_y: FOV } }
 
-priv fn shoot(mut r: bvoxel.render.Renderer, mut s: Studio, c: bvoxel.render.Camera, sun: [f64; 3], name: str)
-    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+priv fn picture(mut r: bvoxel.render.Renderer, mut s: Studio, c: bvoxel.render.Camera, sun: [f64; 3], props: Option<view bvoxel.render.Props> = .None) -> Vec<u8>
+    needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error } {
     let _ = s.view_.finish(s.terrain, bvoxel.world.Lens { eye: c.eye, height_px: HEIGHT.to_f64(), fov_y: c.fov_y.to_f64() })
     for w in s.geography.finish(c.eye) { r.put_window(w.window, w.pixels) }
     if s.flood.finish(s.terrain, s.geography) is .Some(box) { s.view_.touch(box) }
@@ -18,8 +18,17 @@ priv fn shoot(mut r: bvoxel.render.Renderer, mut s: Studio, c: bvoxel.render.Cam
     let height = s.geography.height_m(c.eye)
     let space = std.f64.smoothstep(15000.0, 150000.0, height)
     let scene = bvoxel.render.Scene { sun: bvoxel.Frame.at(c.eye).direction(sun), haze_m: std.f64.max(6000.0, 20.0 * height).to_f32(), space: space.to_f32(), in_sea: s.geography.in_sea(c.eye) || s.flood.holds(s.geography, c.eye) }
-    let image = r.draw(c, scene)?
+    r.draw(c, scene, props)?
+}
+
+priv fn save(s: Studio, name: str, image: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("${s.dir}/$name.png", bvoxel.render.png(WIDTH, HEIGHT, image))?
+}
+
+priv fn shoot(mut r: bvoxel.render.Renderer, mut s: Studio, c: bvoxel.render.Camera, sun: [f64; 3], name: str)
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let image = picture(mut r, mut s, c, sun)?
+    save(s, name, image)?
 }
 
 priv const SUN: [f64; 3] = [0.45, 0.75, 0.5]
@@ -84,33 +93,74 @@ priv fn shoot_dry(mut r: bvoxel.render.Renderer, mut s: Studio, mut report: Repo
     } else { report.check("A06", false, "no low coast near the bay")? }
 }
 
-/// A08: a cut through soil and rock in two kinds of land.
+priv const CUT_SUN: [f64; 3] = [0.2, 0.9, -0.3]
+
+priv fn cut_camera(f: bvoxel.Frame) -> bvoxel.render.Camera { bvoxel.render.Camera { eye: f.to_planet(1.0, 4.0, 9.0), forward: f.direction([-0.1, -0.62, -0.78]), up: f.y, fov_y: FOV } }
+
+/// A08: a cut through soil and rock in two kinds of land. The one in the rain
+/// forest goes through the border of two regions. And A05 in motion, which
+/// needs nothing of the studio.
 priv fn shoot_cuts(mut r: bvoxel.render.Renderer, mut s: Studio, mut report: Report)
-    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    needs { bgpu.Gpu, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
     let planet = s.terrain.planet()
+    let seam: Option<Seam> = .None
+    let before: Vec<u8> = []
     for name in ["wet-side", "peak"] {
         for p in explore.route() {
             if p.name != name { continue }
             let q = scaled(p.spot.direction(), planet.radius_m)
             let f = bvoxel.Frame.at(scaled(p.spot.direction(), planet.radius_m + planet.height_m(q[0], q[1], q[2])))
-            dig(mut s, bvoxel.Dig { from: f.quanta(-5.0, 0.0, 0.0), to: f.quanta(5.0, 0.0, 0.0), radius: 3500 })
-            dig(mut s, bvoxel.Dig { from: f.quanta(0.0, -2.0, 0.0), to: f.quanta(0.0, -9.0, 0.0), radius: 2000 })
+            if name == "wet-side" {
+                let border = seam_near(planet, p.spot.direction())
+                f = border.frame.clone()
+                seam = .Some(move border)
+            }
+            let digs = cut_digs(f)
+            for d in digs { dig(mut s, d) }
             let probe = bplanet.Probe.new()
             let kinds: Set<u16> = Set.new()
             for k in 0..28u32 {
-                let w = f.to_planet(0.0, 1.5 - 0.35 * k.to_f64(), -3.9)
-                let at = bvoxel.Point.new((4.0 * w[0]).round().to_i64(), (4.0 * w[1]).round().to_i64(), (4.0 * w[2]).round().to_i64())
+                let at = sample_at(f.to_planet(0.0, 1.5 - 0.35 * k.to_f64(), -3.9))
                 if s.terrain.sample(mut probe, at) < 0 { let _ = kinds.insert(s.terrain.material(mut probe, at)) }
             }
             let cubes: Set<bvoxel.Point> = Set.new()
-            for b in (bvoxel.Dig { from: f.quanta(-5.0, 0.0, 0.0), to: f.quanta(5.0, 0.0, 0.0), radius: 3500 }).bricks() { let _ = cubes.insert(b) }
+            for b in digs[0].bricks() { let _ = cubes.insert(b) }
             report.check("A08", !kinds.contains(bplanet.SNOW) && kinds.contains(bplanet.SOIL) && kinds.contains(bplanet.DIRT) && kinds.contains(bplanet.ROCK) && cubes.len() > 1, "the cut at $name goes through ${cubes.len()} bricks and its wall has the materials ${kinds.items_view().to_vec()} of the planet, none of them snow")?
-            let c: bvoxel.render.Camera = .{ eye: f.to_planet(1.0, 4.0, 9.0), forward: f.direction([-0.1, -0.62, -0.78]), up: f.y, fov_y: FOV }
-            shoot(mut r, mut s, c, [0.2, 0.9, -0.3], "cut-$name")?
+            let image = picture(mut r, mut s, cut_camera(f), CUT_SUN)?
+            save(s, "cut-$name", image)?
+            if name == "wet-side" { before = move image }
             let inner: bvoxel.render.Camera = .{ eye: f.to_planet(0.0, -8.0, 0.0), forward: f.direction([0.0, 1.0, 0.05]), up: f.direction([1.0, 0.0, 0.0]), fov_y: 1.6 }
-            shoot(mut r, mut s, inner, [0.2, 0.9, -0.3], "cut-$name-from-below")?
+            shoot(mut r, mut s, inner, CUT_SUN, "cut-$name-from-below")?
         }
     }
+    // The eye is at the other cut now, a third of the planet away.
+    if seam is .Some(border) { return_to(mut r, mut s, mut report, border, before)? }
+    shoot_crossings(mut report, s.dir)?
+}
+
+// Back at the cut through the border: the same wall, in memory, in the picture and in a save.
+priv fn return_to(mut r: bvoxel.render.Renderer, mut s: Studio, mut report: Report, border: Seam, before: [u8])
+    needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let f: view bvoxel.Frame = border.frame
+    let c = cut_camera(f)
+    let near = bvoxel.Box { lo: sample_at(f.origin), hi: sample_at(f.origin) }.grow(20)
+    let left = !(s.view_.pieces().any { p => p.node.level == 0 && p.node.samples().touches(near) })
+    let wall = wall_of(s.terrain, f)
+    let parts = section_of(s.terrain, border, wall)
+    let at = bvoxel.world.degrees(f.origin)
+    report.check("A08", goes_through(parts), "the cut at wet-side crosses the border of two regions at ${["x", "y", "z"][border.axis]} = ${256 * border.plane} m (${at.0}, ${at.1}): ${section_text(parts)}")?
+    let after = picture(mut r, mut s, c, CUT_SUN)?
+    save(s, "cut-wet-side-again", after)?
+    let marked = picture(mut r, mut s, c, CUT_SUN, .Some(post(f)))?
+    save(s, "cut-wet-side-border", marked)?
+    report.check("A08", left && change_of(before, after) < 0.05, "the view had let go of this cut, and after the return its picture differs by ${change_of(before, after)} of 255")?
+    let p = bvoxel.world.living(s.terrain.planet(), s.geography.living())
+    let (saved, regions) = saved_wall(p, f) catch {
+        std.sys.IoError { .. } => return report.check("A08", false, "the cut could not be saved and opened again")?
+        bvoxel.store.Error.Corrupt { file, at } => return report.check("A08", false, "$file of the saved cut is damaged at $at")?
+        _ => return report.check("A08", false, "the saved cut did not open again")?
+    }
+    report.check("A08", saved == wall && regions > 1, "saved and opened again, all ${wall.len()} samples of the wall are the same, from $regions regions")?
 }
 
 priv fn length_of(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }

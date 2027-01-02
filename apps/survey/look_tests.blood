@@ -1,0 +1,153 @@
+namespace survey
+
+// Where the review of 0.2 found the wrong planet.
+priv const PLACE: bvoxel.world.Spot = bvoxel.world.Spot { lat: 1.591, lon: -4.014, height_m: 40.0, turn: 25.0, tilt: -30.0 }
+
+priv fn usual() -> bvoxel.world.Profile { bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M }) }
+priv fn flooded() -> bvoxel.world.Profile { bvoxel.world.living(bplanet.Planet { seed: 7 }, bvoxel.world.Living { sea_m: 1500.0, warmer_c: 5.0 }) }
+priv fn dry() -> bvoxel.world.Profile { bvoxel.world.Profile { planet: bplanet.Planet { snowy: true, ..explore.EARTH } } }
+
+priv fn near(s: bvoxel.world.Spot, east: f64) -> bvoxel.world.Spot { bvoxel.world.Spot { lon: s.lon + east, ..s } }
+
+// A shaft from the first ground. 0.00002 degrees are 2 m.
+priv fn shaft(p: bplanet.Planet, s: bvoxel.world.Spot, deep_m: f64) -> bvoxel.Dig {
+    let q = scaled(s.direction(), p.radius_m)
+    let f = bvoxel.Frame.at(scaled(s.direction(), p.radius_m + p.height_m(q[0], q[1], q[2])))
+    bvoxel.Dig { from: f.quanta(0.0, 0.0, 0.0), to: f.quanta(0.0, -deep_m, 0.0), radius: 3000 }
+}
+
+// One hole is in a checkpoint and the other one only in the journal.
+priv fn make_save(dir: str, p: bvoxel.world.Profile) needs { std.sys.Fs, std.tasks.Tasks } fails { bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    let w = bvoxel.world.World.open(dir, p)?
+    defer bvoxel.world.World.close(move w)
+    let _ = w.dig(shaft(p.planet, PLACE, 9.0))?
+    w.checkpoint()?
+    let _ = w.dig(shaft(p.planet, near(PLACE, 0.0001), 14.0))?
+}
+
+// The same height, material, sea and camera as the world that the game opens.
+priv fn agrees(p: bvoxel.world.Profile) needs { std.sys.Fs, std.tasks.Tasks } fails { Refused, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
+    make_save("save", p)?
+    let before = files_of("save")?
+    let s = saved_sight("save")?
+    assert files_of("save")? == before && !std.sys.Fs.exists("copy")?
+    assert s.profile == p && s.holes == 2
+
+    let w = bvoxel.world.World.open("save", p)?
+    defer bvoxel.world.World.close(move w)
+    let (probe, other) = (bplanet.Probe.new(), bplanet.Probe.new())
+    let (air, rock, dug) = (0u32, 0u32, 0u32)
+    // In both holes, between them, and 1 km, 100 km and a quarter of the planet away.
+    for east in [0.0f64, 0.00005, 0.0001, 0.01, 1.0, 90.0] {
+        let up = near(PLACE, east).direction()
+        let q = scaled(up, p.planet.radius_m)
+        let ground = p.planet.radius_m + p.planet.height_m(q[0], q[1], q[2])
+        assert (s.level() + s.first_ground_m(up) - ground).abs() < 1.0e-6
+        for k in 0..100u32 {
+            let m = scaled(up, ground + 2.0 - 0.25 * k.to_f64())
+            let at = bvoxel.Point.new((4.0 * m[0]).round().to_i64(), (4.0 * m[1]).round().to_i64(), (4.0 * m[2]).round().to_i64())
+            assert s.terrain.sample(mut probe, at) == w.terrain().sample(mut other, at)
+            assert s.terrain.material(mut probe, at) == w.terrain().material(mut other, at)
+            let now = s.terrain.sample(mut probe, at)
+            if now < 0 { rock += 1 } else { air += 1 }
+            if now >= 0 && p.planet.sample(mut probe, at) < 0 { dug += 1 }
+        }
+    }
+    assert air > 50 && rock > 300 && dug > 30
+
+    // One shaft ends in a cave, so it can be deeper than the dig.
+    let .Some(hole) = s.top(PLACE.direction()) else { return assert false }
+    let .Some(far) = s.top(near(PLACE, 0.01).direction()) else { return assert false }
+    assert hole.2 && hole.0 < s.first_ground_m(PLACE.direction()) - 8.0
+    assert !far.2 && (far.0 - s.first_ground_m(near(PLACE, 0.01).direction())).abs() < 1.0
+
+    let c = s.stand(PLACE)
+    assert (s.height_m(c.eye) - PLACE.height_m).abs() < 1.0e-6
+    assert s.facts(PLACE)[0] == "${explore.about(p)}, 2 holes"
+    let .Some(living) = p.living else { return assert s.land is .None }
+    let g = bvoxel.world.Geography.new(p.planet, living) { tasks => bvoxel.world.measure_all(p.planet, tasks) }
+    let .Some(l) = s.land else { return assert false }
+    assert l.geography.living() == living && l.geography.atlas().sea_share() == g.atlas().sea_share()
+    for east in [0.0f64, 0.01, 1.0, 90.0] {
+        let (at, a, b) = (near(PLACE, east), l.geography.climate(near(PLACE, east).direction()), g.climate(near(PLACE, east).direction()))
+        assert a.above_sea_m == b.above_sea_m && a.warmth_c == b.warmth_c && a.moisture == b.moisture
+        assert l.geography.is_sea(at.direction()) == g.is_sea(at.direction())
+        assert l.geography.stand(at).eye == g.stand(at).eye
+    }
+}
+
+test "look has the usual world as it was saved" { provide { std.sys.MemFs, std.tasks.PoolTasks } { agrees(usual())? } }
+
+test "look has the planet of another seed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { agrees(bvoxel.world.living(bplanet.Planet { seed: 7 }, bvoxel.world.Living { sea_m: explore.SEA_M }))? }
+}
+
+test "look has the sea and warmth of a saved world" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        agrees(flooded())?
+        // The numbers of the review: 1595.09 m under the sea of this save, and
+        // 3.45 m over the one of the usual planet.
+        let up = PLACE.direction()
+        assert (saved_sight("save")?.first_ground_m(up) + 1595.09).abs() < 0.01
+        assert (usual_sight().first_ground_m(up) - 3.45).abs() < 0.01
+    }
+}
+
+test "look has a world from before the sea without one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        agrees(dry())?
+        let s = saved_sight("save")?
+        // Ground below the radius is land there, and the camera stands on it.
+        let low: Option<bvoxel.world.Spot> = .None
+        for k in 0..400u32 { if low is .None && s.first_ground_m(near(PLACE, 0.5 * k.to_f64()).direction()) < -500.0 { low = .Some(near(PLACE, 0.5 * k.to_f64())) } }
+        let .Some(at) = low else { return assert false }
+        let c = s.stand(at)
+        assert (length_of(c.eye) - s.level() - s.first_ground_m(at.direction()) - 40.0).abs() < 1.0e-6 && (s.height_m(c.eye) - 40.0).abs() < 1.0e-6
+    }
+}
+
+test "the camera over a dry world looks where the one over a sea does" {
+    provide { std.tasks.PoolTasks } {
+        let (wet, bare) = (usual_sight(), sight(dry(), bplanet.Terrain.new(dry().planet), 0))
+        for at in [PLACE, bvoxel.world.Spot { lat: -52.0, lon: 131.0, height_m: 9.0, turn: 200.0, tilt: 35.0 }] {
+            let (a, b) = (wet.stand(at), bare.stand(at))
+            for i in 0..3u64 { assert (a.forward[i] - b.forward[i]).abs() < 1.0e-12 && (a.up[i] - b.up[i]).abs() < 1.0e-12 }
+        }
+    }
+}
+
+priv fn refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = saved_sight(dir)?
+        ""
+    } catch { Refused { message } => message }
+}
+
+test "look refuses what it cannot show and leaves it alone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert refusal("nothing").contains("There is no directory nothing") && !std.sys.Fs.exists("nothing")?
+        std.sys.Fs.make_dir_all("empty")?
+        assert refusal("empty").contains("There is no saved world in empty") && std.sys.Fs.list("empty")?.is_empty()
+
+        // The climate of a later version.
+        bvoxel.world.World.open("save", usual())?.close()
+        let .Some(later) = bvoxel.store.identity("save")? else { return assert false }
+        later[36] += 1
+        let (store, _) = bvoxel.store.open("later", later)?
+        store.close()
+        let files = files_of("later")?
+        assert refusal("later").contains("another version of bvoxel") && files_of("later")? == files
+
+        make_save("broken", usual())?
+        for f in files_of("broken")? { if f.0.starts_with("region") { std.sys.Fs.write("broken/${f.0}", [1, 2, 3])? } }
+        for f in files_of("broken")? { if f.0 == "manifest-1.bvs" { std.sys.Fs.write("broken/${f.0}", [1, 2, 3])? } }
+        files = files_of("broken")?
+        assert refusal("broken").contains("is damaged") && files_of("broken")? == files
+    }
+}
+
+test "look needs five numbers" {
+    let .Some(s) = spot_of(["1.5", "-4", "40", "25", "-30"]) else { return assert false }
+    assert s.lat == 1.5 && s.lon == -4.0 && s.height_m == 40.0 && s.turn == 25.0 && s.tilt == -30.0
+    assert spot_of(["north", "-4", "40", "25", "-30"]) is .None
+}

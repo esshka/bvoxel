@@ -75,6 +75,77 @@ So a picture costs about twice as much GPU time as before, the same on every pla
 
 In headless Chrome 159 at 1584 × 749, two runs of each: the first picture comes 2.5 s after the click and not 1.9 s, of which sea and climate are 0.35 s. The tour had no frame later than 20 ms without water and 13 with water, as before.
 
+## Whole frames in 0.2.1
+
+January 2, 2027. Ryzen 9 9950X, 64 GB, RTX 4080 SUPER, Windows 11, Vulkan, Blood 0.0.30, release mode. The window is 1600 × 900 on a 165 Hz screen, with the only quality that the game has. "Before" is commit f98ee8a, "now" the working tree of 0.2.1, both with the same code for measuring. 8 runs of each took turns. All numbers are in [this file](measurements/frames-0.2.1.txt).
+
+No other test or compiler ran, but the computer was not idle. Other programs took 4 to 7 % of the CPU in each run. Of the GPU the desktop took 9 % in the mean, which includes showing this window, a browser and another app 5 % each, and a third one 1 %.
+
+`explore NEW_DIR --bench FILE` plays a fixed route of 40 legs in the real window loop: rest, walk, climb, a descent from 4,000 km to the beach of the bay, the shore, 24 single digs and a burst, a pool with 12 digs under water and a burst, a pit on the beach, a channel from it to the sea, then all eleven places of the planet twice, and back to the channel. Each frame moves the game by 1/60 s, so it has the work of a game at 60 pictures per second, whatever the screen does.
+
+| Whole frame, ms: p50 / p95 / p99 / worst of all runs | Before | Now |
+|---|---:|---:|
+| Walk | 1.9 / 2.6 / 3.0 / 5 | 1.9 / 2.6 / 3.1 / 27 |
+| Descent from 4,000 km | 2.0 / 2.8 / 3.2 / 4 | 2.0 / 2.7 / 3.0 / 4 |
+| Shore | 2.0 / 2.5 / 2.9 / 5 | 2.0 / 2.5 / 3.0 / 29 |
+| Single digs, dry | 1.6 / 2.4 / 2.7 / 16 | 1.6 / 2.4 / 2.6 / 4 |
+| Single digs under water | 2.0 / 5.6 / 6.5 / 14 | 2.0 / 5.5 / 6.3 / 10 |
+| Digs without a pause under water | 2.0 / 7.0 / 7.3 / 10 | 2.0 / 7.1 / 7.4 / 9 |
+| Channel to the sea | 2.0 / 2.6 / 4.7 / 22 | 2.0 / 3.5 / 5.1 / 31 |
+| Eleven places, first visit | 1.9 / 3.3 / 3.7 / 5 | 1.9 / 3.3 / 3.8 / 6 |
+| Eleven places, second visit | 1.9 / 3.4 / 3.9 / 5 | 1.9 / 3.2 / 3.8 / 6 |
+| At the channel, before the eleven places | 2.0 / 2.5 / 2.8 / 5 | 2.0 / 2.5 / 2.7 / 5 |
+| At the channel, after them | 2.0 / 2.6 / 3.0 / 12 | 2.0 / 2.5 / 3.0 / 4 |
+
+The median only says that this screen takes a picture every 2 ms. The work is smaller: in the median the main thread needs 0.3 to 1.6 ms, and the GPU runs for 0.9 to 2.2 ms in a frame.
+
+| From an order until | Before | Now |
+|---|---:|---:|
+| a single dig is saved, and the contacts know it, p50 / p95 | 0.8 / 5.1 ms | 0.8 / 1.4 ms |
+| its picture is given to the screen | 1.8 / 20 ms | 1.7 / 19 ms |
+| a dig under water is saved, and the contacts know it | 4.7 / 6.9 ms | 4.6 / 6.8 ms |
+| its picture is given to the screen | 5.8 / 8.1 ms | 5.6 / 8.1 ms |
+| new water is there and in the picture | 57 / 62 ms | 58 / 60 ms |
+| the channel is saved, and the contacts know it | 17 / 17 ms | 18 / 19 ms |
+| the sea has filled the channel, and the water of the pit knows, p50 | 61 ms | 18 ms |
+| the channel is complete in the picture, p50 / p95 | 83 / 87 ms | 101 / 107 ms |
+
+| Start and memory, median | Before | Now |
+|---|---:|---:|
+| First picture of a new world, which already flies | 705 ms | 714 ms |
+| Whole picture of a new world, from then on one can dig | 971 ms | 987 ms |
+| The same for the saved world with 69 digs | 1,019 ms | 1,029 ms |
+| The same when the driver has no compiled shaders | 1,837 ms | 1,844 ms |
+| All detail of a place, first and second visit, p50 | 329 and 328 ms | 330 and 330 ms |
+| All detail back at the channel, p50 | 463 ms | 466 ms |
+| Peak RAM of the route, working set | 893 MB | 900 MB |
+| Peak RAM of the route, commit | 2,088 MB | 2,095 MB |
+| Peak dedicated VRAM of the route | 1,031 MB | 1,031 MB |
+| RAM at the channel, before and after the eleven places | 805 and 850 MB | 811 and 845 MB |
+
+What changed, and why:
+
+- **The channel.** The sea now comes to the water of the pit in the frame of the dig and no longer over the next 12 frames. So that frame got longer, 21 to 29 ms in the median, and a second stop of 18 ms some frames later is gone. All new surface then has the sea at once, which adds about 2 to 3.5 ms to each of the next nine frames. That is the price of a sea that does not depend on the eye. It was the same in every run.
+- **Everything else** is the same within the spread of the runs.
+
+**Slow frames.** With water, but without digs or new water, no step of the physics took more than 8 ms, in 11,760 frames of each version. Apart from new water and the channel, one frame of the old version and four of the new one took more than 16.7 ms, 18 and 27 to 36 ms. All five waited for the screen, and the game took at most 1.6 ms of each. They came at rest, on the walk and at the shore, where no water is and the game does the same as before. Five frames are too few to tell the versions apart.
+
+**An earlier, contested comparison.** 14 pairs of the same programs ran shortly before, while WebGPU tests used the same GPU. In the first 7 pairs seven frames of the new version stood still for 20 to 59 ms in the physics, and none of the old one for more than 13 ms. The next 7 pairs had none in the new version, and the 8 pairs above have none in either. Both versions wait at that point for an answer of the GPU, so other work on the GPU fits as the reason, but nobody showed it directly. The medians and the change at the channel were much the same as above. Those numbers are in the second part of the file and in no table here.
+
+**60 frames per second.** On this computer 99 of 100 frames of each leg take less than half of the 16.7 ms. Frames above it that come in every run: each new water, 50 to 64 ms in both versions, and the channel. In a place that still loads, a frame takes 9 ms in the median and 16 ms at p95, because the game then builds as much as it can. One fast computer says nothing about a usual one, so that part of A13 stays open.
+
+What the numbers are:
+
+- **Whole frame** is the real time from one turn of the loop to the next, with the wait for the screen. Nobody measured when light leaves the screen.
+- **CPU** is the main thread without the time to get and to present a picture. Before this, the tour counted the wait in `present` as CPU time, so do not compare with the tables above.
+- **GPU** is known in two ways, and neither is exact for one frame. Windows counts how long the GPU ran for the program, which gives the mean of a leg. Times written by the GPU give a distribution, but from the end of the physics to the end of the picture, with the gap until the CPU hands the picture over. That is an upper bound.
+- **The picture without a pause** is a proxy, 200 pictures of one view in a row: 1.0 ms at the shore, 0.96 ms at the pool and 0.84 to 0.88 ms at the channel in both versions.
+- **Contacts know it** means that the colliders are changed and the field of the water is on its way to the GPU, before the next tick. **Given to the screen** is the return of `present`. When the GPU was done is seen at the next frame, in the median 2 ms later, and 6 to 7 ms after new water.
+- **Cold** is a copy of the program with a new name, because the driver keeps its shaders by name. The files of Windows were in memory. A start after a restart of the computer was not measured.
+- **Measuring** costs about 0.15 ms of CPU time and 0.1 to 0.3 ms of GPU time in a frame, from two runs with and without the times of the GPU. Both versions have it.
+
+Both versions did the same: 69 digs, 35,055 samples with sea, and the same number of cubes at the end of the route. The digs and the sea were the same after opening the save again. Not measured: other computers, macOS, the browser, other sizes of the window, hours of play, and saves with thousands of digs.
+
 ## The window
 
 Apple M1 Max, Metal, before the faster view. The tour of `explore` flies without hands for 20 s at 1600 × 900, then pours water and digs under it. CPU time per frame, 1,201 frames, best of three complete runs:
@@ -122,6 +193,13 @@ make demo
 ./build/survey --bench
 ./build/explore out/tour-save --tour out/tour
 ./build/explore out/rounds-save --rounds 6
+```
+
+The comparison of whole frames needs Windows and Python, and two programs that were built with the same `apps/explore/main.blood` and `bench.blood`. A window opens for about 25 s in each run. Do not touch it, and let nothing else work. Each run makes its own save in `OUT`.
+
+```sh
+python tools/bench.py run out/frames before=OLD/explore.exe after=build/explore.exe --runs 8
+python tools/bench.py report out/frames
 ```
 
 The tour needs a display and a new save directory. It writes ten pictures and prints its timing.

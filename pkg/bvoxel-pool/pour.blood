@@ -47,6 +47,13 @@ pub fn pour(t: bplanet.Terrain, place: [f64; 3], eye: [f64; 3]) -> Option<Start>
     .Some(Start { frame, corner: CORNER, drops, crate: middle })
 }
 
+/// The piece of ground that water over a place gets, before there is any: the
+/// points and bricks that its pool has then, see Pool.points and Pool.bricks.
+pub fn ground_of(place: [f64; 3]) -> (Vec<[f64; 3]>, bvoxel.Box) {
+    let f = bvoxel.Frame.at(place)
+    (columns(f, CORNER), bricks_around(f, CORNER))
+}
+
 /// No water yet. To open a pool while the world loads.
 pub fn dry(place: [f64; 3]) -> Start { Start { frame: bvoxel.Frame.at(place), corner: CORNER, drops: [], crate: [0.0, 3.0, 0.0] } }
 

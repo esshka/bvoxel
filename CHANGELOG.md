@@ -11,7 +11,27 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-02
+
+The first tagged release. There was no release of 0.2.0, so this section has all
+changes since 0.1.0. What the documents call 0.2 is `main` at commit f98ee8a.
+
 ### Added
+
+- `bvoxel_pool`: `Pool.tally` counts the drops that are here, in the sea and over
+  the edge, as a `Tally`. `Pool.points`, `Pool.bricks` and `ground_of` tell which
+  ground a pool has or would get. See [the guide](docs/integration.md#water-and-the-sea).
+- `bvoxel_world`: `Geography.has_sea` is the answer for whatever changes the
+  world, and `is_sea` the one for pictures. `tiles_of`, `Geography.lacks`, `chart`
+  and `hold` make and keep charts wherever the eye is. `Flood.watch`, `ahead` and
+  `connect` let the sea into every dig that leads to a pool at once. `bclimate`:
+  `Sea.known_at`.
+- `survey`: flights over a border of moisture, the pole and the date line that
+  measure the horizon, and a cut through the border of two regions.
+- `exchange`: the part `basin`, with a closed basin, an open shore and a canal for
+  an eye that stays and one that goes away.
+- `explore --bench FILE` plays a fixed route and writes the times of whole frames.
+  `tools/bench.py` compares two builds with it, on Windows.
 
 - A sea and a climate for new worlds. `bclimate`: where the sea can come to, down
   to places of 50 m, and wind, rain, warmth and nine kinds of land.
@@ -59,6 +79,20 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ### Changed
 
+- `Pool.meet_sea` only trusts the finest charts. Chart and hold the ones for
+  `Pool.points` before, or the sea takes no drop over the natural ground. Do not
+  call it any more when `Geography.advance` returns a sheet. `Outlet.forget` needs
+  the GPU.
+- `survey --look` with a save shows the planet, sea, warmth and digs of that save,
+  also of a dry world from before the sea. It reads the files and changes none. A
+  save that is missing, damaged or of another version is refused in words.
+- The live page is built again, with the water of this version. In headless Chrome
+  it shows what the native program does. See [the comparison and its
+  limits](docs/living-planet.md#native-and-browser-a12).
+- A channel to the sea reaches poured water in the frame of its dig, after 18 ms and
+  not 61. That frame is longer, and the picture is complete after 101 ms and not 83.
+  Measured on one fast computer, see [whole frames](docs/benchmarks.md#whole-frames-in-021).
+
 - `World.open` takes a `Profile` and not a `Planet`. Worlds of version 0.1 open as
   before, without a sea, and every sample and picture of them is the same.
 - New worlds have soil and not snow on high ground. Snow now comes from the climate.
@@ -78,6 +112,12 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 - `make` puts programs into `build/`. `out/` only has what they write.
 
 ### Fixed
+
+- The camera took poured water away. In a closed basin under the sea level all
+  drops became sea when the eye went far away, also without any time. Now only a
+  way to the sea takes them. See [the counts](docs/living-planet.md#release-021).
+- `survey --look` put the digs of a saved world on the usual planet, with the
+  wrong heights, sea and climate.
 
 - On a slope the drops that `bvoxel_pool` does not use came out of the rock as
   extra water.
