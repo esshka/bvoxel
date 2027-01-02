@@ -2,7 +2,7 @@
 /// once apps/explore-web depends on the same package.
 Package {
     name: "bvoxel_workspace"
-    version: "0.1.0"
+    version: "0.2.1"
     entry: "explore.main"
     deps: [Dep { name: "explore", caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock], allow_ffi: true }]
     caps: [.Env, .Fs, .Stdio, .Scheduler, .Clock]

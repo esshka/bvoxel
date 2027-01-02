@@ -26,7 +26,7 @@ On the [live page](https://esshka.github.io/bvoxel/live/) add `?place=2` for the
 
 ## Checks
 
-This is what 0.2 showed at commit f98ee8a. A05, A06, A08, A12, A13, A15 and A16 have newer results [below](#unreleased-021), and for water in a closed basin A15 and A16 did not hold in 0.2.
+This is what 0.2 showed at commit f98ee8a. A05, A06, A08, A12, A13, A15 and A16 have newer results [below](#release-021), and for water in a closed basin A15 and A16 did not hold in 0.2.
 
 | | Status | What was seen |
 |---|---|---|
@@ -75,7 +75,7 @@ In the lower pictures the crate that is not in the channel stands in a room near
 
 ![Kinds of land. Pink is dry ground below the sea](pictures/map-biomes.jpg)
 
-## Unreleased: 0.2.1
+## Release 0.2.1
 
 A review of 0.2 at commit f98ee8a found that the camera could take water out of a closed basin, that `survey --look` showed a saved world on the wrong planet, and that two checks left gaps. This is what changed since, measured on the same computer with the changes of 0.2.1 on top of f98ee8a.
 

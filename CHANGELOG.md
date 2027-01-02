@@ -11,6 +11,11 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-02
+
+The first tagged release. There was no release of 0.2.0, so this section has all
+changes since 0.1.0. What the documents call 0.2 is `main` at commit f98ee8a.
+
 ### Added
 
 - `bvoxel_pool`: `Pool.tally` counts the drops that are here, in the sea and over
@@ -110,7 +115,7 @@ number. A new `GENERATOR_VERSION` or `EDIT_VERSION` breaks saves. Apps and
 
 - The camera took poured water away. In a closed basin under the sea level all
   drops became sea when the eye went far away, also without any time. Now only a
-  way to the sea takes them. See [the counts](docs/living-planet.md#unreleased-021).
+  way to the sea takes them. See [the counts](docs/living-planet.md#release-021).
 - `survey --look` put the digs of a saved world on the usual planet, with the
   wrong heights, sea and climate.
 
