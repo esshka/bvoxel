@@ -1,0 +1,101 @@
+/// Where the horizon is in a picture, and where the planet puts it. Both are
+/// found on their own ways, so a camera that rolls or nods cannot hide.
+namespace survey
+
+/// Columns of a picture in which the horizon is measured.
+priv const COLUMNS: u64 = 40
+// Steps over the ground from near the eye to the farthest visible mountain.
+priv const STEPS: u64 = 300
+// A difference of two colors, summed over red, green and blue, that is no noise.
+priv const VISIBLE: u32 = 12
+
+priv fn dot_of(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross_of(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn unit_of(a: [f64; 3]) -> [f64; 3] { scaled(a, 1.0 / length_of(a)) }
+/// Exact also for directions that are nearly the same.
+priv fn angle_of(a: [f64; 3], b: [f64; 3]) -> f64 { std.f64.atan2(length_of(cross_of(a, b)), dot_of(a, b)) }
+
+priv fn column(k: u64, width: u32) -> u64 { ((k.to_f64() + 0.5) * width.to_f64() / COLUMNS.to_f64()).to_u64() }
+
+priv fn apart(a: [u8], b: [u8], at: u64) -> u32 {
+    let sum = 0u32
+    for i in at..at + 3 { sum += std.num.max(a[i], b[i]).to_u32() - std.num.min(a[i], b[i]).to_u32() }
+    sum
+}
+
+/// The first row from above that is not the sky. `sky` is the picture of the
+/// same camera without a planet. The height of the picture if there is only sky.
+priv fn skyline(image: [u8], sky: [u8], width: u32, height: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let (w, h) = (width.to_u64(), height.to_u64())
+    for k in 0..COLUMNS {
+        let (x, y) = (column(k, width), 0u64)
+        while y < h && apart(image, sky, 4 * (x + w * y)) <= VISIBLE { y += 1 }
+        out.push(y.to_f64())
+    }
+    out
+}
+
+/// The same rows from the heights of the planet alone, as far as the air lets
+/// somebody see. For a camera that looks level, along `forward`.
+priv fn horizon_rows(g: bvoxel.world.Geography, radius_m: f64, c: bvoxel.render.Camera, haze_m: f64, width: u32, height: u32) -> Vec<f64> needs { std.tasks.Tasks } {
+    let up = unit_of(c.eye)
+    let right = unit_of(cross_of(c.forward, up))
+    let ahead = cross_of(up, right)
+    let half = 0.5 * c.fov_y.to_f64()
+    let sy = half.cos() / half.sin()
+    let sx = sy * height.to_f64() / width.to_f64()
+    let sea = radius_m + g.living().sea_m
+    let over = std.f64.max(g.height_m(c.eye), 20.0)
+    let first = 0.3 * over
+    let last = std.f64.min(3.0 * haze_m, (2.0 * sea * std.f64.max(g.above_sea_m(c.eye), 20.0)).sqrt() + (2.0 * sea * 9000.0).sqrt())
+    let all: Vec<u64> = []
+    for k in 0..COLUMNS { all.push(k) }
+    std.tasks.par_map_dynamic(all, 2, { k =>
+        let a = (2.0 * (column(k, width).to_f64() + 0.5) / width.to_f64() - 1.0) / sx
+        let long = (1.0 + a * a).sqrt()
+        let way: [f64; 3] = [(ahead[0] + a * right[0]) / long, (ahead[1] + a * right[1]) / long, (ahead[2] + a * right[2]) / long]
+        let best = -std.f64.INFINITY
+        for i in 0..STEPS {
+            let angle = first * std.f64.exp(std.f64.ln(last / first) * i.to_f64() / (STEPS - 1).to_f64()) / sea
+            let (s, t) = (std.f64.sin(angle), std.f64.cos(angle))
+            let n: [f64; 3] = [t * up[0] + s * way[0], t * up[1] + s * way[1], t * up[2] + s * way[2]]
+            let p = scaled(n, sea + std.f64.max(g.ground_m(n), 0.0))
+            let d: [f64; 3] = [p[0] - c.eye[0], p[1] - c.eye[1], p[2] - c.eye[2]]
+            best = std.f64.max(best, dot_of(d, up) / dot_of(d, way))
+        }
+        0.5 * height.to_f64() * (1.0 - sy * best * long)
+    })
+}
+
+/// How the horizon of a picture lies to the one of the planet.
+@derive(Copy) priv struct Lie { roll_deg: f64, off_px: f64, rough_px: f64 }
+
+/// The line through the differences of two horizons. `rough_px` is what is
+/// left beside the line, on average.
+priv fn lie_of(seen: [f64], planet: [f64], width: u32) -> Lie requires seen.len() == COLUMNS && planet.len() == COLUMNS {
+    let n = COLUMNS.to_f64()
+    let (mean, sum_xx, sum_xy) = (0.0f64, 0.0f64, 0.0f64)
+    for k in 0..COLUMNS { mean += (seen[k] - planet[k]) / n }
+    let middle = 0.5 * width.to_f64()
+    for k in 0..COLUMNS {
+        let x = column(k, width).to_f64() + 0.5 - middle
+        sum_xx += x * x
+        sum_xy += x * (seen[k] - planet[k] - mean)
+    }
+    let slope = sum_xy / sum_xx
+    let rough = 0.0f64
+    for k in 0..COLUMNS { rough += (seen[k] - planet[k] - mean - slope * (column(k, width).to_f64() + 0.5 - middle)).abs() / n }
+    Lie { roll_deg: std.f64.atan2(slope, 1.0) * 180.0 / std.f64.PI, off_px: mean, rough_px: rough }
+}
+
+/// How much two pictures differ, from 0 to 255, on average over every eighth pixel.
+priv fn change_of(a: [u8], b: [u8]) -> f64 requires a.len() == b.len() {
+    let (sum, count, at) = (0u64, 0u64, 0u64)
+    while at < a.len() {
+        sum += apart(a, b, at).to_u64()
+        count += 3
+        at += 32
+    }
+    sum.to_f64() / count.to_f64()
+}

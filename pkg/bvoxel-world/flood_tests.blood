@@ -72,6 +72,74 @@ test "the sea fills a pit only when somebody opens a way to it" {
     }
 }
 
+// Charts and water for the watched place, as a game does it.
+priv fn connect_all(s: Site, mut g: Geography, t: bplanet.Terrain, mut f: Flood) needs { std.tasks.Tasks } {
+    loop {
+        let tiles = f.ahead()
+        if tiles.is_empty() { return }
+        let lacks = g.lacks(tiles)
+        g.learn(lacks, measure_all(s.planet, lacks))
+        g.chart(tiles)
+        let _ = f.connect(t, g)
+    }
+}
+
+test "the sea at a held place does not change with the eye" {
+    provide { std.tasks.PoolTasks } {
+        let s = beach()
+        let g = Geography.new(s.planet, s.living) { tasks => measure_all(s.planet, tasks) }
+        let r = s.planet.radius_m + s.living.sea_m
+        // Low closed ground that the coarse maps take for sea, and open sea.
+        let basin = (Spot { lat: 1.5088156776637593, lon: -3.8898117456884016, height_m: 0.0 }).direction()
+        let sea = place(s, -40.0, 0.0)
+        let near = scaled(basin, r)
+        let far: [f64; 3] = [0.0, 6372200.0, 0.0]
+        assert g.is_sea(near) && !g.has_sea(near) && !g.has_sea(sea)
+        let tiles = tiles_of([near, sea])
+        let lacks = g.lacks(tiles)
+        g.learn(lacks, measure_all(s.planet, lacks))
+        g.chart(tiles)
+        g.hold(tiles.clone())
+        for eye in [near, far, near, far] {
+            let _ = g.finish(eye)
+            assert !g.has_sea(near) && !g.is_sea(near) && g.has_sea(sea)
+            assert g.lacks(tiles).is_empty()
+        }
+        // Nobody holds them any more, and then nothing is known.
+        g.hold([])
+        let _ = g.finish(near)
+        let _ = g.finish(far)
+        assert !g.has_sea(near) && !g.has_sea(sea) && g.is_sea(near)
+    }
+}
+
+test "the sea comes through a canal to a watched pit while the eye is far away" {
+    provide { std.tasks.PoolTasks } {
+        let s = beach()
+        let (pit, canal) = (bore(s, (16.0, 1.0), (16.0, -7.0), 2.0), bore(s, (-30.0, -1.5), (16.0, -1.5), 1.0))
+        let (_, full) = after(s, [pit, canal], 64)
+        let g = Geography.new(s.planet, s.living) { tasks => measure_all(s.planet, tasks) }
+        let _ = g.finish([0.0, 6372200.0, 0.0])
+        let t = bplanet.Terrain.new(s.planet)
+        let f = Flood.new(t, s.living)
+        let at = place(s, 16.0, -4.0)
+        let b = bvoxel.Point.new((0.5 * at[0]).floor().to_i64(), (0.5 * at[1]).floor().to_i64(), (0.5 * at[2]).floor().to_i64())
+        f.watch(.Some((bvoxel.Box { lo: b, hi: b }).grow(4)))
+        for d in [pit, canal] {
+            let _ = t.dig(d)
+            f.publish(t, s.living, Change { revision: 1, box: d.reach() })
+            connect_all(s, mut g, t, mut f)
+        }
+        assert f.ahead().is_empty() && same_water(full, f)
+
+        // A pit that no dig leads to waits for an eye, as before.
+        let other = bore(s, (400.0, -2.0), (400.0, -7.0), 2.0)
+        let _ = t.dig(other)
+        f.publish(t, s.living, Change { revision: 2, box: other.reach() })
+        assert f.ahead().is_empty() && !f.is_settled()
+    }
+}
+
 test "a wall keeps the water out, and its vertices stay dry" {
     provide { std.tasks.PoolTasks } {
         let s = beach()

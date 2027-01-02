@@ -20,14 +20,31 @@ ok    A09 the crate stands on the rock in the dry room
 ok    A09 without the rock under it the crate falls 5.23 m, and the rock that is left stops it
 ok    A16 through an open bottom the drops leave and do not come back: 74617, 67084, 16580, 0, 0
 ok    A16 the water changes no rock
-ok    A16 no water is poured into the sea
-ok    A16 on a beach 0.52 m over the sea 103392 drops run down, after 8 s 1339 are on land, and never more than 0 were in the sea at once
-ok    A16 no drop comes back, and none is in the rock
-ok    A16 a pit that goes 5.5 m under the sea keeps 102626 drops, and the sea stays out
-ok    A16 a tunnel lets the sea in. It fills 547 cubic metres and takes the water of the pit: 0 drops are left, 0 of them in the sea
-ok    A16 the sea stays as it is, and no water comes back
       an eye that stands still: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
 ok    A15 an eye that flies 936.0 km away: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
 ok    A15 a picture of 1440 lines in place of 450: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
 ok    A15 30 pictures per second in place of 60: 103120 drops, 65871 in the tunnel, crate at -1.62 -3.66 -0.36, 2 digs
+ok    A16 no water is poured into the sea
+ok    A16 on a beach 0.11 m over the sea 103485 drops run down, after 8 s 0 are on land, and never more than 268 were in the sea at once
+ok    A16 no drop comes back, and none is in the rock
+ok    A16 the sea takes water there: 0 of 103485 drops here, 12952 in the sea, 90533 over the edge
+ok    A16 a pit that goes 5.5 m under the sea keeps 102626 drops, and the sea stays out
+ok    A16 a tunnel lets the sea in. It fills 547 cubic metres and takes the water of the pit: 0 drops are left, 0 of them in the sea
+ok    A16 the sea stays as it is, and no water comes back
+ok    A06 water in a closed basin 25.9 m under the sea
+ok    A15 after 0 s, still eye, no time between near, far, back at 450 lines, far, back at 1440: 103376, 103376, 103376, 103376, 103376 drops, 0 in the sea, 0 over the edge
+ok    A15 after 2 s, still eye, no time between near, far, back at 450 lines, far, back at 1440: 60550, 60550, 60550, 60550, 60550 drops, 0 in the sea, 42826 over the edge
+ok    A06 water in a closed basin 25.9 m under the sea
+ok    A15 after 0 s, moving eye, no time between near, far, back at 450 lines, far, back at 1440: 103376, 103376, 103376, 103376, 103376 drops, 0 in the sea, 0 over the edge
+ok    A15 after 2 s, moving eye, no time between near, far, back at 450 lines, far, back at 1440: 60550, 60550, 60550, 60550, 60550 drops, 0 in the sea, 42826 over the edge
+ok    A15 after 2 s an eye that stands still: 60550 of 103376 drops here, 0 in the sea, 42826 over the edge. One that flies away and back: 60550 of 103376 drops here, 0 in the sea, 42826 over the edge
+      the sea covers 1863 of 4096 columns there
+ok    A16 the sea at an open shore takes water, still eye: 92 of 103485 drops here, 12895 in the sea, 90498 over the edge
+ok    A16 the sea at an open shore takes water, moving eye: 92 of 103485 drops here, 12895 in the sea, 90498 over the edge
+ok    A15 and as much of it for both
+ok    A16 a canal lets the sea in when the eye stays. Before: 102626 of 102626 drops here, 0 in the sea, 0 over the edge. At once: 0 of 102626 drops here, 102626 in the sea, 0 over the edge. 2 s later: 0 of 102626 drops here, 102626 in the sea, 0 over the edge, and 547 cubic metres of sea
+ok    A16 a canal lets the sea in when the eye leaves right after the dig. Before: 102626 of 102626 drops here, 0 in the sea, 0 over the edge. At once: 0 of 102626 drops here, 102626 in the sea, 0 over the edge. 2 s later: 0 of 102626 drops here, 102626 in the sea, 0 over the edge, and 547 cubic metres of sea
+ok    A15 the same as for an eye that stays
+ok    A16 a canal lets the sea in when the eye is far away before the dig. Before: 102626 of 102626 drops here, 0 in the sea, 0 over the edge. At once: 0 of 102626 drops here, 102626 in the sea, 0 over the edge. 2 s later: 0 of 102626 drops here, 102626 in the sea, 0 over the edge, and 547 cubic metres of sea
+ok    A15 the same as for an eye that stays
 all checks passed

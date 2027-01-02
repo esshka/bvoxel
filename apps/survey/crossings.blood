@@ -1,0 +1,214 @@
+/// A05 in motion: the game flies over a border of moisture, a pole and the
+/// date line. Every frame is drawn, and the horizon has to stay where it is.
+namespace survey
+
+/// A level flight straight ahead, with the keys of the game.
+priv struct Pass { name: str, from: bvoxel.world.Spot, length_m: f64, fast: bool }
+
+priv fn passes() -> Vec<Pass> {
+    // Turn 90 is to the west here, because the longitude grows to the left. The
+    // first pass also goes over an edge of the cube, at the longitude -135.
+    [Pass { name: "moisture", from: .{ lat: 2.23, lon: -126.45, height_m: 20000.0, turn: 90.0, tilt: 0.0 }, length_m: 965000.0, fast: true },
+     Pass { name: "pole", from: .{ lat: 89.99, lon: 0.0, height_m: 400.0, turn: 0.0, tilt: 0.0 }, length_m: 2200.0, fast: false },
+     Pass { name: "date-line", from: .{ lat: 24.26, lon: -179.97, height_m: 1500.0, turn: 90.0, tilt: 0.0 }, length_m: 6000.0, fast: false }]
+}
+
+// No pass takes as many frames, unless the eye got stuck.
+priv const MOST: u32 = 2000
+// The horizon of the planet takes longer than a frame.
+priv const MEASURE_EVERY: u32 = 5
+
+/// The worst of all frames of a pass, and its two ends.
+priv struct Flight {
+    frames: u32 = 0
+    gone_m: f64 = 0.0
+    /// How much farther the view turned in a frame than the ground under it.
+    jerk_deg: f64 = 0.0
+    /// How far the right hand is from where it was at the start.
+    yaw_deg: f64 = 0.0
+    /// How far the right hand is from level.
+    bank_deg: f64 = 0.0
+    measured: u32 = 0
+    roll_deg: f64 = 0.0
+    off_px: f64 = 0.0
+    rough_px: f64 = 0.0
+    /// Differences of neighbouring pictures.
+    changes: Vec<f64> = []
+    moisture: Vec<f64> = []
+    warmth: Vec<f64> = []
+    biomes: Vec<bclimate.Biome> = []
+    lon: Vec<f64> = []
+    lat: Vec<f64> = []
+    /// What a camera with 2 degrees of roll gives.
+    rolled_deg: f64 = 0.0
+}
+
+priv fn about_axis(v: [f64; 3], axis: [f64; 3], degrees: f64) -> [f64; 3] {
+    let a = degrees * std.f64.PI / 180.0
+    let (c, s, w) = (a.cos(), a.sin(), cross_of(axis, v))
+    let k = dot_of(axis, v) * (1.0 - c)
+    [c * v[0] + s * w[0] + k * axis[0], c * v[1] + s * w[1] + k * axis[1], c * v[2] + s * w[2] + k * axis[2]]
+}
+
+priv fn Flight.measure(mut f: Flight, l: explore.Land, mut r: bvoxel.render.Renderer, mut sky: bvoxel.render.Renderer, c: bvoxel.render.Camera, scene: bvoxel.render.Scene, image: [u8])
+    needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error } {
+    let planet = horizon_rows(l.geography, explore.EARTH.radius_m, c, scene.haze_m.to_f64(), WIDTH, HEIGHT)
+    let lie = lie_of(skyline(image, sky.draw(c, scene)?, WIDTH, HEIGHT), planet, WIDTH)
+    f.measured += 1
+    f.roll_deg = std.f64.max(f.roll_deg, lie.roll_deg.abs())
+    f.off_px = std.f64.max(f.off_px, lie.off_px.abs())
+    f.rough_px = std.f64.max(f.rough_px, lie.rough_px)
+    if f.measured > 1 { return }
+    // The same measure must find a camera that is wrong.
+    let bad = bvoxel.render.Camera { up: about_axis(c.up, c.forward, 2.0), ..c }
+    f.rolled_deg = lie_of(skyline(r.draw(bad, scene)?, sky.draw(bad, scene)?, WIDTH, HEIGHT), planet, WIDTH).roll_deg.abs()
+}
+
+/// The game failed. Its errors are of packages that this one does not use.
+priv struct Stopped { at: str }
+
+priv fn open_game(d: bgpu.Device, p: bvoxel.world.Profile) -> explore.Game
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Stopped } {
+    // Nobody pours water here, so any way to add up its grid is good.
+    try { explore.Game.open(d, .Fixed, bvoxel.world.World.open("passes", p)?, (WIDTH, HEIGHT), .Rgba8UnormSrgb, .None)? } catch { _ => fail Stopped { at: "the start" } }
+}
+
+priv fn settle(mut g: explore.Game) needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Stopped } {
+    g.settle(HEIGHT) catch { _ => fail Stopped { at: "the first picture of a pass" } }
+}
+
+priv fn step(mut g: explore.Game, mut keys: explore.Controls) needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Stopped } {
+    let _ = g.step(mut keys, 1.0 / 60.0, HEIGHT) catch { _ => fail Stopped { at: "a frame of a pass" } }
+}
+
+priv fn fly_pass(mut g: explore.Game, mut sky: bvoxel.render.Renderer, p: Pass, mut pictures: Vec<(str, Vec<u8>)>) -> Flight
+    needs { bgpu.Gpu, std.Log, explore.Meshes, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgpu.Error, Stopped } {
+    let f = Flight {}
+    let start: Option<explore.Pilot> = if g.land is .Some(l) { .Some(explore.pilot_at(l.geography.stand(p.from))) } else { .None }
+    if move start is .Some(x) { g.jump(move x) }
+    settle(mut g)?
+    let keys = explore.new_controls()
+    explore.hold(mut keys, explore.AHEAD)
+    if p.fast { explore.hold(mut keys, explore.FAST) }
+    let old = g.camera()
+    let right = unit_of(cross_of(old.forward, old.up))
+    let last: Vec<u8> = []
+    let shown = 0u64
+    while f.gone_m < p.length_m && f.frames < MOST {
+        if f.frames > 0 { step(mut g, mut keys)? }
+        let c = g.camera()
+        let scene = g.scene(false)
+        let image = g.renderer.draw(c, scene)?
+        if f.frames > 0 {
+            let moved = length_of([c.eye[0] - old.eye[0], c.eye[1] - old.eye[1], c.eye[2] - old.eye[2]])
+            f.gone_m += moved
+            let degree = 180.0 / std.f64.PI
+            f.jerk_deg = std.f64.max(f.jerk_deg, degree * (angle_of(c.forward, old.forward) - angle_of(c.eye, old.eye)).abs())
+            let hand = unit_of(cross_of(c.forward, c.up))
+            f.yaw_deg = std.f64.max(f.yaw_deg, degree * angle_of(hand, right))
+            f.bank_deg = std.f64.max(f.bank_deg, degree * std.f64.asin(std.f64.clamp(dot_of(hand, unit_of(c.eye)).abs(), 0.0, 1.0)))
+            f.changes.push(change_of(image, last))
+        }
+        if g.land is .Some(l) {
+            if f.frames % MEASURE_EVERY == 0 { f.measure(l, mut g.renderer, mut sky, c, scene, image)? }
+            let here = l.geography.climate(c.eye)
+            f.moisture.push(here.moisture)
+            f.warmth.push(here.warmth_c)
+            let b = l.geography.biome(c.eye)
+            if f.biomes.is_empty() || f.biomes[f.biomes.len() - 1] != b { f.biomes.push(b) }
+        }
+        let at = bvoxel.world.degrees(c.eye)
+        f.lat.push(at.0)
+        f.lon.push(at.1)
+        // The start, the middle, and the end.
+        if f.gone_m >= 0.5 * shown.to_f64() * p.length_m {
+            shown += 1
+            pictures.push(("cross-${p.name}-$shown", bvoxel.render.png(WIDTH, HEIGHT, image)))
+        }
+        last = move image
+        old = c
+        f.frames += 1
+    }
+    f
+}
+
+priv fn most(all: [f64]) -> f64 {
+    let out = 0.0f64
+    for x in all { out = std.f64.max(out, x.abs()) }
+    out
+}
+
+priv fn steps_of(all: [f64]) -> f64 {
+    let out = 0.0f64
+    for i in 1..all.len() { out = std.f64.max(out, (all[i] - all[i - 1]).abs()) }
+    out
+}
+
+/// How far one value is over both of its neighbours, at most. Speed and land
+/// change for many frames, and a jump of the picture only for one.
+priv fn spike_of(all: [f64]) -> f64 {
+    let out = 0.0f64
+    for i in 1..all.len() - 1 { out = std.f64.max(out, all[i] - std.f64.max(all[i - 1], all[i + 1])) }
+    out
+}
+
+priv fn median_of(all: [f64]) -> f64 {
+    let sorted: Vec<f64> = []
+    for x in all { sorted.push(x) }
+    sorted.sort_by({ a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+    sorted[sorted.len() / 2]
+}
+
+priv fn digits(x: f64, scale: f64) -> f64 { (scale * x).round() / scale }
+
+priv fn Flight.judge(f: Flight, mut r: Report, p: Pass) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = f.lon.len()
+    let arrived = f.gone_m >= p.length_m
+    let crossed = match p.name {
+        "pole" => most(f.lat) > 89.9995 && (f.lon[0] - f.lon[n - 1]).abs() > 170.0
+        "date-line" => f.lon[0] < -179.9 && f.lon[n - 1] > 179.9
+        _ => f.lon[n - 1] < -135.0 && f.moisture[0] > f.moisture[n - 1] + 60.0 && f.biomes.len() > 1
+    }
+    r.check("A05", arrived && crossed, "${p.name}: ${f.frames} frames over ${digits(f.gone_m / 1000.0, 10.0)} km from (${digits(f.lat[0], 1000.0)}, ${digits(f.lon[0], 1000.0)}) to (${digits(f.lat[n - 1], 1000.0)}, ${digits(f.lon[n - 1], 1000.0)}), nearest to a pole ${digits(most(f.lat), 100000.0)}")?
+    r.check("A05", f.jerk_deg < 0.01 && f.yaw_deg < 0.1 && f.bank_deg < 0.001, "${p.name}: the view never turns by itself, at most ${digits(f.jerk_deg, 10000.0)} degrees in a frame and ${digits(f.yaw_deg, 10000.0)} in all, and is level to ${digits(f.bank_deg, 10000.0)}")?
+    r.check("A05", f.roll_deg < 0.5 && f.off_px < 8.0 && f.rolled_deg > 1.5 && f.rolled_deg < 2.5, "${p.name}: in ${f.measured} pictures the horizon is where the planet has it, to ${digits(f.roll_deg, 100.0)} degrees of roll and ${digits(f.off_px, 10.0)} of $HEIGHT rows, ${digits(f.rough_px, 10.0)} rows rough (a camera with 2 degrees of roll gives ${digits(f.rolled_deg, 100.0)})")?
+    let (usual, spike) = (median_of(f.changes), spike_of(f.changes))
+    r.check("A05", spike < 0.5 * usual && most(f.changes) < 2.5 * usual, "${p.name}: no picture jumps. It differs from the one before by ${digits(usual, 100.0)} of 255, at most ${digits(most(f.changes), 100.0)}, and never by more than ${digits(spike, 100.0)} over both of its neighbours")?
+    r.check("A05", steps_of(f.moisture) < 2.0 && (p.name == "moisture" || f.biomes.len() == 1), "${p.name}: moisture ${whole(f.moisture[0])} to ${whole(f.moisture[n - 1])}, at most ${digits(steps_of(f.moisture), 1000.0)} in a frame, over ${std.text.join(["$b" for b in f.biomes], ", ")}")?
+}
+
+// The world of the passes is only in memory, so no save can come to harm.
+priv fn fly_all(d: bgpu.Device) -> (Vec<Flight>, Vec<(str, Vec<u8>)>)
+    needs { bgpu.Gpu, std.Log, std.sys.Clock, std.tasks.Tasks } fails { bgpu.Error, Stopped } {
+    provide { std.sys.MemFs, explore.Threads } {
+        let p = bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M })
+        let g = open_game(d, p)?
+        defer explore.Game.close(move g)
+        let sky = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT)?
+        defer bvoxel.render.Renderer.close(move sky)
+        let (flights, pictures): (Vec<Flight>, Vec<(str, Vec<u8>)>) = ([], [])
+        for pass in passes() { flights.push(fly_pass(mut g, mut sky, pass, mut pictures)?) }
+        (flights, pictures)
+    }
+}
+
+/// A05: no border of the map, no pole and no longitude moves the camera or the picture.
+priv fn shoot_crossings(mut report: Report, dir: str)
+    needs { bgpu.Gpu, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgpu.Error, std.sys.IoError } {
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+    defer adapter.close()
+    let d = adapter.request_device(required_features: bvoxel.render.required())?
+    defer d.close()
+    d.keep_errors()
+    let clock = std.time.Timer.start()
+    let (flights, pictures) = fly_all(d) catch {
+        Stopped { at } => return report.check("A05", false, "the game failed at $at")?
+        e => fail e
+    }
+    let all = passes()
+    for i in 0..flights.len() { flights[i].judge(mut report, all[i])? }
+    for x in pictures { std.sys.Fs.write("$dir/${x.0}.png", x.1)? }
+    say("      the passes took ${clock.elapsed_ms() / 1000} s")?
+}

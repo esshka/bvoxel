@@ -37,12 +37,20 @@ pub fn Basin.pour(mut b: Basin, w: bvoxel.world.World, place: [f64; 3], eye: [f6
     true
 }
 
-/// The sea changed. `box` is where it came to in the rock, or none if it can be anywhere.
+/// Where the sea is at this water. Only new water and digs change that, and
+/// never the eye, see Game.connect. `box` is where the sea came to in the rock,
+/// or none for new water.
 pub fn Basin.meet(mut b: Basin, l: Land, box: Option<bvoxel.Box>) needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error } {
     if !b.wet { return }
     let .Some(changed) = box else { return b.pool.meet_sea(l.geography, l.flood)? }
     if b.pool.is_near(changed) { b.pool.meet_flood(l.flood)? }
 }
+
+/// The bricks around the water, if there is any.
+pub fn Basin.bricks(b: Basin) -> Option<bvoxel.Box> { if b.wet { .Some(b.pool.bricks()) } else { .None } }
+
+/// Waits for the GPU. For checks.
+pub fn Basin.tally(b: Basin) -> bvoxel.pool.Tally needs { bgpu.Gpu, std.Log } fails { mpm.Invalid, bgpu.Error } { b.pool.tally()? }
 
 pub fn Basin.is_wet(b: Basin) -> bool { b.wet }
 

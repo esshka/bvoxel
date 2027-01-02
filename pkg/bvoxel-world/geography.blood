@@ -35,6 +35,8 @@ pub struct Geography {
     priv sea: bclimate.Sea
     priv windows: [Option<bclimate.Window>; 3]
     priv work: Option<Work>
+    /// Tiles that stay charted wherever the eye goes.
+    priv held: Vec<bclimate.Tile>
 }
 
 /// `make` gives what measure gives, for each task in order.
@@ -44,7 +46,7 @@ pub fn Geography.new(planet: bplanet.Planet, l: Living, make: ([Task]) -> Vec<Ve
     let z: Vec<f32> = Vec.with_capacity(bclimate.WIDTH * bclimate.HEIGHT)
     for row in make(rows) { z.append_copy(row) }
     let atlas = bclimate.bake(z, bclimate.WIDTH, bclimate.HEIGHT, l.sea_m)
-    Geography { planet, living: l, sea: bclimate.Sea.new(move atlas), windows: [.None; 3], work: .None }
+    Geography { planet, living: l, sea: bclimate.Sea.new(move atlas), windows: [.None; 3], work: .None, held: [] }
 }
 
 pub fn Geography.living(g: Geography) -> Living { g.living }
@@ -81,8 +83,50 @@ pub fn Geography.above_sea_m(g: Geography, p: [f64; 3]) -> f64 {
 pub fn Geography.water(g: Geography, scale: u32, p: [f64; 3]) -> u8 { g.sea.water_at(scale, p) }
 
 /// Whether the sea covers the ground in the direction of a point. Exact to
-/// 50 m in the region that follow has charted, else to a cell of the atlas.
+/// 50 m in the region that follow has charted, else to a cell of the atlas. So
+/// the answer can change with the eye. It is for pictures, see has_sea.
 pub fn Geography.is_sea(g: Geography, p: [f64; 3]) -> bool { g.ground_m(p) < 0.0 && g.sea.water_at(2, p) >= bclimate.SHORE }
+
+/// The same for whatever changes the world, such as water that leaves a pool.
+/// Only the finest chart counts, and without it there is no sea. See chart.
+pub fn Geography.has_sea(g: Geography, p: [f64; 3]) -> bool {
+    let .Some(water) = g.sea.known_at(p) else { return false }
+    water >= bclimate.SHORE && g.ground_m(p) < 0.0
+}
+
+/// The finest tiles in the directions of some points, each once.
+pub fn tiles_of(points: [[f64; 3]]) -> Vec<bclimate.Tile> {
+    let out: Set<bclimate.Tile> = Set.new()
+    for p in points { let _ = out.insert(bclimate.locate(bclimate.SCALES.len().to_u32() - 1, p).0) }
+    out.items_view().to_vec()
+}
+
+/// The heights that are missing before chart can do these tiles, for learn.
+/// None for tiles that are charted.
+pub fn Geography.lacks(g: Geography, tiles: [bclimate.Tile]) -> Vec<Task> { [Task.Tile(t) for t in g.sea.lacks(tiles)] }
+
+/// Charts tiles at once, wherever the eye is. Nothing may be lacking for them.
+pub fn Geography.chart(mut g: Geography, tiles: [bclimate.Tile]) needs { std.tasks.Tasks } {
+    assert g.sea.lacks(tiles).is_empty()
+    loop {
+        let open = g.sea.uncharted(tiles)
+        if open.is_empty() { return }
+        g.find(open)
+    }
+}
+
+/// Keeps the charts of these tiles until the next call, wherever the eye goes.
+pub fn Geography.hold(mut g: Geography, move tiles: Vec<bclimate.Tile>) { g.held = move tiles }
+
+priv fn Geography.find(mut g: Geography, tiles: [bclimate.Tile]) needs { std.tasks.Tasks } {
+    let sea: view bclimate.Sea = g.sea
+    let found = std.tasks.par_map_dynamic(tiles, 1, { t => sea.find(t) })
+    let i = 0u64
+    for c in move found {
+        g.sea.put(tiles[i], move c)
+        i += 1
+    }
+}
 
 /// The climate on the ground in the direction of a point.
 pub fn Geography.climate(g: Geography, p: [f64; 3]) -> bclimate.Climate {
@@ -141,14 +185,7 @@ pub fn Geography.advance(mut g: Geography, budget: u64) -> Option<Sheet> needs {
     g.work = .None
     let open = if work.pixels.is_empty() { g.sea.uncharted(work.tiles) } else { [] }
     if !open.is_empty() {
-        let next = open[0..std.num.min(budget, open.len())]
-        let sea: view bclimate.Sea = g.sea
-        let found = std.tasks.par_map_dynamic(next, 1, { t => sea.find(t) })
-        let i = 0u64
-        for c in move found {
-            g.sea.put(next[i], move c)
-            i += 1
-        }
+        g.find(open[0..std.num.min(budget, open.len())])
         g.work = .Some(move work)
         return .None
     }
@@ -162,7 +199,7 @@ pub fn Geography.advance(mut g: Geography, budget: u64) -> Option<Sheet> needs {
         return .None
     }
     g.windows[work.window.scale.to_u64()] = .Some(work.window)
-    let used: Vec<bclimate.Tile> = []
+    let used = g.held.clone()
     for w in g.windows { if w is .Some(window) { for t in window.tiles() { used.push(t) } } }
     g.sea.keep(used)
     .Some(Sheet { window: work.window, pixels: move work.pixels })

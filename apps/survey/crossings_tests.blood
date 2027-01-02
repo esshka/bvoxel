@@ -1,0 +1,70 @@
+namespace survey
+
+test "the horizon of a smooth sea is as deep as the one of a sphere" {
+    provide { std.tasks.PoolTasks } {
+        // All land is under this sea.
+        let planet = bplanet.Planet { snowy: false, ..explore.EARTH }
+        let g = geography(bvoxel.world.living(planet, bvoxel.world.Living { sea_m: planet.highest_m() }))
+        let s = g.stand(.{ lat: 20.0, lon: 30.0, height_m: 3000.0, turn: 40.0, tilt: 0.0 })
+        let rows = horizon_rows(g, planet.radius_m, camera(s), 1.0e6, WIDTH, HEIGHT)
+        let sea = planet.radius_m + planet.highest_m()
+        let depth = std.f64.acos(sea / (sea + 3000.0))
+        let half = 0.5 * FOV.to_f64()
+        let middle = 0.5 * HEIGHT.to_f64() * (1.0 + depth.sin() / depth.cos() * half.cos() / half.sin())
+        // The steps over the ground can only miss a little of it.
+        assert (rows[COLUMNS / 2] - middle).abs() < 0.2
+        // A sphere is lower at the sides of a picture, and the same at both.
+        assert rows[0] > middle + 1.0 && (rows[0] - rows[COLUMNS - 1]).abs() < 0.1
+    }
+}
+
+test "a skyline that rolls or sinks is found, also over hills" {
+    let (w, h) = (1280u32, 720u32)
+    let sky = Vec.filled(4 * (w * h).to_u64(), 200u8)
+    let hills = [400.0 + 6.0 * std.f64.sin(0.9 * k.to_f64()) for k in 0..COLUMNS]
+    for (roll, down) in [(0.0f64, 0.0f64), (1.5, 0.0), (-0.7, 9.0)] {
+        let slope = std.f64.sin(roll * std.f64.PI / 180.0) / std.f64.cos(roll * std.f64.PI / 180.0)
+        let image = sky.clone()
+        for k in 0..COLUMNS {
+            let x = column(k, w)
+            let top = (hills[k] + down + slope * (x.to_f64() + 0.5 - 640.0)).round().to_u64()
+            for y in top..h.to_u64() { image[4 * (x + w.to_u64() * y)] = 120 }
+        }
+        let lie = lie_of(skyline(image, sky, w, h), hills, w)
+        assert (lie.roll_deg - roll).abs() < 0.05 && (lie.off_px - down).abs() < 0.5 && lie.rough_px < 0.6
+    }
+    assert skyline(sky, sky, w, h)[7] == 720.0
+}
+
+test "one picture that jumps is found, and a flight that gets faster is not" {
+    let smooth = [1.0 + 0.01 * i.to_f64() for i in 0..50u64]
+    assert spike_of(smooth) == 0.0 && median_of(smooth) > 1.2
+    smooth[20] = 2.5
+    assert spike_of(smooth) > 1.2
+}
+
+test "the cut in the rain forest goes through two regions, and a save keeps both" {
+    provide { std.tasks.PoolTasks } {
+        let p = bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M })
+        let border = seam_near(p.planet, (bvoxel.world.Spot { lat: 2.23, lon: -126.45, height_m: 0.0 }).direction())
+        let t = bplanet.Terrain.new(p.planet)
+        assert !goes_through(section_of(t, border, wall_of(t, border.frame)))
+        for d in cut_digs(border.frame) { let _ = t.dig(d) }
+        let wall = wall_of(t, border.frame)
+        assert goes_through(section_of(t, border, wall))
+        // Its plane is the one between two regions, and the ground is there.
+        let o = border.frame.origin
+        assert border.axis == 1 && o[1] == 256.0 * border.plane.to_f64()
+        let lower = sample_at([o[0], o[1] - 0.25, o[2]])
+        assert bvoxel.locate(lower).region_id.y + 1 == bvoxel.locate(sample_at(o)).region_id.y
+        assert (length_of(o) - p.planet.radius_m - p.planet.height_m(o[0], o[1], o[2])).abs() < 0.01
+        let (saved, regions) = saved_wall(p, border.frame)?
+        assert saved == wall && regions == t.regions().len()
+
+        // Without the rock of one side nothing of this holds.
+        let half = bplanet.Terrain.new(p.planet)
+        for id in t.regions() { if id.y == border.plane { if t.region(id) is .Some(r) { half.restore(id, r.to_owned()) } } }
+        let other = wall_of(half, border.frame)
+        assert other != wall && !goes_through(section_of(half, border, other))
+    }
+}

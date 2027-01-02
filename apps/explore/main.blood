@@ -81,8 +81,11 @@ priv fn report(t: Timing, cubes: u32) -> str {
     "${t.frames.len()} frames, CPU p50 ${part(t.frames, 50)} p99 ${part(t.frames, 99)} max ${part(t.frames, 100)} ms, of it view p50 ${part(t.view, 50)} p99 ${part(t.view, 99)}, sea p50 ${part(t.sea, 50)} p99 ${part(t.sea, 99)}, draw p50 ${part(t.draw, 50)} p99 ${part(t.draw, 99)} ms, ${t.late} frames later than 20 ms, $cubes cubes in the last picture\n"
 }
 
-priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Meshes, Album, bgpu.Gpu, bgpu_window.System, std.Log }
+// `record` is the file of --bench, see Bench.
+priv fn run(s: Settings, record: Option<str> = .None) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Meshes, Album, bgpu.Gpu, bgpu_window.System, std.Log }
     fails { Refused, bgpu_window.Error, bgpu.Error, std.sys.IoError, bvoxel.world.Damage, bvoxel.store.Error, mpm.Invalid, bbox3d.WorldError } {
+    let bench = new_bench(record.is_some())
+    bench.moment("main")
     let profile = choose_world(s)?
     let places = places_of(profile)
     if s.place is .Some(name) && !(places.any { p => p.name == name }) {
@@ -96,6 +99,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         e => fail e
     }
     let holes = world.revision()
+    bench.moment("world")
     // The world waits here for the game, or to be closed if there is no window.
     let opened = Vec.new_linear<bvoxel.world.World>()
     opened.push_linear(move world)
@@ -103,6 +107,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     std.sys.Stdio.write_out("$HELP\n${s.dir}: ${about(profile)}, $holes holes\n")?
     let window = bgpu_window.Window.open(title: "bvoxel", width: 1600, height: 900)?
     defer window.close()
+    bench.moment("window")
     let instance = bgpu.Instance.from_env(window.handle().display)
     defer instance.close()
     let surface = instance.create_surface(window.handle())?
@@ -110,7 +115,9 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     let adapter = instance.request_adapter(compatible_surface: .Some(surface), power_preference: .HighPerformance)?
     defer adapter.close()
     let mode = mpm_gpu.preferred(adapter)
-    let d = adapter.request_device(required_features: mpm_gpu.required(mode).union(bvoxel.render.required()))?
+    let needed = mpm_gpu.required(mode).union(bvoxel.render.required())
+    if bench.on { needed = needed.union(times_of(adapter)) }
+    let d = adapter.request_device(required_features: needed)?
     defer d.close()
     d.keep_errors()
     let (width, height) = window.size()
@@ -126,6 +133,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     let game = Game.open(d, mode, move owned, (width, height), format, s.place)?
     defer Game.close(move game)
     for line in game.take_news() { std.sys.Stdio.write_out("$line\n")? }
+    if !bench.begin(game, d, (config.width, config.height)) { fail Refused { message: "This planet does not have the places of the measured route." } }
     let controls = new_controls()
     let timing = Timing {}
     // The same for the frames with water.
@@ -139,6 +147,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     let stayed = 0u32
     let before = std.time.Timer.start()
     while window.is_open() && !controls.quit {
+        bench.turn(mut game, d, format, (config.width, config.height))?
         while window.next_event() is .Some(e) { react(mut controls, e) }
         if s.tour.is_some() {
             script(mut controls, if game.loading { 0u32 } else { frame_number })
@@ -152,6 +161,9 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
                 if arrivals.len() == s.rounds * places.len() { break }
                 controls.travel = true
             }
+        } else if bench.on {
+            if bench.is_over() { break }
+            bench.steer(mut controls)
         } else if controls.aiming {
             controls.aiming = window.hold_mouse(true)
             // Another window has the keyboard, and key releases go there.
@@ -163,6 +175,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
             continue
         }
         if w != config.width || h != config.height {
+            if bench.on { fail Refused { message: "The window changed its size, so the measurement is void." } }
             config.width = w
             config.height = h
             surface.configure(d, config)
@@ -171,13 +184,15 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         let real = before.elapsed_ns().to_f64() * 1.0e-9
         before = std.time.Timer.start()
         // A hitch must not throw the eye far away.
-        let dt = if s.tour.is_some() { 1.0f64 / 60.0 } else { std.f64.min(real, 0.05) }
+        let dt = if bench.on { BENCH_DT } else if s.tour.is_some() { 1.0f64 / 60.0 } else { std.f64.min(real, 0.05) }
         if !game.loading {
             frame_number += 1
             if frame_number > 1 && real > 0.020 { if game.basin.is_wet() { wet.late += 1 } else { timing.late += 1 } }
         }
         let clock = std.time.Timer.start()
         if controls.travel { arrived = std.time.Timer.start() }
+        bench.mark(d, 0)
+        bench.act(mut game)?
         let step = game.step(mut controls, dt, h)?
         for line in game.take_news() { std.sys.Stdio.write_out("$line\n")? }
         let shown_props: Option<view bvoxel.render.Props> = if game.props is .Some(p) { .Some(p) } else { .None }
@@ -192,17 +207,23 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
             continue
         } }
         // Waiting for the screen is not work.
+        let waited = clock.elapsed_ns() - prepared
         clock = std.time.Timer.start()
+        bench.mark(d, 1)
         let target = d.create_view(image.texture(), .{ format: .Some(format) })
         let shown = try game.renderer.show(target, game.camera(), scene, shown_props)
         d.drop(target)
+        let recorded = clock.elapsed_ns()
         image.present(surface, d)
+        let given = clock.elapsed_ns() - recorded
         cubes = shown?
+        bench.mark(d, 2)
         let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
         let errors = d.take_errors()
         if !errors.is_empty() { fail errors[0].clone() }
+        let drawn = clock.elapsed_ns()
+        let was_loading = game.loading
         if !game.loading {
-            let drawn = clock.elapsed_ns()
             let whole = (prepared + drawn) / 1000
             if shown_props.is_some() {
                 wet.frames.push(whole)
@@ -216,7 +237,9 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
                 timing.draw.push(drawn / 1000)
             }
         }
-        if game.shown(step) && s.rounds > 0 { arrivals.push(arrived.elapsed_ns() / 1000) }
+        let complete = game.shown(step)
+        bench.saw(game, d, step, Row { loading: was_loading, work: prepared + drawn, step: prepared, view_: step.view_ns, sea: step.sea_ns, wait: waited, draw: drawn, present: given, waiting: step.waiting, cubes }, complete)
+        if complete && s.rounds > 0 { arrivals.push(arrived.elapsed_ns() / 1000) }
         if controls.photo && !game.loading {
             let pixels = game.renderer.draw(game.camera(), bvoxel.render.Scene { crosshair: false, flash: 0.0, ..scene }, shown_props)?
             let text = caption(profile, game.spot())
@@ -237,6 +260,7 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
             }
         }
     }
+    if record is .Some(path) { bench.write(d, path)? }
     game.world.checkpoint()?
     std.sys.Stdio.write_out("dry ${report(timing, cubes)}wet ${report(wet, cubes)}")?
     if s.tour.is_some() { std.sys.Stdio.write_out("${game.basin.text()?}\n")? }
@@ -252,12 +276,13 @@ priv fn run(s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { bgpu_window.Error, bgpu.Error, std.sys.IoError, bvoxel.world.Damage, bvoxel.store.Error, mpm.Invalid, bbox3d.WorldError } {
-    let .Some(s) = settings(std.os.args()) else {
+    let (args, record) = take_bench(std.os.args())
+    let .Some(s) = settings(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     provide { std.Unsafe, std.tasks.PoolTasks } { provide { Threads, Folder, bgpu.Gpu, bgpu_window.System, std.Log.Null } {
-        run(s) catch {
+        run(s, record) catch {
             Refused { message } => {
                 std.sys.Stdio.eprintln(message)
                 return 1

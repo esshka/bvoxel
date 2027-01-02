@@ -117,6 +117,18 @@ test "the sea fills a narrow bay and leaves the ponds beside it dry" {
     for p in tile.points(1.0) { assert s.water_at(2, p) == other.water_at(2, p) }
 }
 
+test "only the finest chart has the last word" {
+    let s = bay_sea()
+    let pond: [f64; 3] = [1.0, 0.001, -0.01]
+    assert s.known_at(pond) is .None
+    charted(mut s, [locate(1, pond).0])
+    assert s.known_at(pond) is .None
+    charted(mut s, [locate(2, pond).0])
+    assert s.known_at(pond) is .Some(HOLLOW)
+    s.keep([])
+    assert s.known_at(pond) is .None
+}
+
 test "a window shows the places around its middle" {
     let s = bay_sea()
     let w = Window.around(1, [1.0, 0.0, -0.005])

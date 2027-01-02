@@ -1,0 +1,196 @@
+/// One picture of any place, on the usual planet or in a saved world, with the
+/// planet, sea, climate and digs that explore shows there.
+namespace survey
+
+/// A reason not to take a picture, in words for the person.
+priv struct Refused { message: str }
+
+/// A world as explore has it after it opened. `land` is none without a sea.
+pub struct Sight { profile: bvoxel.world.Profile, holes: u64, terrain: bplanet.Terrain, land: Option<explore.Land> }
+
+priv fn sight(p: bvoxel.world.Profile, move t: bplanet.Terrain, holes: u64) -> Sight needs { std.tasks.Tasks } {
+    let land: Option<explore.Land> = if p.living is .Some(l) { .Some(explore.Land { geography: geography(p), flood: bvoxel.world.Flood.new(t, l) }) } else { .None }
+    Sight { profile: p, holes, terrain: move t, land }
+}
+
+priv fn usual_sight() -> Sight needs { std.tasks.Tasks } {
+    let p = bvoxel.world.living(explore.EARTH, bvoxel.world.Living { sea_m: explore.SEA_M })
+    sight(p, bplanet.Terrain.new(p.planet), 0)
+}
+
+// The files of a save. To open a world makes its directory and repairs its
+// journal, so that must only happen to a copy.
+priv fn files_of(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for e in std.sys.Fs.list(dir)? { if e.kind is .File && e.name.ends_with(".bvs") { out.push((e.name.clone(), std.sys.Fs.read(std.path.join(dir, e.name))?)) } }
+    out
+}
+
+priv fn open_copy(files: [(str, Vec<u8>)]) -> Option<Sight> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bvoxel.store.Error, bvoxel.world.Damage } {
+    std.sys.Fs.make_dir_all("copy")?
+    for f in files { std.sys.Fs.write("copy/${f.0}", f.1)? }
+    let .Some(p) = bvoxel.world.saved_profile("copy")? else { return .None }
+    let w = bvoxel.world.World.open("copy", p)?
+    defer bvoxel.world.World.close(move w)
+    let t = bplanet.Terrain.new(p.planet)
+    for id in w.terrain().regions() { if w.terrain().region(id) is .Some(r) { t.restore(id, r.to_owned()) } }
+    .Some(sight(p, move t, w.revision()))
+}
+
+/// The world of a directory. Only reads it. What cannot be shown as it was
+/// saved is refused, and nothing else is shown in its place.
+priv fn saved_sight(dir: str) -> Sight needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    let found = try {
+        if !std.sys.Fs.exists(dir)? { fail Refused { message: "There is no directory $dir. No picture was taken, and nothing was created." } }
+        let files = files_of(dir)?
+        provide { std.sys.MemFs } { open_copy(files)? }
+    } catch {
+        Refused { message } => fail Refused { message }
+        std.sys.IoError { kind, path } => fail Refused { message: unreadable(dir, "$kind $path") }
+        bvoxel.store.Error.IdentityMismatch => fail Refused { message: "$dir was made by another version of bvoxel, and this one cannot show it as it was. No picture was taken, and nothing in it was changed." }
+        bvoxel.store.Error.Corrupt { file, at } => fail Refused { message: unreadable(dir, "$file is damaged at byte $at") }
+        bvoxel.world.Damage.Region { x, y, z } => fail Refused { message: unreadable(dir, "the region $x $y $z is damaged") }
+        bvoxel.world.Damage.Edit { revision } => fail Refused { message: unreadable(dir, "dig $revision is damaged") }
+        e => fail Refused { message: unreadable(dir, "$e") }
+    }
+    let .Some(s) = move found else { fail Refused { message: "There is no saved world in $dir. No picture was taken, and nothing was created." } }
+    s
+}
+
+priv fn unreadable(dir: str, why: str) -> str { "The world in $dir cannot be read: $why. No picture was taken, and nothing in it was changed." }
+
+/// The radius of height 0: the sea, or the radius of the planet without one.
+pub fn Sight.level(s: Sight) -> f64 { s.profile.planet.radius_m + (if s.profile.living is .Some(l) { l.sea_m } else { 0.0 }) }
+
+pub fn Sight.first_ground_m(s: Sight, up: [f64; 3]) -> f64 {
+    let p = scaled(up, s.profile.planet.radius_m)
+    s.profile.planet.radius_m + s.profile.planet.height_m(p[0], p[1], p[2]) - s.level()
+}
+
+pub fn Sight.stand(s: Sight, spot: bvoxel.world.Spot) -> bvoxel.world.Stand {
+    if s.land is .Some(l) { return l.geography.stand(spot) }
+    // As Geography.stand, but ground below the radius is no sea.
+    let up = spot.direction()
+    let (b, t, p) = (spot.lon * std.f64.PI / 180.0, spot.turn * std.f64.PI / 180.0, spot.tilt * std.f64.PI / 180.0)
+    let north: [f64; 3] = [-up[1] * b.cos(), (1.0 - up[1] * up[1]).sqrt(), -up[1] * b.sin()]
+    let right: [f64; 3] = [north[1] * up[2] - north[2] * up[1], north[2] * up[0] - north[0] * up[2], north[0] * up[1] - north[1] * up[0]]
+    let (forward, over): ([f64; 3], [f64; 3]) = ([0.0; 3], [0.0; 3])
+    for a in 0..3u64 {
+        let ahead = north[a] * t.cos() + right[a] * t.sin()
+        forward[a] = ahead * p.cos() + up[a] * p.sin()
+        over[a] = up[a] * p.cos() - ahead * p.sin()
+    }
+    bvoxel.world.Stand { eye: scaled(up, s.level() + s.first_ground_m(up) + spot.height_m), forward, up: over }
+}
+
+/// Over the sea or the first ground, whatever is higher, as in explore.
+pub fn Sight.height_m(s: Sight, eye: [f64; 3]) -> f64 {
+    if s.land is .Some(l) { return l.geography.height_m(eye) }
+    let r = length_of(eye)
+    r - s.level() - s.first_ground_m(scaled(eye, 1.0 / r))
+}
+
+priv fn rock_name(material: u16) -> str {
+    match material {
+        bplanet.SOIL => "soil"
+        bplanet.DIRT => "earth"
+        bplanet.ROCK => "rock"
+        bplanet.DEEP => "deep rock"
+        bplanet.ORE => "ore"
+        bplanet.SNOW => "snow"
+        _ => "material $material"
+    }
+}
+
+/// The first rock from above in a direction: its height to a sample of 0.25 m,
+/// its material, and whether somebody dug away rock above it.
+pub fn Sight.top(s: Sight, up: [f64; 3]) -> Option<(f64, u16, bool)> {
+    let probe = bplanet.Probe.new()
+    let first = s.first_ground_m(up)
+    let dug = false
+    for k in 0..4000u32 {
+        let h = first + 2.0 - 0.25 * k.to_f64()
+        let w = scaled(up, s.level() + h)
+        let q = bvoxel.Point.new((4.0 * w[0]).round().to_i64(), (4.0 * w[1]).round().to_i64(), (4.0 * w[2]).round().to_i64())
+        if s.terrain.sample(mut probe, q) < 0 { return .Some((h, s.terrain.material(mut probe, q), dug)) }
+        if s.profile.planet.sample(mut probe, q) < 0 { dug = true }
+    }
+    .None
+}
+
+priv fn cents(x: f64) -> f64 { (100.0 * x).round() / 100.0 }
+
+/// What the picture is of, so that nobody takes it for another world.
+pub fn Sight.facts(s: Sight, spot: bvoxel.world.Spot) -> Vec<str> {
+    let up = spot.direction()
+    let over = if s.land.is_some() { "the sea" } else { "the radius" }
+    let out: Vec<str> = ["${explore.about(s.profile)}, ${s.holes} holes"]
+    if s.land is .Some(l) { out.push(told(l.geography, "look", up)) }
+    let now = if s.top(up) is .Some((h, m, dug)) { "the first rock from above is ${rock_name(m)} at ${cents(h)} m${if dug { ", under a dig" } else { "" }}" } else { "no rock within 1 km under it" }
+    out.push("ground before any dig ${cents(s.first_ground_m(up))} m over $over, $now")
+    out
+}
+
+pub fn Sight.picture(mut s: Sight, d: bgpu.Device, c: bvoxel.render.Camera) -> Vec<u8> needs { bgpu.Gpu, std.Log, std.tasks.Tasks } fails { bgpu.Error } {
+    let globe: Option<bvoxel.render.Globe> = .None
+    if s.profile.living is .Some(l) { if s.land is .Some(x) {
+        globe = .Some(bvoxel.render.Globe { radius_m: s.profile.planet.radius_m, sea_m: l.sea_m, warmer_c: l.warmer_c, faces: x.geography.faces() })
+    } }
+    let shape: Option<view bvoxel.render.Globe> = if globe is .Some(g) { .Some(g) } else { .None }
+    let r = bvoxel.render.Renderer.open(d, WIDTH, HEIGHT, .Rgba8UnormSrgb, shape)?
+    defer bvoxel.render.Renderer.close(move r)
+    let lens = bvoxel.world.Lens { eye: c.eye, height_px: HEIGHT.to_f64(), fov_y: c.fov_y.to_f64() }
+    let v = bvoxel.world.View.new(s.terrain, lens)
+    let _ = v.finish(s.terrain, lens)
+    let in_sea = false
+    if std.mem.replace(mut s.land, .None) is .Some(l) {
+        for w in l.geography.finish(c.eye) { r.put_window(w.window, w.pixels) }
+        if l.flood.finish(s.terrain, l.geography) is .Some(box) { v.touch(box) }
+        in_sea = l.is_under(c.eye)
+        s.land = .Some(move l)
+    }
+    for n in v.take_changes() {
+        let .Some(m) = v.mesh(n) else { continue }
+        let shore: Vec<bool> = if s.land is .Some(l) { l.flood.shore(l.geography, n, m) } else { [] }
+        r.put(n, m, shore)?
+    }
+    let height = s.height_m(c.eye)
+    let space = std.f64.smoothstep(15000.0, 150000.0, height)
+    r.draw(c, bvoxel.render.Scene { sun: bvoxel.Frame.at(c.eye).direction(SUN), haze_m: std.f64.max(6000.0, 20.0 * height).to_f32(), space: space.to_f32(), in_sea })?
+}
+
+priv fn spot_of(args: [str]) -> Option<bvoxel.world.Spot> {
+    let n: [f64; 5] = [0.0; 5]
+    for i in 0..5u64 {
+        let x: Option<f64> = try std.num.parse_f64(args[i])
+        n[i] = x?
+        if !n[i].is_finite() { return .None }
+    }
+    .Some(bvoxel.world.Spot { lat: n[0], lon: n[1], height_m: n[2], turn: n[3], tilt: n[4] })
+}
+
+/// `args` come after --look. Nothing is written before the world is open.
+priv fn look(args: [str]) -> u8 needs { bgpu.Gpu, std.Log, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bgpu.Error } {
+    let spot: Option<bvoxel.world.Spot> = if args.len() == 6 || args.len() == 7 { spot_of(args[1..6]) } else { .None }
+    let .Some(spot) = spot else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let s = if args.len() == 7 { saved_sight(args[6]) catch { Refused { message } => {
+        std.sys.Stdio.eprintln(message)
+        return 1
+    } } } else { usual_sight() }
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+    defer adapter.close()
+    let d = adapter.request_device(required_features: bvoxel.render.required())?
+    defer d.close()
+    d.keep_errors()
+    let image = s.picture(d, camera(s.stand(spot)))?
+    std.sys.Fs.make_dir_all(args[0])?
+    std.sys.Fs.write(std.path.join(args[0], "look.png"), bvoxel.render.png(WIDTH, HEIGHT, image))?
+    // After the picture, when the charts around the place are exact.
+    for line in s.facts(spot) { say(line)? }
+    0
+}

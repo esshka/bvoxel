@@ -120,6 +120,8 @@ test "drops in the sea become sea, and the ones beside it stay" {
         p.meet_flood(f)?
         let (after, still) = (p.drops()?, 0u64)
         for q in after { if g.in_sea(q) || f.holds(g, q) { still += 1 } }
+        let t = p.tally()?
+        assert t.poured == poured && t.sea == before.len() - after.len() && t.edge == 0
         // All that is dry is there, and no more than the last ones at a wall are wet.
         assert after.len() - still == before.len() - wet
         assert still * 500 < wet
@@ -128,6 +130,47 @@ test "drops in the sea become sea, and the ones beside it stay" {
         let (later, sunk) = (p.drops()?, 0u64)
         for q in later { if g.in_sea(q) || f.holds(g, q) { sunk += 1 } }
         assert later.len() < after.len() && later.len() > 5000 && sunk * 200 < wet
+        let u = p.tally()?
+        assert u.here == later.len() && u.sea >= t.sea && u.here + u.sea + u.edge == poured
+    } }
+}
+
+@tag("gpu")
+test "a closed basin under the sea loses water only over the edge, whatever is charted" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.MemFs } { provide { bgpu.Gpu, std.Log.Null } {
+        let instance = bgpu.Instance.new()
+        defer instance.close()
+        let adapter = instance.request_adapter(power_preference: .HighPerformance)?
+        defer adapter.close()
+        let mode = mpm_gpu.preferred(adapter)
+        let d = adapter.request_device(required_features: mpm_gpu.required(mode))?
+        defer d.close()
+        d.keep_errors()
+        let planet = bplanet.Planet { seed: 20270101, snowy: false }
+        let l = bvoxel.world.Living { sea_m: 1200.0 }
+        let g = bvoxel.world.Geography.new(planet, l) { tasks => bvoxel.world.measure_all(planet, tasks) }
+        let u = (bvoxel.world.Spot { lat: 1.5088156776637593, lon: -3.8898117456884016, height_m: 0.0 }).direction()
+        let r = planet.radius_m + planet.height_m(planet.radius_m * u[0], planet.radius_m * u[1], planet.radius_m * u[2])
+        let ground = bvoxel.Frame.at([r * u[0], r * u[1], r * u[2]])
+        let w = bvoxel.world.World.open("save", bvoxel.world.living(planet, l))?
+        defer bvoxel.world.World.close(move w)
+        let f = bvoxel.world.Flood.new(w.terrain(), l)
+        let .Some(start) = pour(w.terrain(), ground.origin, ground.to_planet(0.0, 6.0, 0.0)) else { return assert false }
+        let p = Pool.open(d, mode, w, start)?
+        defer Pool.close(move p)
+        let full = Tally { poured: start.drops.len(), here: start.drops.len(), sea: 0, edge: 0 }
+        // The coarse map alone says sea here, and that must not count.
+        assert g.ground_m(ground.origin) < -20.0 && g.is_sea(ground.origin)
+        p.meet_sea(g, f)?
+        assert p.tally()? == full
+        for eye in [ground.origin, [0.0, 6372200.0, 0.0], ground.origin, [0.0, 6372200.0, 0.0]] {
+            let _ = g.finish(eye)
+            p.meet_sea(g, f)?
+            assert p.tally()? == full
+        }
+        p.run(120)?
+        let t = p.tally()?
+        assert t.sea == 0 && t.edge > 10000 && t.here > 10000
     } }
 }
 

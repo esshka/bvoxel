@@ -287,6 +287,13 @@ pub fn Sea.water_at(s: Sea, scale: u32, p: [f64; 3]) -> u8 {
     if s.atlas.reach_at(p) >= 0.5 { SHORE } else { HOLLOW }
 }
 
+/// The last word on a place, from the finest scale. None without its chart:
+/// what the larger scales say there can still turn out wrong.
+pub fn Sea.known_at(s: Sea, p: [f64; 3]) -> Option<u8> {
+    let (t, i) = locate(SCALES.len().to_u32() - 1, p)
+    if s.charts.get_view(t) is .Some(c) { .Some(c[i]) } else { .None }
+}
+
 /// Forgets what nobody needs for these tiles.
 pub fn Sea.keep(mut s: Sea, tiles: [Tile]) {
     let charts: Set<Tile> = Set.new()

@@ -4,7 +4,7 @@
 namespace exchange
 
 priv const USAGE: str = """
-usage: exchange NEW_DIR [coupling] [ground] [views] [sea]    all parts without a name
+usage: exchange NEW_DIR [coupling] [ground] [views] [sea] [basin]    all parts without a name
 """
 
 pub struct Report { wrong: u64 = 0 }
@@ -24,7 +24,7 @@ priv fn profile() -> bvoxel.world.Profile { bvoxel.world.living(explore.EARTH, b
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.world.Damage, bvoxel.store.Error, std.sys.IoError } {
     let args = std.os.args()
-    let all: Vec<str> = ["coupling", "ground", "views", "sea"]
+    let all: Vec<str> = ["coupling", "ground", "views", "sea", "basin"]
     let parts = if args.len() > 1 { args[1..args.len()].to_vec() } else { [x.clone() for x in all] }
     for p in parts { if !all.contains(p) {
         std.sys.Stdio.eprintln(USAGE)
@@ -50,6 +50,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         if parts.contains("ground") { check_ground(mut report, d, mode, dir)? }
         if parts.contains("views") { check_views(mut report, d, mode, dir)? }
         if parts.contains("sea") { check_sea(mut report, d, mode, dir)? }
+        if parts.contains("basin") { check_basin(mut report, d, mode, dir)? }
         let errors = d.take_errors()
         if !errors.is_empty() { fail errors[0].clone() }
     } }

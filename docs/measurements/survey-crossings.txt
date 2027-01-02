@@ -1,0 +1,40 @@
+A05 and A08 of release 0.2.1: borders in motion, and a cut through two regions
+
+January 2, 2027. Ryzen 9 9950X, RTX 4080 SUPER, Windows 11, Blood 0.0.30, release build.
+Commit f98ee8a with the changes of 0.2.1 that were in the working tree, not committed yet.
+
+  blood build --release survey.main -o build/survey && build/survey OUT_DIR
+  blood test apps/survey --release
+
+Three runs: 34 checks passed in each, and all pictures are the same files. The lines of one run:
+
+ok    A05 no step of moisture or warmth within 1 m over the date line (0.001809018739095336), an edge of the cube (0.0012340644155557356) and a pole (3.7246054773731885e-7)
+ok    A08 the cut at wet-side goes through 289 bricks and its wall has the materials [1, 2, 3] of the planet, none of them snow
+ok    A08 the cut at peak goes through 307 bricks and its wall has the materials [1, 2, 3] of the planet, none of them snow
+ok    A08 the cut at wet-side crosses the border of two regions at y = 247808 m (2.2285051358185703, -126.44999999999999): regions (-14779, 967, -20009) and (-14779, 968, -20009), 550 and 492 samples of the wall with the materials [1, 2, 3] and [1, 2, 3], 0 of them not of the planet, a step of 37 over the border and up to 255 elsewhere
+ok    A08 the view had let go of this cut, and after the return its picture differs by 0.0 of 255
+ok    A08 saved and opened again, all 1042 samples of the wall are the same, from 2 regions
+ok    A05 moisture: 741 frames over 966.3 km from (2.23, -126.45) to (2.205, -135.116), nearest to a pole 2.23
+ok    A05 moisture: the view never turns by itself, at most 0.0018 degrees in a frame and 0.0 in all, and is level to 0.0
+ok    A05 moisture: in 149 pictures the horizon is where the planet has it, to 0.08 degrees of roll and 1.1 of 720 rows, 1.0 rows rough (a camera with 2 degrees of roll gives 2.03)
+ok    A05 moisture: no picture jumps. It differs from the one before by 1.37 of 255, at most 2.22, and never by more than 0.01 over both of its neighbours
+ok    A05 moisture: moisture 215 to 102, at most 0.403 in a frame, over Biome.Rainforest, Biome.Forest, Biome.Rainforest, Biome.Forest, Biome.Steppe, Biome.Savanna
+ok    A05 pole: 314 frames over 2.2 km from (89.99, 0.0) to (89.99, 180.0), nearest to a pole 89.99998
+ok    A05 pole: the view never turns by itself, at most 0.0 degrees in a frame and 0.0 in all, and is level to 0.0
+ok    A05 pole: in 63 pictures the horizon is where the planet has it, to 0.12 degrees of roll and 3.7 of 720 rows, 1.4 rows rough (a camera with 2 degrees of roll gives 2.05)
+ok    A05 pole: no picture jumps. It differs from the one before by 0.48 of 255, at most 0.56, and never by more than 0.03 over both of its neighbours
+ok    A05 pole: moisture 49 to 49, at most 0.0 in a frame, over Biome.Ice
+ok    A05 date-line: 247 frames over 6.0 km from (24.26, -179.97) to (24.26, 179.971), nearest to a pole 24.26
+ok    A05 date-line: the view never turns by itself, at most 0.0 degrees in a frame and 0.0 in all, and is level to 0.0
+ok    A05 date-line: in 50 pictures the horizon is where the planet has it, to 0.1 degrees of roll and 4.3 of 720 rows, 1.3 rows rough (a camera with 2 degrees of roll gives 2.07)
+ok    A05 date-line: no picture jumps. It differs from the one before by 0.59 of 255, at most 0.62, and never by more than 0.02 over both of its neighbours
+ok    A05 date-line: moisture 76 to 76, at most 0.0 in a frame, over Biome.Steppe
+      the passes took 7 s
+
+Control: the same survey with a pilot that keeps a course by latitude and longitude, as a wrong
+camera would (only in a copy of the sources). Four checks fail:
+
+WRONG A05 moisture: the view never turns by itself, at most 0.0018345396383378316 degrees in a frame and 0.33638867297892816 in all, and is level to 7.951386703658792e-16
+WRONG A05 pole: 1075 frames over 2.2 km from (89.99, 0.0) to (90.0, 0.0), nearest to a pole 90.0
+WRONG A05 pole: the view never turns by itself, at most 179.99998958912758 degrees in a frame and 180.0 in all, and is level to 0.0
+WRONG A05 pole: no picture jumps. It differs from the one before by 0.19 of 255, at most 3.97, and never by more than 3.81 over both of its neighbours

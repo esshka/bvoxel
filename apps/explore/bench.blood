@@ -1,0 +1,445 @@
+/// The measured route of `explore NEW_DIR --bench FILE`, see docs/benchmarks.md.
+/// It plays the game in its own window loop and writes what each frame took.
+/// A save that already has the holes of the route is only opened and visited.
+/// tools/bench.py runs it, adds memory and GPU load from outside, and sums up.
+namespace explore
+
+/// The work of a frame is that of a game at 60 pictures per second.
+priv const BENCH_DT: f64 = 1.0 / 60.0
+/// Frames between two deeds, so that the first has an end.
+priv const PAUSE: u32 = 8
+/// A deed that is not complete after so many frames is written down as that.
+priv const TOO_LONG: u32 = 900
+/// Times on the GPU for one frame, and frames in one set of queries.
+priv const MARKS: u32 = 3
+priv const SET_FRAMES: u64 = 1024
+/// Pictures without a pause at the end of some legs.
+priv const PICTURES: u32 = 200
+
+pub enum Where { Stay, Place(str), Sky, Dune, Pool, Pit }
+
+@derive(Copy) pub enum Deed {
+    /// Where the eye looks.
+    Aim
+    Dig(bvoxel.Dig)
+    Pour([f64; 3])
+}
+
+pub struct Leg {
+    name: str
+    at: Where = .Stay
+    frames: u32 = 120
+    held: Vec<u32> = []
+    turn: f64 = 0.0
+    /// Digs one after the other, each when the last is complete.
+    digs: u32 = 0
+    /// The button stays down, as in the tour.
+    digging: bool = false
+    /// The pit and its water, or the tunnel to the sea.
+    builds: bool = false
+    opens: bool = false
+    pictures: bool = false
+}
+
+/// Where the route digs. The same on every run, because the planet is.
+pub struct Site { dune: bvoxel.Frame, pit: bvoxel.Frame, over_m: f64, pool: bvoxel.Frame, shore: [f64; 3] }
+
+@derive(Copy) pub struct Row {
+    leg: u64 = 0, loading: bool = false, wet: bool = false
+    full: u64 = 0, work: u64 = 0, step: u64 = 0, view_: u64 = 0, sea: u64 = 0, wait: u64 = 0, draw: u64 = 0, present: u64 = 0
+    waiting: u64 = 0, cubes: u32 = 0, height_m: f64 = 0.0
+}
+
+pub struct Pending { kind: str, timer: std.time.Timer, call_ns: u64 = 0, ready_ns: u64 = 0, shown_ns: u64 = 0, frames: u32 = 0, shown_frames: u32 = 0, submission: Option<u64> = .None }
+
+pub struct Bench {
+    on: bool = false
+    legs: Vec<Leg> = []
+    leg: u64 = 0
+    site: Option<Site> = .None
+    /// Frames of this leg with the whole place.
+    went: u32 = 0
+    entered: bool = false
+    deeds: Vec<Deed> = []
+    next_deed: u64 = 0
+    rest: u32 = 0
+    pending: Option<Pending> = .None
+    rows: Vec<Row> = []
+    clock: std.time.Timer
+    arrival: std.time.Timer
+    marks: Vec<bgpu.QuerySet> = []
+    /// The device cannot tell times.
+    blind: bool = false
+    /// Everything that is not a frame.
+    notes: str = ""
+}
+
+priv fn new_bench(on: bool) -> Bench needs { std.sys.Clock } {
+    Bench { on, clock: std.time.Timer.start(), arrival: std.time.Timer.start() }
+}
+
+pub fn Bench.note(mut b: Bench, line: str) { if b.on { b.notes.push("$line\n") } }
+
+/// A point in time that other programs know, too.
+pub fn Bench.moment(mut b: Bench, name: str) needs { std.sys.Clock } { if b.on { b.note("moment,$name,${std.time.wall_ns()}") } }
+
+priv fn whole_route() -> Vec<Leg> {
+    let legs: Vec<Leg> = [
+        Leg { name: "rest" }
+        Leg { name: "walk", frames: 240, held: [AHEAD], turn: 0.004 }
+        Leg { name: "climb", frames: 240, held: [RISE, FAST] }
+        Leg { name: "descent", at: .Sky, frames: 270, held: [SINK, FAST] }
+        Leg { name: "bay", at: .Place("bay"), frames: 240, held: [AHEAD, FAST] }
+        Leg { name: "shore", at: .Place("shore"), frames: 240, held: [AHEAD], pictures: true }
+        Leg { name: "digs", at: .Dune, digs: 24 }
+        Leg { name: "dig-burst", digging: true, turn: 0.02 }
+        Leg { name: "pool", at: .Pool, builds: true }
+        Leg { name: "pool-rest", frames: 240, pictures: true }
+        Leg { name: "wet-digs", digs: 12 }
+        Leg { name: "wet-burst", digging: true, turn: 0.02 }
+        Leg { name: "pit", at: .Pit, builds: true }
+        Leg { name: "channel", frames: 240, opens: true }
+        Leg { name: "before", pictures: true }
+        Leg { name: "before-walk", held: [AHEAD] }
+    ]
+    for round in 1..3u32 { for p in route() { legs.push(Leg { name: "route-$round ${p.name}", at: .Place(p.name.clone()), frames: 30, held: [AHEAD] }) } }
+    legs.push(Leg { name: "return", at: .Pit, pictures: true })
+    legs.push(Leg { name: "return-walk", held: [AHEAD] })
+    // The driver tidies up after so many pictures. That is no part of the game.
+    let out: Vec<Leg> = []
+    for l in move legs {
+        let after = l.pictures
+        let name = "after the pictures of ${l.name}"
+        out.push(move l)
+        if after { out.push(Leg { name, frames: 30 }) }
+    }
+    out
+}
+
+priv fn short_route() -> Vec<Leg> { [Leg { name: "reopened" }, Leg { name: "reopened-pit", at: .Pit }, Leg { name: "reopened-walk", held: [AHEAD] }] }
+
+priv fn capsule(f: bvoxel.Frame, a: [f64; 3], b: [f64; 3], radius_m: f64) -> bvoxel.Dig {
+    bvoxel.Dig { from: f.quanta(a[0], a[1], a[2]), to: f.quanta(b[0], b[1], b[2]), radius: (radius_m * 1024.0).to_u32() }
+}
+
+priv fn on_ground(planet: bplanet.Planet, p: [f64; 3]) -> bvoxel.Frame {
+    let k = (planet.radius_m + planet.height_m(p[0], p[1], p[2])) / dot(p, p).sqrt()
+    bvoxel.Frame.at(scaled(p, k))
+}
+
+// The nearest ground to a place that is between two heights over the sea.
+priv fn beach(p: bvoxel.world.Profile, near: [f64; 3], low_m: f64, high_m: f64) -> Option<(bvoxel.Frame, f64)> {
+    let .Some(l) = p.living else { return .None }
+    let around = bvoxel.Frame.at(near)
+    for i in 1..400u32 { for a in 0..64u32 {
+        let (w, far) = (2.0 * std.f64.PI * a.to_f64() / 64.0, 5.0 * i.to_f64())
+        let f = on_ground(p.planet, around.to_planet(far * w.cos(), 0.0, far * w.sin()))
+        let over = dot(f.origin, f.origin).sqrt() - p.planet.radius_m - l.sea_m
+        if over > low_m && over < high_m { return .Some((f, over)) }
+    } }
+    .None
+}
+
+priv fn spot_of(name: str) -> Option<bvoxel.world.Spot> {
+    for p in route() { if p.name == name { return .Some(p.spot) } }
+    .None
+}
+
+priv fn find_site(g: Game) -> Option<Site> {
+    let profile = g.world.profile()
+    let .Some(l) = g.land else { return .None }
+    let shore = l.geography.stand(spot_of("shore")?).eye
+    let (pit, over_m) = beach(profile, shore, 1.5, 3.5)?
+    let (dune, _) = beach(profile, shore, 6.0, 12.0)?
+    .Some(Site { dune, pit, over_m, pool: on_ground(profile.planet, l.geography.stand(spot_of("wet-side")?).eye), shore })
+}
+
+// Over a place, with a look down at it from the side.
+priv fn looking_at(f: bvoxel.Frame, back_m: f64, up_m: f64) -> Pilot {
+    let eye = f.to_planet(-back_m, up_m, 0.0)
+    let p = new_pilot(eye, add(f.origin, eye, -1.0))
+    p.pitch = -std.f64.atan2(up_m, std.f64.max(back_m, 0.1))
+    p
+}
+
+priv fn eye_for(w: Where, g: Game, s: Site) -> Option<Pilot> {
+    match w {
+        .Stay => .None
+        .Place(name) => {
+            let .Some(l) = g.land else { return .None }
+            .Some(pilot_at(l.geography.stand(spot_of(name)?)))
+        }
+        .Sky => {
+            let p = new_pilot(scaled(s.shore, 1.0 + 4000000.0 / dot(s.shore, s.shore).sqrt()), [0.3, 1.0, 0.6])
+            p.pitch = -1.5
+            .Some(p)
+        }
+        .Dune => {
+            let p = looking_at(s.dune, 0.1, 7.0)
+            p.pitch = -1.05
+            .Some(p)
+        }
+        .Pool => .Some(looking_at(s.pool, 6.0, 7.0))
+        .Pit => .Some(looking_at(s.pit, 7.0, 7.0))
+    }
+}
+
+// The deeds of a leg. A pit in the sand goes 5.5 m under the sea.
+priv fn deeds_of(leg: Leg, s: Site) -> Vec<Deed> {
+    if leg.builds {
+        if leg.at is .Pool { return [.Dig(capsule(s.pool, [0.0, -1.0, 0.0], [0.0, -2.0, 0.0], 3.0)), .Pour(s.pool.to_planet(0.0, -4.0, 0.0))] }
+        return [.Dig(capsule(s.pit, [0.0, 2.0, 0.0], [0.0, -3.0 - s.over_m, 0.0], 2.5)), .Pour(s.pit.to_planet(0.0, -5.5 - s.over_m, 0.0))]
+    }
+    if leg.opens {
+        let e = s.pit.to_local(s.shore)
+        return [.Dig(capsule(s.pit, [0.0, -2.5 - s.over_m, 0.0], [e[0], -2.5 - s.over_m, e[2]], 1.0))]
+    }
+    [Deed.Aim for _ in 0..leg.digs]
+}
+
+/// The features for times on the GPU, as far as there are some.
+priv fn times_of(adapter: bgpu.Adapter) -> bgpu_types.Features {
+    let all = bgpu_types.Features.TIMESTAMP_QUERY.union(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    if adapter.features().contains(all) { all } else { bgpu_types.Features.INDIRECT_FIRST_INSTANCE }
+}
+
+/// The world is open and the window there.
+pub fn Bench.begin(mut b: Bench, g: Game, d: bgpu.Device, size: (u32, u32)) -> bool needs { std.sys.Clock } {
+    if !b.on { return true }
+    b.site = find_site(g)
+    if b.site is .None { return false }
+    b.legs = if g.world.revision() == 0 { whole_route() } else { short_route() }
+    b.blind = !d.features().contains(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    b.note("size,${size.0},${size.1}")
+    b.note("adapter,${d.adapter_info().name.replace(",", " ")}")
+    if b.site is .Some(s) { b.note("pit,${s.over_m}") }
+    b.moment("game")
+    true
+}
+
+pub fn Bench.is_over(b: Bench) -> bool { b.leg == b.legs.len() }
+
+priv fn send(d: bgpu.Device, move e: bgpu.CommandEncoder) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    if d.submit([e.finish()]).is_none() { fail bgpu.Error { kind: .DeviceLost, message: "a measurement was not accepted" } }
+}
+
+// Until the GPU has nothing left to do.
+priv fn rest_gpu(d: bgpu.Device) needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let _ = try { d.poll()? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
+}
+
+/// Writes a time of the GPU, when it has done everything before. Never ends the game.
+pub fn Bench.mark(mut b: Bench, d: bgpu.Device, which: u32) needs { bgpu.Gpu, std.Log } {
+    if !b.on || b.blind { return }
+    let set = b.rows.len() / SET_FRAMES
+    if set == b.marks.len() { b.marks.push(d.create_query_set(ty: .Timestamp, count: SET_FRAMES.to_u32() * MARKS)) }
+    let e = d.create_command_encoder()
+    e.write_timestamp(b.marks[set], (b.rows.len() % SET_FRAMES).to_u32() * MARKS + which)
+    try { send(d, move e)? } catch { bgpu.Error { .. } => {
+        b.blind = true
+        b.note("no more times of the GPU")
+    } }
+}
+
+priv fn samples(g: Game) -> u64 { if g.land is .Some(l) { l.flood.samples() } else { 0 } }
+
+/// At the top of the loop: the frame before has ended. Ends the leg if it is
+/// complete. What that costs is no part of any frame.
+pub fn Bench.turn(mut b: Bench, mut g: Game, d: bgpu.Device, format: bgpu_types.TextureFormat, size: (u32, u32))
+    needs { bgpu.Gpu, std.Log, std.sys.Clock } fails { bgpu.Error, mpm.Invalid } {
+    if !b.on || b.is_over() { return }
+    let now = b.clock.elapsed_ns()
+    // A frame without a picture, as when the surface was outdated, counts for the one before.
+    if !b.rows.is_empty() { b.rows[b.rows.len() - 1].full += now }
+    b.clock = std.time.Timer.start()
+    let leg = b.leg
+    if !b.entered || b.went < b.legs[leg].frames || b.next_deed < b.deeds.len() || b.pending.is_some() { return }
+    let name = b.legs[leg].name.clone()
+    b.note("end,$name,${std.time.wall_ns()},${g.world.revision()},${samples(g)},${g.view_.cubes()}")
+    let e = g.pilot.eye
+    b.note("eye,$name,${e[0]},${e[1]},${e[2]},${height_m(g.pilot, g.world.profile().planet)},${g.height_m}")
+    if b.legs[leg].pictures {
+        b.note("picture,$name,${picture_ms(d, mut g, format, size)?}")
+        if g.basin.is_wet() { b.note("drops,$name,${g.basin.drops()?.len()}") }
+    }
+    b.leg += 1
+    b.entered = false
+    b.went = 0
+    b.clock = std.time.Timer.start()
+}
+
+// Milliseconds for a picture of what is there now, one after the other.
+priv fn picture_ms(d: bgpu.Device, mut g: Game, format: bgpu_types.TextureFormat, size: (u32, u32)) -> f64
+    needs { bgpu.Gpu, std.Log, std.sys.Clock } fails { bgpu.Error } {
+    let texture = d.create_texture(size: .{ width: size.0, height: size.1 }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    defer d.drop(texture)
+    let target = d.create_view(texture)
+    defer d.drop(target)
+    let props: Option<view bvoxel.render.Props> = if g.props is .Some(p) { .Some(p) } else { .None }
+    let (camera, scene) = (g.camera(), g.scene(false))
+    rest_gpu(d)?
+    let clock = std.time.Timer.start()
+    for _ in 0..PICTURES { let _ = g.renderer.show(target, camera, scene, props)? }
+    rest_gpu(d)?
+    clock.elapsed_ns().to_f64() * 1.0e-6 / PICTURES.to_f64()
+}
+
+/// The hands for the next frame.
+pub fn Bench.steer(b: Bench, mut c: Controls) {
+    release_all(mut c)
+    c.radius_m = 1.5
+    if !b.entered || b.is_over() { return }
+    for a in b.legs[b.leg].held { hold(mut c, a) }
+    c.turn = b.legs[b.leg].turn
+    c.digging = b.legs[b.leg].digging
+}
+
+/// The part of a frame that is not in the controls: goes to the place of a
+/// new leg, or does the next deed. It is in the time of the frame.
+pub fn Bench.act(mut b: Bench, mut g: Game) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Meshes, bgpu.Gpu, std.Log }
+    fails { bgpu.Error, mpm.Invalid, bbox3d.WorldError, bvoxel.store.Error, std.sys.IoError } {
+    if !b.on || b.is_over() { return }
+    let .Some(s) = b.site.clone() else { return }
+    if !b.entered {
+        // The first place is the one where the game begins. It has no jump, but it loads.
+        if b.leg > 0 && g.loading { return }
+        b.entered = true
+        b.note("begin,${b.legs[b.leg].name},${std.time.wall_ns()}")
+        b.deeds = deeds_of(b.legs[b.leg], s)
+        b.next_deed = 0
+        b.rest = 0
+        if eye_for(b.legs[b.leg].at, g, s) is .Some(p) {
+            b.arrival = std.time.Timer.start()
+            g.jump(move p)
+        }
+        return
+    }
+    if g.loading || b.pending.is_some() || b.next_deed == b.deeds.len() { return }
+    // The place is still, and the sea knows it. Nobody else's work is in the time of the deed.
+    let ready = if g.land is .Some(l) { l.geography.is_ready(g.pilot.eye) && l.flood.is_settled() } else { true }
+    b.rest = if ready { b.rest + 1 } else { 0 }
+    if b.rest < PAUSE { return }
+    b.rest = 0
+    let timer = std.time.Timer.start()
+    let kind = ""
+    match b.deeds[b.next_deed] {
+        .Aim => {
+            kind = if g.basin.is_wet() { "dig under water" } else { "dig" }
+            // Each hole beside the last.
+            g.pilot.heading = bvoxel.Frame.at(g.pilot.eye).direction([(0.5 * b.next_deed.to_f64()).cos(), 0.0, (0.5 * b.next_deed.to_f64()).sin()])
+            if aim(mut g.pilot, g.world.terrain(), REACH_M) is .Some(at) { let _ = g.dig(hole(at, 1.5))? } else { kind = "miss" }
+        }
+        .Dig(d) => {
+            kind = if b.legs[b.leg].opens { "channel" } else { "pit" }
+            let _ = g.dig(d)?
+        }
+        .Pour(at) => {
+            let done = g.pour(at)?
+            kind = if done is .Done { "pour" } else { "miss" }
+        }
+    }
+    b.next_deed += 1
+    b.pending = .Some(Pending { kind, call_ns: timer.elapsed_ns(), timer })
+}
+
+/// After the picture is on its way to the screen.
+pub fn Bench.saw(mut b: Bench, g: Game, d: bgpu.Device, step: Step, row: Row, arrived: bool) needs { bgpu.Gpu, std.Log, std.sys.Clock } {
+    if !b.on || b.is_over() { return }
+    b.rows.push(Row { leg: b.leg, wet: g.basin.is_wet(), height_m: g.height_m, ..row })
+    if b.rows.len() == 1 { b.moment("first picture") }
+    if arrived {
+        if b.leg == 0 { b.moment("whole picture") }
+        b.note("arrival,${b.legs[b.leg].name},${b.arrival.elapsed_ns().to_f64() * 1.0e-6}")
+    } else if !row.loading { b.went += 1 }
+    if std.mem.replace(mut b.pending, .None) is .Some(p) {
+        p.frames += 1
+        let settled = if g.land is .Some(l) { l.flood.is_settled() } else { true }
+        if p.submission is .Some(n) {
+            if d.is_done(n) {
+                b.tell(p, p.timer.elapsed_ns())
+                return
+            }
+        } else if step.waiting == 0 && settled && p.ready_ns == 0 {
+            p.ready_ns = p.timer.elapsed_ns() - row.wait - row.draw
+            p.shown_ns = p.timer.elapsed_ns()
+            p.shown_frames = p.frames
+            p.submission = d.on_submitted_work_done()
+            if p.submission.is_none() {
+                b.tell(p, p.shown_ns)
+                return
+            }
+        } else if p.frames > TOO_LONG {
+            p.kind.push(" without an end")
+            b.tell(p, 0)
+            return
+        }
+        b.pending = .Some(move p)
+    }
+}
+
+pub fn Bench.tell(mut b: Bench, p: Pending, done_ns: u64) {
+    let ms = [std.text.show(n.to_f64() * 1.0e-6) for n in [p.call_ns, p.ready_ns, p.shown_ns, done_ns]]
+    b.note("deed,${b.legs[b.leg].name},${p.kind},${std.text.join(ms, ",")},${p.shown_frames}")
+}
+
+/// Everything as text with a line for each frame.
+pub fn Bench.write(mut b: Bench, d: bgpu.Device, path: str) needs { std.sys.Fs, std.sys.Clock, bgpu.Gpu, std.Log } fails { bgpu.Error, std.sys.IoError } {
+    b.moment("end")
+    rest_gpu(d)?
+    let ticks: Vec<u64> = []
+    for i in 0..b.marks.len() {
+        let count = std.num.min(SET_FRAMES, b.rows.len() - i * SET_FRAMES) * MARKS.to_u64()
+        let buffer = d.create_buffer(size: count * 8, usage: bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.QUERY_RESOLVE)
+        let e = d.create_command_encoder()
+        e.resolve_query_set(b.marks[i], 0..count, buffer, 0)
+        send(d, move e)?
+        for t in bgpu.to_u64s(d.download_buffer(buffer)?) { ticks.push(t) }
+        d.drop(buffer)
+        d.drop(b.marks[i])
+    }
+    let period = d.get_timestamp_period().to_f64()
+    let out = b.notes.clone()
+    out.push("frame,leg,loading,wet,full_us,work_us,step_us,view_us,sea_us,wait_us,draw_us,present_us,gpu_step_us,gpu_draw_us,waiting,cubes,height_m\n")
+    for i in 0..b.rows.len() {
+        let r = b.rows[i]
+        let us = [std.text.show(n / 1000) for n in [r.full, r.work, r.step, r.view_, r.sea, r.wait, r.draw, r.present]]
+        let gpu: [f64; 2] = [0.0, 0.0]
+        if 3 * i + 2 < ticks.len() { for k in 0..2u64 {
+            let (from, to) = (ticks[3 * i + k], ticks[3 * i + k + 1])
+            if to > from { gpu[k] = (to - from).to_f64() * period * 0.001 }
+        } }
+        out.push("frame,${b.legs[r.leg].name},${if r.loading { 1u32 } else { 0u32 }},${if r.wet { 1u32 } else { 0u32 }},${std.text.join(us, ",")},${gpu[0].round().to_i64()},${gpu[1].round().to_i64()},${r.waiting},${r.cubes},${r.height_m.round().to_i64()}\n")
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(out))?
+}
+
+/// Takes `--bench FILE` out of the command line. The rest is as always.
+priv fn take_bench(args: [str]) -> (Vec<str>, Option<str>) {
+    let rest: Vec<str> = []
+    let file: Option<str> = .None
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--bench" && i + 1 < args.len() {
+            file = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    (rest, file)
+}
+
+test "the file of the measurements is not an option of the game" {
+    let (rest, file) = take_bench(["a", "--bench", "b.csv", "--place", "bay"])
+    assert rest == ["a", "--place", "bay"] && (file ?? "") == "b.csv"
+    assert take_bench(["a", "--bench"]).0.len() == 2
+}
+
+test "the route comes back to where it dug, and every leg has its name" {
+    let names: Set<str> = Set.new()
+    for l in whole_route() { assert names.insert(l.name.clone()) && l.frames > 0 }
+    let first = whole_route()[0].at is .Stay
+    assert first && names.contains("return") && names.contains("route-2 pole")
+    for l in whole_route() { if l.at is .Place(name) { assert spot_of(name).is_some() } }
+}
